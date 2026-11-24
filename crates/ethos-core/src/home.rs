@@ -1,0 +1,309 @@
+use crate::{Error, config, state};
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Argument,
+    Environment,
+    Default,
+}
+
+pub struct Home {
+    pub path: PathBuf,
+    pub source: Source,
+}
+
+impl Home {
+    pub fn resolve(argument: Option<&Path>) -> Result<Self, Error> {
+        let (chosen, source) = if let Some(path) = argument {
+            (path.to_path_buf(), Source::Argument)
+        } else if let Some(value) = std::env::var_os("ETHOS_HOME") {
+            (PathBuf::from(value), Source::Environment)
+        } else {
+            (PathBuf::from("~/.ethos"), Source::Default)
+        };
+        let chosen = if chosen == Path::new("~") || chosen.starts_with("~/") {
+            let user_home = std::env::var_os("HOME")
+                .ok_or_else(|| Error::new("invalid_request", "HOME is unset"))?;
+            PathBuf::from(user_home).join(chosen.strip_prefix("~").unwrap())
+        } else {
+            chosen
+        };
+        let absolute = if chosen.is_absolute() {
+            chosen
+        } else {
+            std::env::current_dir().map_err(io_error)?.join(chosen)
+        };
+        let path = if absolute.exists() {
+            fs::canonicalize(&absolute).map_err(io_error)?
+        } else {
+            let parent = absolute
+                .parent()
+                .ok_or_else(|| Error::new("invalid_request", "home has no parent"))?;
+            let name = absolute
+                .file_name()
+                .ok_or_else(|| Error::new("invalid_request", "home has no name"))?;
+            fs::canonicalize(parent)
+                .map_err(|e| Error::new("invalid_request", format!("{}: {e}", parent.display())))?
+                .join(name)
+        };
+        Ok(Self { path, source })
+    }
+
+    pub fn initialise(&self) -> Result<(), Error> {
+        if self.path.exists() {
+            private(&self.path, false)?;
+        } else {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&self.path)
+                .map_err(io_error)?;
+        }
+        let lock = self.lock()?;
+        let config_path = self.path.join("config.toml");
+        let state_path = self.path.join("state.sqlite");
+        let run_path = self.path.join("run");
+        let has_config = config_path.symlink_metadata().is_ok();
+        let has_state = state_path.symlink_metadata().is_ok();
+        if has_config != has_state {
+            let missing = if has_config {
+                &state_path
+            } else {
+                &config_path
+            };
+            return Err(Error::new(
+                "invalid_config",
+                format!(
+                    "partial instance: {} is missing; repair it manually",
+                    missing.display()
+                ),
+            ));
+        }
+        if has_config {
+            private(&config_path, true)?;
+            private(&state_path, true)?;
+            config::load(&config_path)?;
+            state::inspect(&state_path)?;
+        }
+        if run_path.symlink_metadata().is_ok() {
+            private(&run_path, false)?;
+        } else if has_config {
+            return Err(Error::new(
+                "invalid_config",
+                format!(
+                    "partial instance: {} is missing; repair it manually",
+                    run_path.display()
+                ),
+            ));
+        } else {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&run_path)
+                .map_err(io_error)?;
+        }
+        if !has_config {
+            write_config(&config_path)?;
+            state::initialise(&state_path)?;
+        }
+        drop(lock);
+        Ok(())
+    }
+
+    pub fn lock(&self) -> Result<File, Error> {
+        let path = self.path.join("instance.lock");
+        if path.symlink_metadata().is_ok() {
+            private(&path, true)?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .map_err(io_error)?;
+        private(&path, true)?;
+        file.try_lock().map_err(|e| {
+            let e: std::io::Error = e.into();
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                Error::new(
+                    "instance_busy",
+                    format!("{} is owned by another process", self.path.display()),
+                )
+            } else {
+                io_error(e)
+            }
+        })?;
+        Ok(file)
+    }
+
+    pub fn validate(&self) -> Result<(), Error> {
+        private(&self.path, false)?;
+        private(&self.path.join("instance.lock"), true)?;
+        private(&self.path.join("config.toml"), true)?;
+        private(&self.path.join("state.sqlite"), true)?;
+        private(&self.path.join("run"), false)
+    }
+}
+
+fn private(path: &Path, file: bool) -> Result<(), Error> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| Error::new("invalid_config", format!("{}: {e}", path.display())))?;
+    if meta.file_type().is_symlink()
+        || (file && !meta.is_file())
+        || (!file && !meta.is_dir())
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o077 != 0
+    {
+        return Err(Error::new(
+            "invalid_config",
+            format!(
+                "{} has unsafe type, owner, or permissions; repair it manually",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn write_config(path: &Path) -> Result<(), Error> {
+    let temp = path.with_file_name(format!(".config.{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        use std::io::Write;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+            .map_err(io_error)?;
+        file.write_all(config::INITIAL.as_bytes())
+            .map_err(io_error)?;
+        file.sync_all().map_err(io_error)?;
+        fs::rename(&temp, path).map_err(io_error)?;
+        File::open(path.parent().unwrap())
+            .map_err(io_error)?
+            .sync_all()
+            .map_err(io_error)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+fn io_error(e: std::io::Error) -> Error {
+    Error::new("invalid_config", e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn fixture() -> PathBuf {
+        std::env::temp_dir().join(format!("ethos-home-test-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn init_is_private_and_idempotent() {
+        let path = fixture();
+        let home = Home {
+            path: path.clone(),
+            source: Source::Argument,
+        };
+        home.initialise().unwrap();
+        let before = state::inspect(&path.join("state.sqlite")).unwrap();
+        let config = fs::read(path.join("config.toml")).unwrap();
+        home.initialise().unwrap();
+        let after = state::inspect(&path.join("state.sqlite")).unwrap();
+        assert_eq!(before.instance_id, after.instance_id);
+        assert_eq!(after.run_generation, 0);
+        assert_eq!(config, fs::read(path.join("config.toml")).unwrap());
+        assert!(!path.join("run/control.sock").exists());
+        for (name, mode) in [
+            ("", 0o700),
+            ("run", 0o700),
+            ("config.toml", 0o600),
+            ("state.sqlite", 0o600),
+            ("instance.lock", 0o600),
+        ] {
+            assert_eq!(fs::metadata(path.join(name)).unwrap().mode() & 0o777, mode);
+        }
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn partial_home_is_preserved() {
+        let path = fixture();
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(path.join("config.toml"), config::INITIAL).unwrap();
+        fs::set_permissions(path.join("config.toml"), fs::Permissions::from_mode(0o600)).unwrap();
+        let home = Home {
+            path: path.clone(),
+            source: Source::Argument,
+        };
+        let error = home.initialise().unwrap_err();
+        assert!(error.message.contains("state.sqlite"));
+        assert_eq!(
+            fs::read_to_string(path.join("config.toml")).unwrap(),
+            config::INITIAL
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn unsafe_path_is_rejected() {
+        let path = fixture();
+        let home = Home {
+            path: path.clone(),
+            source: Source::Argument,
+        };
+        home.initialise().unwrap();
+        fs::set_permissions(path.join("config.toml"), fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(home.initialise().unwrap_err().code, "invalid_config");
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn ownership_is_exclusive_per_home() {
+        let first_path = fixture();
+        let second_path = fixture();
+        let first = Home {
+            path: first_path.clone(),
+            source: Source::Argument,
+        };
+        let second = Home {
+            path: second_path.clone(),
+            source: Source::Argument,
+        };
+        first.initialise().unwrap();
+        second.initialise().unwrap();
+        let guard = first.lock().unwrap();
+        assert_eq!(first.lock().unwrap_err().code, "instance_busy");
+        assert!(second.lock().is_ok());
+        drop(guard);
+        assert!(first.lock().is_ok());
+        fs::remove_dir_all(first_path).unwrap();
+        fs::remove_dir_all(second_path).unwrap();
+    }
+
+    #[test]
+    fn managed_directory_in_file_slot_is_rejected() {
+        let path = fixture();
+        let home = Home {
+            path: path.clone(),
+            source: Source::Argument,
+        };
+        home.initialise().unwrap();
+        fs::remove_file(path.join("config.toml")).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path.join("config.toml"))
+            .unwrap();
+        assert_eq!(home.initialise().unwrap_err().code, "invalid_config");
+        fs::remove_dir_all(path).unwrap();
+    }
+}

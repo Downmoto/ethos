@@ -21,6 +21,7 @@ Use Canadian spelling in documentation, comments, commit messages, and user-faci
 
 ## Git
 
+- Keep changes in small, uncommitted reviewable chunks. Let the owner review and stage files before committing.
 - Use Conventional Commits with these types: `fix:`, `feat:`, `build:`, `chore:`, `ci:`, `docs:`, `style:`, `refactor:`, `perf:`, or `test:`.
 - Name branches by intent, usually with `feat/`, `refactor/`, or `docs/`. Prefer names such as `feat/add-selection-combinators` over `codex/...`.
 - Keep commits scoped to one coherent change.

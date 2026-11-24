@@ -1,0 +1,162 @@
+use crate::Error;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+#[derive(Debug)]
+pub struct InstanceState {
+    pub instance_id: String,
+    pub clean_shutdown: bool,
+    pub run_generation: i64,
+}
+
+pub fn initialise(path: &Path) -> Result<(), Error> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| Error::new("invalid_config", format!("{}: {e}", path.display())))?;
+    drop(file);
+    let mut db = Connection::open(path).map_err(db_error)?;
+    let tx = db.transaction().map_err(db_error)?;
+    tx.execute_batch(
+        "CREATE TABLE instance_state (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        instance_id TEXT NOT NULL,
+        clean_shutdown INTEGER NOT NULL CHECK (clean_shutdown IN (0, 1)),
+        run_generation INTEGER NOT NULL CHECK (run_generation >= 0)
+    );
+    PRAGMA user_version = 1;",
+    )
+    .map_err(db_error)?;
+    tx.execute(
+        "INSERT INTO instance_state VALUES (1, ?1, 1, 0)",
+        params![uuid::Uuid::new_v4().to_string()],
+    )
+    .map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    db.close().map_err(|(_, e)| db_error(e))?;
+    fs::File::open(path.parent().unwrap())
+        .and_then(|f| f.sync_all())
+        .map_err(|e| Error::new("invalid_config", e.to_string()))
+}
+
+pub fn inspect(path: &Path) -> Result<InstanceState, Error> {
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(db_error)?;
+    let version: i64 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(db_error)?;
+    if version != 1 {
+        return Err(Error::new(
+            "invalid_config",
+            format!("state.sqlite schema {version} is unsupported; repair it manually"),
+        ));
+    }
+    let integrity: String = db
+        .pragma_query_value(None, "integrity_check", |row| row.get(0))
+        .map_err(db_error)?;
+    if integrity != "ok" {
+        return Err(Error::new(
+            "invalid_config",
+            format!("state.sqlite integrity check: {integrity}"),
+        ));
+    }
+    let row = db.query_row("SELECT instance_id, clean_shutdown, run_generation FROM instance_state WHERE singleton = 1", [], |r| {
+        Ok(InstanceState { instance_id: r.get(0)?, clean_shutdown: r.get::<_, i64>(1)? == 1, run_generation: r.get(2)? })
+    }).optional().map_err(db_error)?
+        .ok_or_else(|| Error::new("invalid_config", "state.sqlite is missing its instance row"))?;
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM instance_state", [], |r| r.get(0))
+        .map_err(db_error)?;
+    if count != 1 {
+        return Err(Error::new(
+            "invalid_config",
+            "state.sqlite has extra instance rows",
+        ));
+    }
+    Ok(row)
+}
+
+pub fn begin_run(path: &Path) -> Result<InstanceState, Error> {
+    let prior = inspect(path)?;
+    let mut db = Connection::open(path).map_err(db_error)?;
+    db.pragma_update(None, "foreign_keys", "ON")
+        .map_err(db_error)?;
+    let tx = db.transaction().map_err(db_error)?;
+    let changed = tx.execute(
+        "UPDATE instance_state SET clean_shutdown = 0, run_generation = run_generation + 1 WHERE singleton = 1",
+        [],
+    ).map_err(db_error)?;
+    if changed != 1 {
+        return Err(Error::new(
+            "invalid_config",
+            "state.sqlite instance row changed during startup",
+        ));
+    }
+    tx.commit().map_err(db_error)?;
+    Ok(prior)
+}
+
+pub fn finish_run(path: &Path) -> Result<(), Error> {
+    let mut db = Connection::open(path).map_err(db_error)?;
+    let tx = db.transaction().map_err(db_error)?;
+    let changed = tx
+        .execute(
+            "UPDATE instance_state SET clean_shutdown = 1 WHERE singleton = 1",
+            [],
+        )
+        .map_err(db_error)?;
+    if changed != 1 {
+        return Err(Error::new(
+            "critical_failure",
+            "state.sqlite instance row missing during shutdown",
+        ));
+    }
+    tx.commit().map_err(db_error)?;
+    Ok(())
+}
+
+fn db_error(e: rusqlite::Error) -> Error {
+    Error::new("invalid_config", format!("state.sqlite: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_tracks_dirty_and_clean_runs() {
+        let path =
+            std::env::temp_dir().join(format!("ethos-state-{}.sqlite", uuid::Uuid::new_v4()));
+        initialise(&path).unwrap();
+        let first = begin_run(&path).unwrap();
+        assert!(first.clean_shutdown);
+        assert_eq!(first.run_generation, 0);
+        let dirty = inspect(&path).unwrap();
+        assert!(!dirty.clean_shutdown);
+        assert_eq!(dirty.run_generation, 1);
+        let prior = begin_run(&path).unwrap();
+        assert!(!prior.clean_shutdown);
+        finish_run(&path).unwrap();
+        assert!(inspect(&path).unwrap().clean_shutdown);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn refuses_new_schema_and_missing_row() {
+        let path =
+            std::env::temp_dir().join(format!("ethos-state-{}.sqlite", uuid::Uuid::new_v4()));
+        initialise(&path).unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA user_version = 2").unwrap();
+        assert!(inspect(&path).is_err());
+        db.execute_batch("PRAGMA user_version = 1; DELETE FROM instance_state")
+            .unwrap();
+        assert!(inspect(&path).is_err());
+        drop(db);
+        fs::remove_file(path).unwrap();
+    }
+}
