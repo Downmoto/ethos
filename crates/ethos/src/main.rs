@@ -11,7 +11,7 @@ async fn main() -> std::process::ExitCode {
         .with_writer(std::io::stderr)
         .init();
     let cli = cli::Cli::parse();
-    match execute(cli) {
+    match execute(cli).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
@@ -24,11 +24,12 @@ async fn main() -> std::process::ExitCode {
     }
 }
 
-fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
+async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
     use cli::{Command, ConfigCommand};
     let home = ethos_core::home::Home::resolve(cli.home.as_deref())?;
     match cli.command {
         Command::Init => home.initialise(),
+        Command::Run => daemon::run(home).await,
         Command::Config {
             command: ConfigCommand::Check,
         } => {
