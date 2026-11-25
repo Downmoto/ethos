@@ -15,6 +15,13 @@ pub struct Config {
     pub shutdown: Shutdown,
 }
 
+#[derive(Clone, Debug)]
+pub struct ResolvedConfig {
+    pub config: Config,
+    pub logging_source: &'static str,
+    pub shutdown_source: &'static str,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Logging {
@@ -43,7 +50,40 @@ impl Default for Shutdown {
 pub fn load(path: &Path) -> Result<Config, Error> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| Error::new("invalid_config", format!("{}: {e}", path.display())))?;
-    parse(&text)
+    parse(&text).map_err(|e| Error::new(e.code, format!("{}: {}", path.display(), e.message)))
+}
+
+pub fn load_with_sources(path: &Path) -> Result<ResolvedConfig, Error> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| Error::new("invalid_config", format!("{}: {e}", path.display())))?;
+    let config = parse(&text)
+        .map_err(|e| Error::new(e.code, format!("{}: {}", path.display(), e.message)))?;
+    let table: toml::Table = text.parse().map_err(|e: toml::de::Error| {
+        Error::new("invalid_config", format!("{}: {e}", path.display()))
+    })?;
+    let logging_source = if table
+        .get("logging")
+        .and_then(|value| value.get("level"))
+        .is_some()
+    {
+        "file"
+    } else {
+        "default"
+    };
+    let shutdown_source = if table
+        .get("shutdown")
+        .and_then(|value| value.get("grace_seconds"))
+        .is_some()
+    {
+        "file"
+    } else {
+        "default"
+    };
+    Ok(ResolvedConfig {
+        config,
+        logging_source,
+        shutdown_source,
+    })
 }
 
 pub fn restart_fields(active: &Config, candidate: &Config) -> Vec<&'static str> {
@@ -105,12 +145,16 @@ mod tests {
         let active = parse(INITIAL).unwrap();
         let live = parse("schema_version = 1\n[shutdown]\ngrace_seconds = 12").unwrap();
         assert!(restart_fields(&active, &live).is_empty());
+        let restart = parse("schema_version = 1\n[logging]\nlevel = \"debug\"").unwrap();
+        assert_eq!(restart_fields(&active, &restart), ["logging.level"]);
         let mixed = parse(
             "schema_version = 1\n[logging]\nlevel = \"debug\"\n[shutdown]\ngrace_seconds = 12",
         )
         .unwrap();
         assert_eq!(restart_fields(&active, &mixed), ["logging.level"]);
         assert_eq!(active.shutdown.grace_seconds, 30);
+        assert!(parse("schema_version = 1\n[logging]\nlevel = \"invalid\"").is_err());
+        assert_eq!(active, parse(INITIAL).unwrap());
     }
 
     #[test]

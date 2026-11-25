@@ -10,6 +10,16 @@ pub enum Source {
     Default,
 }
 
+impl Source {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Argument => "argument",
+            Self::Environment => "environment",
+            Self::Default => "default",
+        }
+    }
+}
+
 pub struct Home {
     pub path: PathBuf,
     pub source: Source,

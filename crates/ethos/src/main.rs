@@ -38,6 +38,24 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
             println!("configuration is valid");
             Ok(())
         }
+        Command::Config {
+            command: ConfigCommand::Show,
+        } => {
+            home.validate()?;
+            let _lock = home.lock()?;
+            let resolved = ethos_core::config::load_with_sources(&home.path.join("config.toml"))?;
+            println!("home = {} ({})", home.path.display(), home.source.as_str());
+            println!("schema_version = {} (file)", resolved.config.schema_version);
+            println!(
+                "logging.level = {} ({})",
+                resolved.config.logging.level, resolved.logging_source
+            );
+            println!(
+                "shutdown.grace_seconds = {} ({})",
+                resolved.config.shutdown.grace_seconds, resolved.shutdown_source
+            );
+            Ok(())
+        }
         _ => Err(ethos_core::Error::new(
             "unavailable",
             "instance command is being implemented",
