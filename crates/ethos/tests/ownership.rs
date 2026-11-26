@@ -60,6 +60,16 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
     let mut second_owner = start(&second);
     wait_owned(&first, &mut first_owner);
     wait_owned(&second, &mut second_owner);
+    assert!(
+        !ethos_core::state::inspect(&first.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+    assert!(
+        !ethos_core::state::inspect(&second.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
     let collision = command(&first, "run").output().unwrap();
     assert_eq!(collision.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&collision.stderr).contains("instance_busy"));
@@ -72,12 +82,28 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
     assert!(result.success());
     assert!(first_owner.0.wait().unwrap().success());
     assert!(first.join("instance.lock").exists());
+    assert!(
+        ethos_core::state::inspect(&first.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
     assert!(second_owner.0.try_wait().unwrap().is_none());
 
     second_owner.0.kill().unwrap();
     assert!(!second_owner.0.wait().unwrap().success());
+    let dirty = ethos_core::state::inspect(&second.join("state.sqlite")).unwrap();
+    assert!(!dirty.clean_shutdown);
+    assert_eq!(dirty.run_generation, 1);
     let mut replacement = start(&second);
     wait_owned(&second, &mut replacement);
+    let restarted = ethos_core::state::inspect(&second.join("state.sqlite")).unwrap();
+    assert!(!restarted.clean_shutdown);
+    assert_eq!(restarted.run_generation, 2);
+    assert!(
+        fs::read_to_string(second.with_extension("stderr"))
+            .unwrap()
+            .contains("interrupted prior run detected")
+    );
     assert!(second.join("instance.lock").exists());
     drop(replacement);
     fs::remove_dir_all(root).unwrap();

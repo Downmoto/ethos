@@ -19,7 +19,8 @@ pub fn initialise(path: &Path) -> Result<(), Error> {
         .open(path)
         .map_err(|e| Error::new("invalid_config", format!("{}: {e}", path.display())))?;
     drop(file);
-    let mut db = Connection::open(path).map_err(db_error)?;
+    let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(db_error)?;
     let tx = db.transaction().map_err(db_error)?;
     tx.execute_batch(
         "CREATE TABLE instance_state (
@@ -82,7 +83,8 @@ pub fn inspect(path: &Path) -> Result<InstanceState, Error> {
 
 pub fn begin_run(path: &Path) -> Result<InstanceState, Error> {
     let prior = inspect(path)?;
-    let mut db = Connection::open(path).map_err(db_error)?;
+    let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(db_error)?;
     db.pragma_update(None, "foreign_keys", "ON")
         .map_err(db_error)?;
     let tx = db.transaction().map_err(db_error)?;
@@ -101,26 +103,33 @@ pub fn begin_run(path: &Path) -> Result<InstanceState, Error> {
 }
 
 pub fn finish_run(path: &Path) -> Result<(), Error> {
-    let mut db = Connection::open(path).map_err(db_error)?;
-    let tx = db.transaction().map_err(db_error)?;
+    let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(shutdown_error)?;
+    db.pragma_update(None, "foreign_keys", "ON")
+        .map_err(shutdown_error)?;
+    let tx = db.transaction().map_err(shutdown_error)?;
     let changed = tx
         .execute(
             "UPDATE instance_state SET clean_shutdown = 1 WHERE singleton = 1",
             [],
         )
-        .map_err(db_error)?;
+        .map_err(shutdown_error)?;
     if changed != 1 {
         return Err(Error::new(
             "critical_failure",
             "state.sqlite instance row missing during shutdown",
         ));
     }
-    tx.commit().map_err(db_error)?;
+    tx.commit().map_err(shutdown_error)?;
     Ok(())
 }
 
 fn db_error(e: rusqlite::Error) -> Error {
     Error::new("invalid_config", format!("state.sqlite: {e}"))
+}
+
+fn shutdown_error(e: rusqlite::Error) -> Error {
+    Error::new("critical_failure", format!("state.sqlite: {e}"))
 }
 
 #[cfg(test)]
@@ -156,6 +165,52 @@ mod tests {
         db.execute_batch("PRAGMA user_version = 1; DELETE FROM instance_state")
             .unwrap();
         assert!(inspect(&path).is_err());
+        drop(db);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_extra_rows_and_corrupt_database() {
+        let path =
+            std::env::temp_dir().join(format!("ethos-state-{}.sqlite", uuid::Uuid::new_v4()));
+        initialise(&path).unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "DROP TABLE instance_state;
+             CREATE TABLE instance_state (singleton INTEGER, instance_id TEXT, clean_shutdown INTEGER, run_generation INTEGER);
+             INSERT INTO instance_state VALUES (1, 'one', 1, 0), (2, 'two', 1, 0);",
+        )
+        .unwrap();
+        assert!(inspect(&path).is_err());
+        drop(db);
+        fs::remove_file(&path).unwrap();
+        assert!(begin_run(&path).is_err());
+        assert!(finish_run(&path).is_err());
+        assert!(!path.exists());
+
+        fs::write(&path, b"not a SQLite database").unwrap();
+        assert!(inspect(&path).is_err());
+        assert!(begin_run(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"not a SQLite database");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn interrupted_transaction_keeps_previous_marker() {
+        let path =
+            std::env::temp_dir().join(format!("ethos-state-{}.sqlite", uuid::Uuid::new_v4()));
+        initialise(&path).unwrap();
+        let mut db = Connection::open(&path).unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute(
+            "UPDATE instance_state SET clean_shutdown = 0, run_generation = 1",
+            [],
+        )
+        .unwrap();
+        drop(tx);
+        let state = inspect(&path).unwrap();
+        assert!(state.clean_shutdown);
+        assert_eq!(state.run_generation, 0);
         drop(db);
         fs::remove_file(path).unwrap();
     }
