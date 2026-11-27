@@ -1,5 +1,5 @@
 use crate::Error;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 #[derive(Clone, Copy)]
@@ -14,6 +14,12 @@ pub enum StopOutcome {
     Completed,
     Suspended,
     Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceCause {
+    pub service: &'static str,
+    pub code: &'static str,
 }
 
 pub trait Service {
@@ -62,11 +68,37 @@ impl Registry {
             .map(|&index| self.services[index].spec().name)
     }
 
-    pub fn start_all(&mut self, interrupted: bool, deadline: Instant) -> Result<(), Error> {
+    pub fn start_all(
+        &mut self,
+        interrupted: bool,
+        deadline: Instant,
+    ) -> Result<Vec<ServiceCause>, Error> {
+        let mut unavailable = HashSet::new();
+        let mut causes = Vec::new();
         for position in 0..self.order.len() {
             let index = self.order[position];
             let service = &mut self.services[index];
-            let name = service.spec().name;
+            let spec = service.spec();
+            let name = spec.name;
+            if spec
+                .dependencies
+                .iter()
+                .any(|dependency| unavailable.contains(dependency))
+            {
+                if spec.critical {
+                    self.stop_all(deadline);
+                    return Err(Error::new(
+                        "critical_failure",
+                        format!("critical service {name} depends on an unavailable service"),
+                    ));
+                }
+                unavailable.insert(name);
+                causes.push(ServiceCause {
+                    service: name,
+                    code: "dependency_unavailable",
+                });
+                continue;
+            }
             self.started[index] = true;
             let result = service.start().and_then(|()| {
                 if interrupted {
@@ -75,14 +107,32 @@ impl Registry {
                 service.health()
             });
             if let Err(error) = result {
-                self.stop_all(deadline);
-                return Err(Error::new(
-                    "critical_failure",
-                    format!("service {name} failed ({}): {}", error.code, error.message),
-                ));
+                if spec.critical {
+                    self.stop_all(deadline);
+                    return Err(Error::new(
+                        "critical_failure",
+                        format!("service {name} failed ({}): {}", error.code, error.message),
+                    ));
+                }
+                match service.stop(deadline) {
+                    Ok(StopOutcome::Completed | StopOutcome::Suspended) => {
+                        self.started[index] = false;
+                        unavailable.insert(name);
+                        causes.push(ServiceCause {
+                            service: name,
+                            code: error.code,
+                        });
+                    }
+                    Ok(StopOutcome::Unknown) | Err(_) => {
+                        return Err(Error::new(
+                            "critical_failure",
+                            format!("optional service {name} could not be isolated"),
+                        ));
+                    }
+                }
             }
         }
-        Ok(())
+        Ok(causes)
     }
 
     pub fn stop_all(&mut self, deadline: Instant) -> StopOutcome {
@@ -204,6 +254,7 @@ mod tests {
         spec: ServiceSpec,
         events: Arc<Mutex<Vec<String>>>,
         fail_on: Option<&'static str>,
+        stop_outcome: StopOutcome,
     }
 
     impl Traced {
@@ -235,7 +286,7 @@ mod tests {
         }
         fn stop(&mut self, _: Instant) -> Result<StopOutcome, Error> {
             self.step("stop")?;
-            Ok(StopOutcome::Completed)
+            Ok(self.stop_outcome)
         }
     }
 
@@ -253,6 +304,26 @@ mod tests {
             },
             events: Arc::clone(events),
             fail_on,
+            stop_outcome: StopOutcome::Completed,
+        })
+    }
+
+    fn optional(
+        name: &'static str,
+        dependencies: &'static [&'static str],
+        events: &Arc<Mutex<Vec<String>>>,
+        fail_on: &'static str,
+        stop_outcome: StopOutcome,
+    ) -> Box<dyn Service> {
+        Box::new(Traced {
+            spec: ServiceSpec {
+                name,
+                dependencies,
+                critical: false,
+            },
+            events: Arc::clone(events),
+            fail_on: Some(fail_on),
+            stop_outcome,
         })
     }
 
@@ -326,5 +397,96 @@ mod tests {
         registry.start_all(false, deadline).unwrap();
         assert_eq!(registry.stop_all(deadline), StopOutcome::Unknown);
         assert_eq!(events.lock().unwrap().last().unwrap(), "stop:api");
+    }
+
+    #[test]
+    fn optional_failure_isolates_dependents_and_keeps_unrelated_services() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut registry = Registry::new(vec![
+            optional(
+                "provider",
+                &["control"],
+                &events,
+                "recover",
+                StopOutcome::Completed,
+            ),
+            optional(
+                "research",
+                &["provider"],
+                &events,
+                "start",
+                StopOutcome::Completed,
+            ),
+            traced("metrics", &[], &events, None),
+            traced("control", &[], &events, None),
+        ])
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let causes = registry.start_all(true, deadline).unwrap();
+        assert_eq!(
+            causes,
+            [
+                ServiceCause {
+                    service: "provider",
+                    code: "fixture_failure"
+                },
+                ServiceCause {
+                    service: "research",
+                    code: "dependency_unavailable"
+                }
+            ]
+        );
+        assert_eq!(registry.stop_all(deadline), StopOutcome::Completed);
+        let events = events.lock().unwrap();
+        assert!(events.contains(&"start:metrics".to_string()));
+        assert!(!events.contains(&"start:research".to_string()));
+        assert!(events.contains(&"stop:control".to_string()));
+    }
+
+    #[test]
+    fn critical_dependent_blocks_readiness() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut registry = Registry::new(vec![
+            traced("api", &["provider"], &events, None),
+            optional(
+                "provider",
+                &["control"],
+                &events,
+                "start",
+                StopOutcome::Completed,
+            ),
+            traced("control", &[], &events, None),
+        ])
+        .unwrap();
+        let error = registry
+            .start_all(false, Instant::now() + Duration::from_secs(1))
+            .unwrap_err();
+        assert_eq!(error.code, "critical_failure");
+        assert!(error.message.contains("api"));
+        let events = events.lock().unwrap();
+        assert!(!events.contains(&"start:api".to_string()));
+        assert_eq!(events.last().unwrap(), "stop:control");
+    }
+
+    #[test]
+    fn uncertain_optional_cleanup_fails_closed() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut registry = Registry::new(vec![
+            optional(
+                "provider",
+                &["control"],
+                &events,
+                "health",
+                StopOutcome::Unknown,
+            ),
+            traced("control", &[], &events, None),
+        ])
+        .unwrap();
+        let error = registry
+            .start_all(false, Instant::now() + Duration::from_secs(1))
+            .unwrap_err();
+        assert_eq!(error.code, "critical_failure");
+        assert!(error.message.contains("could not be isolated"));
+        assert_eq!(events.lock().unwrap().last().unwrap(), "stop:provider");
     }
 }
