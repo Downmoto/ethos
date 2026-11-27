@@ -1,4 +1,5 @@
 use crate::Error;
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -16,7 +17,7 @@ pub enum StopOutcome {
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct ServiceCause {
     pub service: &'static str,
     pub code: &'static str,

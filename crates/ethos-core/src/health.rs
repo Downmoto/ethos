@@ -1,1 +1,209 @@
-// Instance health is implemented in slice 6.
+use crate::{Error, lifecycle::ServiceCause};
+use serde::Serialize;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Starting,
+    Ready,
+    Degraded,
+    Maintenance,
+    Stopping,
+    Stopped,
+    Failed,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Status {
+    pub instance_id: String,
+    pub run_generation: i64,
+    pub config_generation: u64,
+    pub state: State,
+    pub live: bool,
+    pub ready: bool,
+    pub admitting: bool,
+    pub degraded: Vec<ServiceCause>,
+}
+
+struct Inner {
+    instance_id: String,
+    run_generation: i64,
+    config_generation: u64,
+    state: State,
+    degraded: Vec<ServiceCause>,
+    active: usize,
+}
+
+#[derive(Clone)]
+pub struct Health(Arc<Mutex<Inner>>);
+
+pub struct Admission(Arc<Mutex<Inner>>);
+
+impl Health {
+    pub fn new(instance_id: String, run_generation: i64) -> Self {
+        Self(Arc::new(Mutex::new(Inner {
+            instance_id,
+            run_generation,
+            config_generation: 0,
+            state: State::Starting,
+            degraded: Vec::new(),
+            active: 0,
+        })))
+    }
+
+    pub fn status(&self) -> Status {
+        let inner = self.0.lock().unwrap();
+        let ready = matches!(inner.state, State::Ready | State::Degraded);
+        Status {
+            instance_id: inner.instance_id.clone(),
+            run_generation: inner.run_generation,
+            config_generation: inner.config_generation,
+            state: inner.state,
+            live: !matches!(inner.state, State::Stopped | State::Failed),
+            ready,
+            admitting: ready,
+            degraded: inner.degraded.clone(),
+        }
+    }
+
+    pub fn publish_ready(&self, degraded: Vec<ServiceCause>) -> Result<(), Error> {
+        let mut inner = self.0.lock().unwrap();
+        if inner.state != State::Starting {
+            return Err(invalid_transition(inner.state));
+        }
+        inner.state = if degraded.is_empty() {
+            State::Ready
+        } else {
+            State::Degraded
+        };
+        inner.degraded = degraded;
+        Ok(())
+    }
+
+    pub fn admit(&self) -> Result<Admission, Error> {
+        let mut inner = self.0.lock().unwrap();
+        if !matches!(inner.state, State::Ready | State::Degraded) {
+            return Err(Error::new("unavailable", "admission is closed"));
+        }
+        inner.active += 1;
+        Ok(Admission(Arc::clone(&self.0)))
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.0.lock().unwrap().active
+    }
+
+    pub fn enter_maintenance(&self) -> Result<(), Error> {
+        let mut inner = self.0.lock().unwrap();
+        if !matches!(inner.state, State::Ready | State::Degraded) {
+            return Err(invalid_transition(inner.state));
+        }
+        inner.state = State::Maintenance;
+        Ok(())
+    }
+
+    pub fn leave_maintenance(&self, critical_healthy: bool) -> Result<(), Error> {
+        let mut inner = self.0.lock().unwrap();
+        if inner.state != State::Maintenance {
+            return Err(invalid_transition(inner.state));
+        }
+        if !critical_healthy {
+            return Err(Error::new(
+                "critical_failure",
+                "critical service health or recovery is unresolved",
+            ));
+        }
+        inner.state = if inner.degraded.is_empty() {
+            State::Ready
+        } else {
+            State::Degraded
+        };
+        Ok(())
+    }
+
+    pub fn begin_stop(&self) -> Result<(), Error> {
+        let mut inner = self.0.lock().unwrap();
+        if matches!(inner.state, State::Stopped | State::Failed) {
+            return Err(invalid_transition(inner.state));
+        }
+        inner.state = State::Stopping;
+        Ok(())
+    }
+
+    pub fn finish_stop(&self, clean: bool) -> Result<(), Error> {
+        let mut inner = self.0.lock().unwrap();
+        if inner.state != State::Stopping {
+            return Err(invalid_transition(inner.state));
+        }
+        inner.state = if clean { State::Stopped } else { State::Failed };
+        Ok(())
+    }
+
+    pub fn increment_config_generation(&self) {
+        self.0.lock().unwrap().config_generation += 1;
+    }
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().active -= 1;
+    }
+}
+
+fn invalid_transition(state: State) -> Error {
+    Error::new(
+        "invalid_request",
+        format!("invalid lifecycle transition from {state:?}"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maintenance_closes_admission_but_preserves_admitted_work() {
+        let health = Health::new("instance".into(), 1);
+        assert_eq!(health.status().state, State::Starting);
+        assert!(!health.status().ready);
+        assert!(health.admit().is_err());
+        health.publish_ready(Vec::new()).unwrap();
+        let admitted = health.admit().unwrap();
+        health.enter_maintenance().unwrap();
+        assert_eq!(health.status().state, State::Maintenance);
+        assert!(!health.status().admitting);
+        assert_eq!(health.active_count(), 1);
+        assert!(health.admit().is_err());
+        assert!(health.leave_maintenance(false).is_err());
+        assert_eq!(health.status().state, State::Maintenance);
+        drop(admitted);
+        assert_eq!(health.active_count(), 0);
+        health.leave_maintenance(true).unwrap();
+        assert!(health.status().admitting);
+    }
+
+    #[test]
+    fn degraded_and_stopping_status_are_consistent() {
+        let health = Health::new("instance".into(), 4);
+        health
+            .publish_ready(vec![ServiceCause {
+                service: "provider",
+                code: "unavailable",
+            }])
+            .unwrap();
+        health.increment_config_generation();
+        let status = health.status();
+        assert_eq!(status.state, State::Degraded);
+        assert!(status.live && status.ready && status.admitting);
+        assert_eq!(status.config_generation, 1);
+        assert_eq!(status.degraded[0].service, "provider");
+        health.begin_stop().unwrap();
+        let stopping = health.status();
+        assert!(stopping.live);
+        assert!(!stopping.ready && !stopping.admitting);
+        health.finish_stop(false).unwrap();
+        assert_eq!(health.status().state, State::Failed);
+        assert!(!health.status().live);
+    }
+}
