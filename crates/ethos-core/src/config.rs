@@ -1,27 +1,39 @@
+//! Strict instance configuration and the sources of effective values.
+
 use crate::{Error, ErrorCode};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// Configuration written when an instance home is first initialised.
 pub const INITIAL: &str =
     "schema_version = 1\n\n[logging]\nlevel = \"info\"\n\n[shutdown]\ngrace_seconds = 30\n";
 
+/// Validated values for one instance configuration snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// On-disk schema version, currently fixed at 1.
     pub schema_version: u32,
     #[serde(default)]
+    /// Restart-class logging configuration.
     pub logging: Logging,
     #[serde(default)]
+    /// Live-reloadable shutdown grace period.
     pub shutdown: Shutdown,
 }
 
+/// A configuration snapshot paired with the source of each defaultable value.
 #[derive(Clone, Debug)]
 pub struct ResolvedConfig {
+    /// Effective values after validation and defaults.
     pub config: Config,
+    /// Source of `logging.level`.
     pub logging_source: ValueSource,
+    /// Source of `shutdown.grace_seconds`.
     pub shutdown_source: ValueSource,
 }
 
+/// Whether a value was explicitly set or supplied by its default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ValueSource {
@@ -29,6 +41,7 @@ pub enum ValueSource {
     Default,
 }
 
+/// Accepted instance log levels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LogLevel {
@@ -40,6 +53,7 @@ pub enum LogLevel {
     Trace,
 }
 
+/// Configuration fields whose change requires a process restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestartField {
     SchemaVersion,
@@ -55,12 +69,14 @@ impl std::fmt::Display for RestartField {
     }
 }
 
+/// Logging values that use defaults when their TOML table or field is absent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Logging {
     pub level: LogLevel,
 }
 
+/// Shutdown values that use defaults when their TOML table or field is absent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Shutdown {
@@ -80,12 +96,14 @@ impl Default for Shutdown {
     }
 }
 
+/// Reads and validates a complete configuration file.
 pub fn load(path: &Path) -> Result<Config, Error> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| Error::new(ErrorCode::InvalidConfig, format!("{}: {e}", path.display())))?;
     parse(&text).map_err(|e| Error::new(e.code, format!("{}: {}", path.display(), e.message)))
 }
 
+/// Reads the same validated values and records which defaults were used.
 pub fn load_with_sources(path: &Path) -> Result<ResolvedConfig, Error> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| Error::new(ErrorCode::InvalidConfig, format!("{}: {e}", path.display())))?;
@@ -119,6 +137,9 @@ pub fn load_with_sources(path: &Path) -> Result<ResolvedConfig, Error> {
     })
 }
 
+/// Lists restart-required changes without modifying either snapshot.
+///
+/// `shutdown.grace_seconds` is omitted because it can be applied by reload.
 pub fn restart_fields(active: &Config, candidate: &Config) -> Vec<RestartField> {
     let mut fields = Vec::new();
     if active.schema_version != candidate.schema_version {

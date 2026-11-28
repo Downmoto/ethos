@@ -1,3 +1,5 @@
+//! Host CLI dispatch and presentation of live or stopped instance state.
+
 mod cli;
 mod control;
 mod daemon;
@@ -60,6 +62,7 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
             let data = match control::request(&home.control_path(), Operation::ConfigShow).await {
                 Ok(data) => data,
                 Err(error) if error.code == ErrorCode::Unavailable => {
+                    // A stopped read holds the lock so a daemon cannot start mid-read.
                     home.validate()?;
                     let _lock = home.lock().map_err(unreachable_owner)?;
                     let resolved = ethos_core::config::load_with_sources(&home.config_path())?;
@@ -97,6 +100,7 @@ async fn show_status(home: &ethos_core::home::Home, json: bool) -> Result<(), et
     let status = match control::request(&home.control_path(), control::Operation::Status).await {
         Ok(status) => status,
         Err(error) if error.code == ErrorCode::Unavailable => {
+            // A held lock with no reachable socket is an unavailable owner.
             home.validate()?;
             let _lock = home.lock().map_err(unreachable_owner)?;
             let prior = ethos_core::state::inspect(&home.state_path())?;

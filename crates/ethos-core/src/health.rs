@@ -1,7 +1,10 @@
+//! Publishes one lifecycle snapshot and gates admission to new work.
+
 use crate::{Error, ErrorCode, lifecycle::ServiceCause};
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
 
+/// Public lifecycle state of an instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
@@ -14,6 +17,7 @@ pub enum State {
     Failed,
 }
 
+/// Health data returned by the live status command.
 #[derive(Clone, Debug, Serialize)]
 pub struct Status {
     pub instance_id: String,
@@ -35,12 +39,15 @@ struct Inner {
     active: usize,
 }
 
+/// Shared lifecycle state and admission gate.
 #[derive(Clone)]
 pub struct Health(Arc<Mutex<Inner>>);
 
+/// Keeps one admitted operation counted until the guard is dropped.
 pub struct Admission(Arc<Mutex<Inner>>);
 
 impl Health {
+    /// Creates a starting instance with admission closed and generation zero.
     pub fn new(instance_id: String, run_generation: i64) -> Self {
         Self(Arc::new(Mutex::new(Inner {
             instance_id,
@@ -52,6 +59,7 @@ impl Health {
         })))
     }
 
+    /// Reads a consistent snapshot under the admission gate's lock.
     pub fn status(&self) -> Status {
         let inner = self.0.lock().unwrap();
         let ready = matches!(inner.state, State::Ready | State::Degraded);
@@ -67,6 +75,7 @@ impl Health {
         }
     }
 
+    /// Opens admission after startup, retaining any isolated failure causes.
     pub fn publish_ready(&self, degraded: Vec<ServiceCause>) -> Result<(), Error> {
         let mut inner = self.0.lock().unwrap();
         if inner.state != State::Starting {
@@ -81,6 +90,7 @@ impl Health {
         Ok(())
     }
 
+    /// Admits new work only while ready or degraded and returns a counting guard.
     pub fn admit(&self) -> Result<Admission, Error> {
         let mut inner = self.0.lock().unwrap();
         if !matches!(inner.state, State::Ready | State::Degraded) {
@@ -90,10 +100,12 @@ impl Health {
         Ok(Admission(Arc::clone(&self.0)))
     }
 
+    /// Counts operations whose admission guards are still alive.
     pub fn active_count(&self) -> usize {
         self.0.lock().unwrap().active
     }
 
+    /// Closes admission while leaving already admitted work counted.
     pub fn enter_maintenance(&self) -> Result<(), Error> {
         let mut inner = self.0.lock().unwrap();
         if !matches!(inner.state, State::Ready | State::Degraded) {
@@ -103,6 +115,7 @@ impl Health {
         Ok(())
     }
 
+    /// Reopens admission only when critical services are healthy.
     pub fn leave_maintenance(&self, critical_healthy: bool) -> Result<(), Error> {
         let mut inner = self.0.lock().unwrap();
         if inner.state != State::Maintenance {
@@ -122,6 +135,7 @@ impl Health {
         Ok(())
     }
 
+    /// Publishes stopping and closes admission before service shutdown.
     pub fn begin_stop(&self) -> Result<(), Error> {
         let mut inner = self.0.lock().unwrap();
         if matches!(inner.state, State::Stopped | State::Failed) {
@@ -131,6 +145,7 @@ impl Health {
         Ok(())
     }
 
+    /// Publishes the final in-memory state after shutdown has resolved.
     pub fn finish_stop(&self, clean: bool) -> Result<(), Error> {
         let mut inner = self.0.lock().unwrap();
         if inner.state != State::Stopping {
@@ -140,6 +155,7 @@ impl Health {
         Ok(())
     }
 
+    /// Records one successfully applied configuration reload.
     pub fn increment_config_generation(&self) {
         self.0.lock().unwrap().config_generation += 1;
     }

@@ -1,6 +1,9 @@
+//! Clap definitions for instance administration commands.
+
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+/// Top-level command and optional home selection.
 #[derive(Parser)]
 #[command(version, about = "Ethos instance administration")]
 pub struct Cli {
@@ -10,6 +13,7 @@ pub struct Cli {
     pub command: Command,
 }
 
+/// Commands accepted by the 0.1 binary.
 #[derive(Subcommand)]
 pub enum Command {
     Init,
@@ -30,12 +34,14 @@ pub enum Command {
     Stop,
 }
 
+/// Configuration inspection commands.
 #[derive(Subcommand)]
 pub enum ConfigCommand {
     Check,
     Show,
 }
 
+/// Admission-gate transitions for a running instance.
 #[derive(Subcommand)]
 pub enum MaintenanceCommand {
     Enter,

@@ -1,3 +1,5 @@
+//! Foreground instance ownership, service startup, and signal-driven shutdown.
+
 use crate::control::Control;
 use ethos_core::{
     Error, ErrorCode,
@@ -11,6 +13,7 @@ use std::fs::File;
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{SignalKind, signal};
 
+// Keeping the lock handle here ties ownership to the full daemon lifetime.
 struct Owner {
     home: Home,
     _lock: File,
@@ -19,6 +22,7 @@ struct Owner {
 }
 
 impl Owner {
+    // Validation and the dirty database marker precede all service startup.
     fn acquire(home: Home) -> Result<Self, Error> {
         home.validate()?;
         let lock = home.lock()?;
@@ -33,6 +37,7 @@ impl Owner {
     }
 }
 
+/// Runs one owned instance until a signal or control-loop failure begins shutdown.
 pub async fn run(home: Home) -> Result<(), Error> {
     let mut interrupt = signal(SignalKind::interrupt())
         .map_err(|e| Error::new(ErrorCode::CriticalFailure, format!("SIGINT handler: {e}")))?;
@@ -61,6 +66,7 @@ pub async fn run(home: Home) -> Result<(), Error> {
     let deadline = Instant::now() + grace;
     health.begin_stop()?;
     let outcome = services.stop_all(deadline);
+    // The prior dirty marker remains until every authoritative outcome is known.
     let result = if let Err(error) = serving {
         Err(error)
     } else if outcome == StopOutcome::Unknown || health.active_count() != 0 {

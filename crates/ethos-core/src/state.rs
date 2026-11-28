@@ -1,16 +1,23 @@
+//! Durable instance identity and the clean shutdown marker.
+
 use crate::{Error, ErrorCode};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+/// Last committed lifecycle values from the singleton database row.
 #[derive(Debug)]
 pub struct InstanceState {
+    /// Identity retained across runs of the same home.
     pub instance_id: String,
+    /// True when the prior run ended cleanly or the instance has never run.
     pub clean_shutdown: bool,
+    /// Number of runs whose dirty startup marker was committed.
     pub run_generation: i64,
 }
 
+/// Creates schema version 1 and its initial clean singleton row.
 pub fn initialise(path: &Path) -> Result<(), Error> {
     let file = OpenOptions::new()
         .write(true)
@@ -44,6 +51,7 @@ pub fn initialise(path: &Path) -> Result<(), Error> {
         .map_err(|e| Error::new(ErrorCode::InvalidConfig, e.to_string()))
 }
 
+/// Checks schema, integrity, and singleton cardinality before returning state.
 pub fn inspect(path: &Path) -> Result<InstanceState, Error> {
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(db_error)?;
@@ -81,6 +89,9 @@ pub fn inspect(path: &Path) -> Result<InstanceState, Error> {
     Ok(row)
 }
 
+/// Commits the dirty marker and next generation, returning the prior row.
+///
+/// Callers use the prior `clean_shutdown` value to decide whether recovery is needed.
 pub fn begin_run(path: &Path) -> Result<InstanceState, Error> {
     let prior = inspect(path)?;
     let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
@@ -102,6 +113,7 @@ pub fn begin_run(path: &Path) -> Result<InstanceState, Error> {
     Ok(prior)
 }
 
+/// Marks a run clean after the coordinator has verified every work outcome.
 pub fn finish_run(path: &Path) -> Result<(), Error> {
     let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(shutdown_error)?;

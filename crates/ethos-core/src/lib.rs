@@ -1,3 +1,5 @@
+//! Shared instance configuration, ownership, lifecycle, and health primitives.
+
 pub mod config;
 pub mod health;
 pub mod home;
@@ -6,6 +8,7 @@ pub mod state;
 
 use serde::{Deserialize, Serialize};
 
+/// Stable machine-readable code used by CLI errors and degraded service causes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
@@ -20,6 +23,7 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    /// Returns the spelling used in diagnostics and the local control protocol.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::InvalidRequest => "invalid_request",
@@ -40,6 +44,7 @@ impl std::fmt::Display for ErrorCode {
     }
 }
 
+/// Error with a stable code and a diagnostic intended for a human reader.
 #[derive(Debug)]
 pub struct Error {
     pub code: ErrorCode,
@@ -47,6 +52,7 @@ pub struct Error {
 }
 
 impl Error {
+    /// Constructs an error without altering its machine-readable code.
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,

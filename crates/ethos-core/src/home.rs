@@ -1,8 +1,11 @@
+//! Resolves instance homes and checks ownership of managed paths.
+
 use crate::{Error, ErrorCode, config, state};
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+/// Layer that selected the home path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Argument,
@@ -11,6 +14,7 @@ pub enum Source {
 }
 
 impl Source {
+    /// Returns the source label shown by the CLI.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Argument => "argument",
@@ -20,20 +24,26 @@ impl Source {
     }
 }
 
+/// Resolved home path and its selection source.
 pub struct Home {
+    /// Canonical absolute home path, or a new path under a canonical parent.
     pub path: PathBuf,
+    /// Layer that supplied the selected path.
     pub source: Source,
 }
 
 impl Home {
+    /// Path to the owner-edited instance configuration.
     pub fn config_path(&self) -> PathBuf {
         self.path.join("config.toml")
     }
 
+    /// Path to the lifecycle database.
     pub fn state_path(&self) -> PathBuf {
         self.path.join("state.sqlite")
     }
 
+    /// Path to the private local administration socket.
     pub fn control_path(&self) -> PathBuf {
         self.path.join("run/control.sock")
     }
@@ -46,6 +56,10 @@ impl Home {
         self.path.join("run")
     }
 
+    /// Selects `--home`, then `ETHOS_HOME`, then `~/.ethos`.
+    ///
+    /// Existing homes are canonicalised. For a new home, its existing parent is
+    /// canonicalised before appending the requested directory name.
     pub fn resolve(argument: Option<&Path>) -> Result<Self, Error> {
         let (chosen, source) = if let Some(path) = argument {
             (path.to_path_buf(), Source::Argument)
@@ -87,6 +101,9 @@ impl Home {
         Ok(Self { path, source })
     }
 
+    /// Creates a private home once or validates an existing complete home.
+    ///
+    /// Partial homes are rejected without replacing their configuration or state.
     pub fn initialise(&self) -> Result<(), Error> {
         if self.path.exists() {
             private(&self.path, false)?;
@@ -146,6 +163,7 @@ impl Home {
         Ok(())
     }
 
+    /// Holds exclusive ownership until the returned file handle is dropped.
     pub fn lock(&self) -> Result<File, Error> {
         let path = self.lock_path();
         if path.symlink_metadata().is_ok() {
@@ -174,6 +192,7 @@ impl Home {
         Ok(file)
     }
 
+    /// Checks managed paths for type, owner, and private permissions.
     pub fn validate(&self) -> Result<(), Error> {
         private(&self.path, false)?;
         private(&self.lock_path(), true)?;
@@ -184,6 +203,7 @@ impl Home {
 }
 
 fn private(path: &Path, file: bool) -> Result<(), Error> {
+    // Inspect the path itself so a symlink cannot pass by pointing at a private file.
     let meta = fs::symlink_metadata(path)
         .map_err(|e| Error::new(ErrorCode::InvalidConfig, format!("{}: {e}", path.display())))?;
     if meta.file_type().is_symlink()
@@ -204,6 +224,8 @@ fn private(path: &Path, file: bool) -> Result<(), Error> {
 }
 
 fn write_config(path: &Path) -> Result<(), Error> {
+    // Sync the temporary file and parent directory around the rename so init
+    // does not report a durable configuration before the directory entry is saved.
     let temp = path.with_file_name(format!(".config.{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
         use std::io::Write;

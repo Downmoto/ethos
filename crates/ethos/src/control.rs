@@ -1,3 +1,5 @@
+//! Private, versioned administration protocol over the instance Unix socket.
+
 use ethos_core::{
     Error, ErrorCode,
     config::{self, ResolvedConfig},
@@ -16,6 +18,7 @@ use tokio::net::{UnixListener, UnixStream};
 
 const MAX_REQUEST: u64 = 64 * 1024;
 
+/// Operations accepted by the local control socket.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
@@ -26,6 +29,7 @@ pub enum Operation {
     MaintenanceLeave,
 }
 
+/// Lifecycle service that owns the listener and handles one request at a time.
 #[derive(Clone)]
 pub struct Control {
     path: PathBuf,
@@ -33,6 +37,7 @@ pub struct Control {
 }
 
 impl Control {
+    /// Creates the service without binding its socket.
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
@@ -40,6 +45,10 @@ impl Control {
         }
     }
 
+    /// Serves requests after the lifecycle registry has started the listener.
+    ///
+    /// Serial handling keeps config replacement and generation changes ordered
+    /// with later `config_show` and `status` requests.
     pub async fn serve(
         &self,
         health: &Health,
@@ -80,6 +89,7 @@ impl Service for Control {
     }
 
     fn start(&mut self) -> Result<(), Error> {
+        // An old path can be removed only when it is still an owner-owned socket.
         match fs::symlink_metadata(&self.path) {
             Ok(metadata) => {
                 let home = fs::metadata(self.path.parent().unwrap().parent().unwrap())
@@ -141,6 +151,7 @@ async fn handle(
     active: &mut ResolvedConfig,
     home: &Home,
 ) -> Result<(), Error> {
+    // Read until the client closes its write half, with a size and time limit.
     let mut bytes = Vec::new();
     let read = tokio::time::timeout(
         Duration::from_secs(5),
@@ -199,6 +210,7 @@ fn reload(
     home: &Home,
     health: &Health,
 ) -> Result<serde_json::Value, Error> {
+    // Validate the whole candidate before changing the active snapshot.
     let candidate = config::load_with_sources(&home.config_path())?;
     let fields = config::restart_fields(&active.config, &candidate.config);
     if !fields.is_empty() {
@@ -219,6 +231,7 @@ fn reload(
     Ok(serde_json::json!(health.status()))
 }
 
+/// Encodes effective values and their sources for both live and stopped CLI reads.
 pub fn config_data(active: &ResolvedConfig) -> serde_json::Value {
     serde_json::json!({
         "schema_version": active.config.schema_version,
@@ -233,6 +246,7 @@ fn failure(code: ErrorCode, message: &str) -> serde_json::Value {
     serde_json::json!({"v":1,"ok":false,"error":{"code":code,"message":message}})
 }
 
+/// Sends one operation and interprets the versioned response and stable error code.
 pub async fn request(
     path: &std::path::Path,
     operation: Operation,

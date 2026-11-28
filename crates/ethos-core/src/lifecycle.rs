@@ -1,36 +1,54 @@
+//! Orders services, isolates optional failures, and tracks shutdown outcomes.
+
 use crate::{Error, ErrorCode};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+/// Static identity and dependencies used to build the service graph.
 #[derive(Clone, Copy)]
 pub struct ServiceSpec {
+    /// Unique service name within one registry.
     pub name: &'static str,
+    /// Names of services that must start before this one.
     pub dependencies: &'static [&'static str],
+    /// Whether failure prevents the instance from becoming ready.
     pub critical: bool,
 }
 
+/// The service's answer about work still in progress when it stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopOutcome {
+    /// All authoritative work has a known completed outcome.
     Completed,
+    /// Unfinished work has a durable suspension point.
     Suspended,
+    /// The outcome cannot be established safely.
     Unknown,
 }
 
+/// Stable cause reported for an isolated service or dependent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct ServiceCause {
     pub service: &'static str,
     pub code: ErrorCode,
 }
 
+/// Hooks the coordinator calls in dependency order, or reverse order on stop.
 pub trait Service {
+    /// Describes this service without starting it.
     fn spec(&self) -> ServiceSpec;
+    /// Acquires resources needed to serve requests.
     fn start(&mut self) -> Result<(), Error>;
+    /// Resolves state left by an interrupted prior run before dependents start.
     fn recover(&mut self) -> Result<(), Error>;
+    /// Checks whether the started service can still fulfil its role.
     fn health(&self) -> Result<(), Error>;
+    /// Stops within the shared deadline and reports the durability of its work.
     fn stop(&mut self, deadline: Instant) -> Result<StopOutcome, Error>;
 }
 
+/// Validated service graph and record of services still needing a stop call.
 pub struct Registry {
     services: Vec<Box<dyn Service>>,
     order: Vec<usize>,
@@ -38,6 +56,7 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// Rejects duplicate names, missing dependencies, and cycles before startup.
     pub fn new(services: Vec<Box<dyn Service>>) -> Result<Self, Error> {
         let mut names = HashMap::new();
         for (index, service) in services.iter().enumerate() {
@@ -63,12 +82,14 @@ impl Registry {
         })
     }
 
+    /// Iterates through service names in startup order.
     pub fn ordered_names(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.order
             .iter()
             .map(|&index| self.services[index].spec().name)
     }
 
+    /// Checks every critical service that the registry still considers started.
     pub fn critical_healthy(&self) -> bool {
         self.order.iter().all(|&index| {
             let service = &self.services[index];
@@ -76,6 +97,10 @@ impl Registry {
         })
     }
 
+    /// Starts services in graph order and recovers an interrupted run before dependents.
+    ///
+    /// A started optional service is isolated only after it stops with a known
+    /// outcome. An unresolved failure prevents readiness.
     pub fn start_all(
         &mut self,
         interrupted: bool,
@@ -107,6 +132,7 @@ impl Registry {
                 });
                 continue;
             }
+            // A failed start may have acquired resources, so shutdown must visit it.
             self.started[index] = true;
             let result = service.start().and_then(|()| {
                 if interrupted {
@@ -143,6 +169,9 @@ impl Registry {
         Ok(causes)
     }
 
+    /// Stops started services in reverse order using one deadline.
+    ///
+    /// An unknown outcome leaves the remaining services marked as started.
     pub fn stop_all(&mut self, deadline: Instant) -> StopOutcome {
         let mut outcome = StopOutcome::Completed;
         for &index in self.order.iter().rev() {
