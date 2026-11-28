@@ -29,6 +29,13 @@ pub enum Operation {
     MaintenanceLeave,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    v: u8,
+    op: Operation,
+}
+
 /// Lifecycle service that owns the listener and handles one request at a time.
 #[derive(Clone)]
 pub struct Control {
@@ -43,6 +50,18 @@ impl Control {
             path,
             listener: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn remove_owned_socket(&self, metadata: &fs::Metadata, reason: &str) -> Result<(), Error> {
+        let home =
+            fs::metadata(self.path.parent().unwrap().parent().unwrap()).map_err(control_io)?;
+        if !metadata.file_type().is_socket() || metadata.uid() != home.uid() {
+            return Err(Error::new(
+                ErrorCode::InvalidConfig,
+                format!("{} {reason}", self.path.display()),
+            ));
+        }
+        fs::remove_file(&self.path).map_err(control_io)
     }
 
     /// Serves requests after the lifecycle registry has started the listener.
@@ -91,17 +110,7 @@ impl Service for Control {
     fn start(&mut self) -> Result<(), Error> {
         // An old path can be removed only when it is still an owner-owned socket.
         match fs::symlink_metadata(&self.path) {
-            Ok(metadata) => {
-                let home = fs::metadata(self.path.parent().unwrap().parent().unwrap())
-                    .map_err(control_io)?;
-                if !metadata.file_type().is_socket() || metadata.uid() != home.uid() {
-                    return Err(Error::new(
-                        ErrorCode::InvalidConfig,
-                        format!("{} is not an owner-owned socket", self.path.display()),
-                    ));
-                }
-                fs::remove_file(&self.path).map_err(control_io)?;
-            }
+            Ok(metadata) => self.remove_owned_socket(&metadata, "is not an owner-owned socket")?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(control_io(error)),
         }
@@ -131,15 +140,7 @@ impl Service for Control {
             return Ok(StopOutcome::Completed);
         }
         let metadata = fs::symlink_metadata(&self.path).map_err(control_io)?;
-        let home =
-            fs::metadata(self.path.parent().unwrap().parent().unwrap()).map_err(control_io)?;
-        if !metadata.file_type().is_socket() || metadata.uid() != home.uid() {
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
-                format!("{} changed type while running", self.path.display()),
-            ));
-        }
-        fs::remove_file(&self.path).map_err(control_io)?;
+        self.remove_owned_socket(&metadata, "changed type while running")?;
         Ok(StopOutcome::Completed)
     }
 }
@@ -163,32 +164,18 @@ async fn handle(
     let response = if read as u64 > MAX_REQUEST {
         failure(ErrorCode::InvalidRequest, "control request exceeds 64 KiB")
     } else {
-        match serde_json::from_slice::<serde_json::Value>(&bytes) {
-            Ok(value)
-                if value.as_object().is_some_and(|object| {
-                    object.len() == 2
-                        && object.get("v").and_then(serde_json::Value::as_u64) == Some(1)
-                        && object
-                            .get("op")
-                            .and_then(serde_json::Value::as_str)
-                            .is_some()
-                }) =>
-            {
-                let operation = serde_json::from_value::<Operation>(value["op"].clone()).ok();
-                let result: Result<serde_json::Value, Error> = match operation {
-                    Some(Operation::Status) => Ok(serde_json::json!(health.status())),
-                    Some(Operation::ConfigShow) => Ok(config_data(active)),
-                    Some(Operation::Reload) => reload(active, home, health),
-                    Some(Operation::MaintenanceEnter) => health
+        match serde_json::from_slice::<Request>(&bytes) {
+            Ok(Request { v: 1, op }) => {
+                let result: Result<serde_json::Value, Error> = match op {
+                    Operation::Status => Ok(serde_json::json!(health.status())),
+                    Operation::ConfigShow => Ok(config_data(active)),
+                    Operation::Reload => reload(active, home, health),
+                    Operation::MaintenanceEnter => health
                         .enter_maintenance()
                         .map(|()| serde_json::json!(health.status())),
-                    Some(Operation::MaintenanceLeave) => health
+                    Operation::MaintenanceLeave => health
                         .leave_maintenance(services.critical_healthy())
                         .map(|()| serde_json::json!(health.status())),
-                    None => Err(Error::new(
-                        ErrorCode::InvalidRequest,
-                        "unknown control operation",
-                    )),
                 };
                 match result {
                     Ok(data) => serde_json::json!({"v":1,"ok":true,"data":data}),

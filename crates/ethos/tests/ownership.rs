@@ -161,6 +161,8 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
     let oversized = vec![b'x'; 65_537];
     for invalid in [
         br#"{"v":2,"op":"status"}"#.as_slice(),
+        br#"{"v":1,"op":"unknown"}"#.as_slice(),
+        br#"{"v":1,"op":"status","extra":true}"#.as_slice(),
         br#"{"v":1,"op":"status""#.as_slice(),
         oversized.as_slice(),
     ] {
