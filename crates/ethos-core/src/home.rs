@@ -1,4 +1,4 @@
-use crate::{Error, config, state};
+use crate::{Error, ErrorCode, config, state};
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,26 @@ pub struct Home {
 }
 
 impl Home {
+    pub fn config_path(&self) -> PathBuf {
+        self.path.join("config.toml")
+    }
+
+    pub fn state_path(&self) -> PathBuf {
+        self.path.join("state.sqlite")
+    }
+
+    pub fn control_path(&self) -> PathBuf {
+        self.path.join("run/control.sock")
+    }
+
+    fn lock_path(&self) -> PathBuf {
+        self.path.join("instance.lock")
+    }
+
+    fn run_path(&self) -> PathBuf {
+        self.path.join("run")
+    }
+
     pub fn resolve(argument: Option<&Path>) -> Result<Self, Error> {
         let (chosen, source) = if let Some(path) = argument {
             (path.to_path_buf(), Source::Argument)
@@ -36,7 +56,7 @@ impl Home {
         };
         let chosen = if chosen == Path::new("~") || chosen.starts_with("~/") {
             let user_home = std::env::var_os("HOME")
-                .ok_or_else(|| Error::new("invalid_request", "HOME is unset"))?;
+                .ok_or_else(|| Error::new(ErrorCode::InvalidRequest, "HOME is unset"))?;
             PathBuf::from(user_home).join(chosen.strip_prefix("~").unwrap())
         } else {
             chosen
@@ -51,12 +71,17 @@ impl Home {
         } else {
             let parent = absolute
                 .parent()
-                .ok_or_else(|| Error::new("invalid_request", "home has no parent"))?;
+                .ok_or_else(|| Error::new(ErrorCode::InvalidRequest, "home has no parent"))?;
             let name = absolute
                 .file_name()
-                .ok_or_else(|| Error::new("invalid_request", "home has no name"))?;
+                .ok_or_else(|| Error::new(ErrorCode::InvalidRequest, "home has no name"))?;
             fs::canonicalize(parent)
-                .map_err(|e| Error::new("invalid_request", format!("{}: {e}", parent.display())))?
+                .map_err(|e| {
+                    Error::new(
+                        ErrorCode::InvalidRequest,
+                        format!("{}: {e}", parent.display()),
+                    )
+                })?
                 .join(name)
         };
         Ok(Self { path, source })
@@ -72,9 +97,9 @@ impl Home {
                 .map_err(io_error)?;
         }
         let lock = self.lock()?;
-        let config_path = self.path.join("config.toml");
-        let state_path = self.path.join("state.sqlite");
-        let run_path = self.path.join("run");
+        let config_path = self.config_path();
+        let state_path = self.state_path();
+        let run_path = self.run_path();
         let has_config = config_path.symlink_metadata().is_ok();
         let has_state = state_path.symlink_metadata().is_ok();
         if has_config != has_state {
@@ -84,7 +109,7 @@ impl Home {
                 &config_path
             };
             return Err(Error::new(
-                "invalid_config",
+                ErrorCode::InvalidConfig,
                 format!(
                     "partial instance: {} is missing; repair it manually",
                     missing.display()
@@ -101,7 +126,7 @@ impl Home {
             private(&run_path, false)?;
         } else if has_config {
             return Err(Error::new(
-                "invalid_config",
+                ErrorCode::InvalidConfig,
                 format!(
                     "partial instance: {} is missing; repair it manually",
                     run_path.display()
@@ -122,7 +147,7 @@ impl Home {
     }
 
     pub fn lock(&self) -> Result<File, Error> {
-        let path = self.path.join("instance.lock");
+        let path = self.lock_path();
         if path.symlink_metadata().is_ok() {
             private(&path, true)?;
         }
@@ -139,7 +164,7 @@ impl Home {
             let e: std::io::Error = e.into();
             if e.kind() == std::io::ErrorKind::WouldBlock {
                 Error::new(
-                    "instance_busy",
+                    ErrorCode::InstanceBusy,
                     format!("{} is owned by another process", self.path.display()),
                 )
             } else {
@@ -151,16 +176,16 @@ impl Home {
 
     pub fn validate(&self) -> Result<(), Error> {
         private(&self.path, false)?;
-        private(&self.path.join("instance.lock"), true)?;
-        private(&self.path.join("config.toml"), true)?;
-        private(&self.path.join("state.sqlite"), true)?;
-        private(&self.path.join("run"), false)
+        private(&self.lock_path(), true)?;
+        private(&self.config_path(), true)?;
+        private(&self.state_path(), true)?;
+        private(&self.run_path(), false)
     }
 }
 
 fn private(path: &Path, file: bool) -> Result<(), Error> {
     let meta = fs::symlink_metadata(path)
-        .map_err(|e| Error::new("invalid_config", format!("{}: {e}", path.display())))?;
+        .map_err(|e| Error::new(ErrorCode::InvalidConfig, format!("{}: {e}", path.display())))?;
     if meta.file_type().is_symlink()
         || (file && !meta.is_file())
         || (!file && !meta.is_dir())
@@ -168,7 +193,7 @@ fn private(path: &Path, file: bool) -> Result<(), Error> {
         || meta.mode() & 0o077 != 0
     {
         return Err(Error::new(
-            "invalid_config",
+            ErrorCode::InvalidConfig,
             format!(
                 "{} has unsafe type, owner, or permissions; repair it manually",
                 path.display()
@@ -204,7 +229,7 @@ fn write_config(path: &Path) -> Result<(), Error> {
 }
 
 fn io_error(e: std::io::Error) -> Error {
-    Error::new("invalid_config", e.to_string())
+    Error::new(ErrorCode::InvalidConfig, e.to_string())
 }
 
 #[cfg(test)]
@@ -273,7 +298,10 @@ mod tests {
         };
         home.initialise().unwrap();
         fs::set_permissions(path.join("config.toml"), fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(home.initialise().unwrap_err().code, "invalid_config");
+        assert_eq!(
+            home.initialise().unwrap_err().code,
+            ErrorCode::InvalidConfig
+        );
         fs::remove_dir_all(path).unwrap();
     }
 
@@ -292,7 +320,7 @@ mod tests {
         first.initialise().unwrap();
         second.initialise().unwrap();
         let guard = first.lock().unwrap();
-        assert_eq!(first.lock().unwrap_err().code, "instance_busy");
+        assert_eq!(first.lock().unwrap_err().code, ErrorCode::InstanceBusy);
         assert!(second.lock().is_ok());
         drop(guard);
         assert!(first.lock().is_ok());
@@ -313,7 +341,10 @@ mod tests {
             .mode(0o700)
             .create(path.join("config.toml"))
             .unwrap();
-        assert_eq!(home.initialise().unwrap_err().code, "invalid_config");
+        assert_eq!(
+            home.initialise().unwrap_err().code,
+            ErrorCode::InvalidConfig
+        );
         fs::remove_dir_all(path).unwrap();
     }
 }

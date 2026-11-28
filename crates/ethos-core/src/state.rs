@@ -1,4 +1,4 @@
-use crate::Error;
+use crate::{Error, ErrorCode};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
@@ -17,7 +17,7 @@ pub fn initialise(path: &Path) -> Result<(), Error> {
         .create_new(true)
         .mode(0o600)
         .open(path)
-        .map_err(|e| Error::new("invalid_config", format!("{}: {e}", path.display())))?;
+        .map_err(|e| Error::new(ErrorCode::InvalidConfig, format!("{}: {e}", path.display())))?;
     drop(file);
     let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(db_error)?;
@@ -41,7 +41,7 @@ pub fn initialise(path: &Path) -> Result<(), Error> {
     db.close().map_err(|(_, e)| db_error(e))?;
     fs::File::open(path.parent().unwrap())
         .and_then(|f| f.sync_all())
-        .map_err(|e| Error::new("invalid_config", e.to_string()))
+        .map_err(|e| Error::new(ErrorCode::InvalidConfig, e.to_string()))
 }
 
 pub fn inspect(path: &Path) -> Result<InstanceState, Error> {
@@ -52,7 +52,7 @@ pub fn inspect(path: &Path) -> Result<InstanceState, Error> {
         .map_err(db_error)?;
     if version != 1 {
         return Err(Error::new(
-            "invalid_config",
+            ErrorCode::InvalidConfig,
             format!("state.sqlite schema {version} is unsupported; repair it manually"),
         ));
     }
@@ -61,20 +61,20 @@ pub fn inspect(path: &Path) -> Result<InstanceState, Error> {
         .map_err(db_error)?;
     if integrity != "ok" {
         return Err(Error::new(
-            "invalid_config",
+            ErrorCode::InvalidConfig,
             format!("state.sqlite integrity check: {integrity}"),
         ));
     }
     let row = db.query_row("SELECT instance_id, clean_shutdown, run_generation FROM instance_state WHERE singleton = 1", [], |r| {
         Ok(InstanceState { instance_id: r.get(0)?, clean_shutdown: r.get::<_, i64>(1)? == 1, run_generation: r.get(2)? })
     }).optional().map_err(db_error)?
-        .ok_or_else(|| Error::new("invalid_config", "state.sqlite is missing its instance row"))?;
+        .ok_or_else(|| Error::new(ErrorCode::InvalidConfig, "state.sqlite is missing its instance row"))?;
     let count: i64 = db
         .query_row("SELECT COUNT(*) FROM instance_state", [], |r| r.get(0))
         .map_err(db_error)?;
     if count != 1 {
         return Err(Error::new(
-            "invalid_config",
+            ErrorCode::InvalidConfig,
             "state.sqlite has extra instance rows",
         ));
     }
@@ -94,7 +94,7 @@ pub fn begin_run(path: &Path) -> Result<InstanceState, Error> {
     ).map_err(db_error)?;
     if changed != 1 {
         return Err(Error::new(
-            "invalid_config",
+            ErrorCode::InvalidConfig,
             "state.sqlite instance row changed during startup",
         ));
     }
@@ -116,7 +116,7 @@ pub fn finish_run(path: &Path) -> Result<(), Error> {
         .map_err(shutdown_error)?;
     if changed != 1 {
         return Err(Error::new(
-            "critical_failure",
+            ErrorCode::CriticalFailure,
             "state.sqlite instance row missing during shutdown",
         ));
     }
@@ -125,11 +125,11 @@ pub fn finish_run(path: &Path) -> Result<(), Error> {
 }
 
 fn db_error(e: rusqlite::Error) -> Error {
-    Error::new("invalid_config", format!("state.sqlite: {e}"))
+    Error::new(ErrorCode::InvalidConfig, format!("state.sqlite: {e}"))
 }
 
 fn shutdown_error(e: rusqlite::Error) -> Error {
-    Error::new("critical_failure", format!("state.sqlite: {e}"))
+    Error::new(ErrorCode::CriticalFailure, format!("state.sqlite: {e}"))
 }
 
 #[cfg(test)]

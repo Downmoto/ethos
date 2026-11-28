@@ -105,6 +105,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "ethos-core",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

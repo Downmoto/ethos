@@ -1,4 +1,4 @@
-use crate::{Error, lifecycle::ServiceCause};
+use crate::{Error, ErrorCode, lifecycle::ServiceCause};
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
 
@@ -84,7 +84,7 @@ impl Health {
     pub fn admit(&self) -> Result<Admission, Error> {
         let mut inner = self.0.lock().unwrap();
         if !matches!(inner.state, State::Ready | State::Degraded) {
-            return Err(Error::new("unavailable", "admission is closed"));
+            return Err(Error::new(ErrorCode::Unavailable, "admission is closed"));
         }
         inner.active += 1;
         Ok(Admission(Arc::clone(&self.0)))
@@ -110,7 +110,7 @@ impl Health {
         }
         if !critical_healthy {
             return Err(Error::new(
-                "critical_failure",
+                ErrorCode::CriticalFailure,
                 "critical service health or recovery is unresolved",
             ));
         }
@@ -153,7 +153,7 @@ impl Drop for Admission {
 
 fn invalid_transition(state: State) -> Error {
     Error::new(
-        "invalid_request",
+        ErrorCode::InvalidRequest,
         format!("invalid lifecycle transition from {state:?}"),
     )
 }
@@ -189,7 +189,7 @@ mod tests {
         health
             .publish_ready(vec![ServiceCause {
                 service: "provider",
-                code: "unavailable",
+                code: ErrorCode::Unavailable,
             }])
             .unwrap();
         health.increment_config_generation();

@@ -1,10 +1,11 @@
 use ethos_core::{
-    Error,
+    Error, ErrorCode,
     config::{self, ResolvedConfig},
     health::Health,
     home::Home,
     lifecycle::{Registry, Service, ServiceSpec, StopOutcome},
 };
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::PathBuf;
@@ -14,6 +15,16 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
 const MAX_REQUEST: u64 = 64 * 1024;
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    Status,
+    ConfigShow,
+    Reload,
+    MaintenanceEnter,
+    MaintenanceLeave,
+}
 
 #[derive(Clone)]
 pub struct Control {
@@ -42,14 +53,18 @@ impl Control {
             .unwrap()
             .as_ref()
             .cloned()
-            .ok_or_else(|| Error::new("critical_failure", "control listener is not started"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::CriticalFailure,
+                    "control listener is not started",
+                )
+            })?;
         loop {
-            let (stream, _) = listener
-                .accept()
-                .await
-                .map_err(|e| Error::new("critical_failure", format!("control accept: {e}")))?;
+            let (stream, _) = listener.accept().await.map_err(|e| {
+                Error::new(ErrorCode::CriticalFailure, format!("control accept: {e}"))
+            })?;
             if let Err(error) = handle(stream, health, services, active, home).await {
-                tracing::warn!(code = error.code, message = %error.message, "control request failed");
+                tracing::warn!(code = %error.code, message = %error.message, "control request failed");
             }
         }
     }
@@ -71,7 +86,7 @@ impl Service for Control {
                     .map_err(control_io)?;
                 if !metadata.file_type().is_socket() || metadata.uid() != home.uid() {
                     return Err(Error::new(
-                        "invalid_config",
+                        ErrorCode::InvalidConfig,
                         format!("{} is not an owner-owned socket", self.path.display()),
                     ));
                 }
@@ -94,7 +109,10 @@ impl Service for Control {
         if self.listener.lock().unwrap().is_some() {
             Ok(())
         } else {
-            Err(Error::new("unavailable", "control listener is absent"))
+            Err(Error::new(
+                ErrorCode::Unavailable,
+                "control listener is absent",
+            ))
         }
     }
 
@@ -107,7 +125,7 @@ impl Service for Control {
             fs::metadata(self.path.parent().unwrap().parent().unwrap()).map_err(control_io)?;
         if !metadata.file_type().is_socket() || metadata.uid() != home.uid() {
             return Err(Error::new(
-                "invalid_config",
+                ErrorCode::InvalidConfig,
                 format!("{} changed type while running", self.path.display()),
             ));
         }
@@ -129,10 +147,10 @@ async fn handle(
         (&mut stream).take(MAX_REQUEST + 1).read_to_end(&mut bytes),
     )
     .await
-    .map_err(|_| Error::new("invalid_request", "control request timed out"))?
+    .map_err(|_| Error::new(ErrorCode::InvalidRequest, "control request timed out"))?
     .map_err(control_io)?;
     let response = if read as u64 > MAX_REQUEST {
-        failure("invalid_request", "control request exceeds 64 KiB")
+        failure(ErrorCode::InvalidRequest, "control request exceeds 64 KiB")
     } else {
         match serde_json::from_slice::<serde_json::Value>(&bytes) {
             Ok(value)
@@ -145,29 +163,32 @@ async fn handle(
                             .is_some()
                 }) =>
             {
-                let operation = value["op"].as_str().unwrap();
+                let operation = serde_json::from_value::<Operation>(value["op"].clone()).ok();
                 let result: Result<serde_json::Value, Error> = match operation {
-                    "status" => Ok(serde_json::json!(health.status())),
-                    "config_show" => Ok(config_data(active)),
-                    "reload" => reload(active, home, health),
-                    "maintenance_enter" => health
+                    Some(Operation::Status) => Ok(serde_json::json!(health.status())),
+                    Some(Operation::ConfigShow) => Ok(config_data(active)),
+                    Some(Operation::Reload) => reload(active, home, health),
+                    Some(Operation::MaintenanceEnter) => health
                         .enter_maintenance()
                         .map(|()| serde_json::json!(health.status())),
-                    "maintenance_leave" => health
+                    Some(Operation::MaintenanceLeave) => health
                         .leave_maintenance(services.critical_healthy())
                         .map(|()| serde_json::json!(health.status())),
-                    _ => Err(Error::new("invalid_request", "unknown control operation")),
+                    None => Err(Error::new(
+                        ErrorCode::InvalidRequest,
+                        "unknown control operation",
+                    )),
                 };
                 match result {
                     Ok(data) => serde_json::json!({"v":1,"ok":true,"data":data}),
                     Err(error) => failure(error.code, &error.message),
                 }
             }
-            _ => failure("invalid_request", "expected protocol v1 request"),
+            _ => failure(ErrorCode::InvalidRequest, "expected protocol v1 request"),
         }
     };
-    let mut output =
-        serde_json::to_vec(&response).map_err(|e| Error::new("critical_failure", e.to_string()))?;
+    let mut output = serde_json::to_vec(&response)
+        .map_err(|e| Error::new(ErrorCode::CriticalFailure, e.to_string()))?;
     output.push(b'\n');
     stream.write_all(&output).await.map_err(control_io)?;
     stream.shutdown().await.map_err(control_io)
@@ -178,12 +199,19 @@ fn reload(
     home: &Home,
     health: &Health,
 ) -> Result<serde_json::Value, Error> {
-    let candidate = config::load_with_sources(&home.path.join("config.toml"))?;
+    let candidate = config::load_with_sources(&home.config_path())?;
     let fields = config::restart_fields(&active.config, &candidate.config);
     if !fields.is_empty() {
         return Err(Error::new(
-            "restart_required",
-            format!("restart required for: {}", fields.join(", ")),
+            ErrorCode::RestartRequired,
+            format!(
+                "restart required for: {}",
+                fields
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         ));
     }
     *active = candidate;
@@ -201,11 +229,14 @@ pub fn config_data(active: &ResolvedConfig) -> serde_json::Value {
     })
 }
 
-fn failure(code: &'static str, message: &str) -> serde_json::Value {
+fn failure(code: ErrorCode, message: &str) -> serde_json::Value {
     serde_json::json!({"v":1,"ok":false,"error":{"code":code,"message":message}})
 }
 
-pub async fn request(path: &std::path::Path, operation: &str) -> Result<serde_json::Value, Error> {
+pub async fn request(
+    path: &std::path::Path,
+    operation: Operation,
+) -> Result<serde_json::Value, Error> {
     let mut stream = UnixStream::connect(path).await.map_err(control_io)?;
     let request = serde_json::json!({"v":1,"op":operation}).to_string();
     stream
@@ -220,13 +251,20 @@ pub async fn request(path: &std::path::Path, operation: &str) -> Result<serde_js
         .await
         .map_err(control_io)?;
     if bytes.len() as u64 > MAX_REQUEST {
-        return Err(Error::new("unavailable", "control response exceeds 64 KiB"));
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "control response exceeds 64 KiB",
+        ));
     }
-    let response: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|e| Error::new("unavailable", format!("invalid control response: {e}")))?;
+    let response: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+        Error::new(
+            ErrorCode::Unavailable,
+            format!("invalid control response: {e}"),
+        )
+    })?;
     if response["v"] != 1 {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "unsupported control response version",
         ));
     }
@@ -234,17 +272,10 @@ pub async fn request(path: &std::path::Path, operation: &str) -> Result<serde_js
         Some(true) => response
             .get("data")
             .cloned()
-            .ok_or_else(|| Error::new("unavailable", "control response is missing data")),
+            .ok_or_else(|| Error::new(ErrorCode::Unavailable, "control response is missing data")),
         Some(false) => {
-            let code = match response["error"]["code"].as_str() {
-                Some("invalid_request") => "invalid_request",
-                Some("invalid_config") => "invalid_config",
-                Some("restart_required") => "restart_required",
-                Some("instance_busy") => "instance_busy",
-                Some("critical_failure") => "critical_failure",
-                Some("deadline_expired") => "deadline_expired",
-                _ => "unavailable",
-            };
+            let code = serde_json::from_value(response["error"]["code"].clone())
+                .unwrap_or(ErrorCode::Unavailable);
             Err(Error::new(
                 code,
                 response["error"]["message"]
@@ -252,10 +283,13 @@ pub async fn request(path: &std::path::Path, operation: &str) -> Result<serde_js
                     .unwrap_or("control request failed"),
             ))
         }
-        None => Err(Error::new("unavailable", "control response has no outcome")),
+        None => Err(Error::new(
+            ErrorCode::Unavailable,
+            "control response has no outcome",
+        )),
     }
 }
 
 fn control_io(error: std::io::Error) -> Error {
-    Error::new("unavailable", format!("control socket: {error}"))
+    Error::new(ErrorCode::Unavailable, format!("control socket: {error}"))
 }

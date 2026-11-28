@@ -1,6 +1,6 @@
 use crate::control::Control;
 use ethos_core::{
-    Error,
+    Error, ErrorCode,
     config::{self, ResolvedConfig},
     health::Health,
     home::Home,
@@ -22,8 +22,8 @@ impl Owner {
     fn acquire(home: Home) -> Result<Self, Error> {
         home.validate()?;
         let lock = home.lock()?;
-        let config = config::load_with_sources(&home.path.join("config.toml"))?;
-        let prior = state::begin_run(&home.path.join("state.sqlite"))?;
+        let config = config::load_with_sources(&home.config_path())?;
+        let prior = state::begin_run(&home.state_path())?;
         Ok(Self {
             home,
             _lock: lock,
@@ -35,15 +35,15 @@ impl Owner {
 
 pub async fn run(home: Home) -> Result<(), Error> {
     let mut interrupt = signal(SignalKind::interrupt())
-        .map_err(|e| Error::new("critical_failure", format!("SIGINT handler: {e}")))?;
+        .map_err(|e| Error::new(ErrorCode::CriticalFailure, format!("SIGINT handler: {e}")))?;
     let mut terminate = signal(SignalKind::terminate())
-        .map_err(|e| Error::new("critical_failure", format!("SIGTERM handler: {e}")))?;
+        .map_err(|e| Error::new(ErrorCode::CriticalFailure, format!("SIGTERM handler: {e}")))?;
     let mut owner = Owner::acquire(home)?;
     let health = Health::new(
         owner.prior.instance_id.clone(),
         owner.prior.run_generation + 1,
     );
-    let control = Control::new(owner.home.path.join("run/control.sock"));
+    let control = Control::new(owner.home.control_path());
     let mut services = Registry::new(vec![Box::new(control.clone())])?;
     let startup_grace = Duration::from_secs(u64::from(owner.config.config.shutdown.grace_seconds));
     let causes = services.start_all(!owner.prior.clean_shutdown, Instant::now() + startup_grace)?;
@@ -65,11 +65,11 @@ pub async fn run(home: Home) -> Result<(), Error> {
         Err(error)
     } else if outcome == StopOutcome::Unknown || health.active_count() != 0 {
         Err(Error::new(
-            "critical_failure",
+            ErrorCode::CriticalFailure,
             "service outcome or admitted work is unresolved",
         ))
     } else {
-        state::finish_run(&owner.home.path.join("state.sqlite"))
+        state::finish_run(&owner.home.state_path())
     };
     health.finish_stop(result.is_ok())?;
     drop(owner);

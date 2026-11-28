@@ -1,4 +1,4 @@
-use crate::Error;
+use crate::{Error, ErrorCode};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -20,7 +20,7 @@ pub enum StopOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct ServiceCause {
     pub service: &'static str,
-    pub code: &'static str,
+    pub code: ErrorCode,
 }
 
 pub trait Service {
@@ -44,7 +44,7 @@ impl Registry {
             let name = service.spec().name;
             if name.is_empty() || names.insert(name, index).is_some() {
                 return Err(Error::new(
-                    "critical_failure",
+                    ErrorCode::CriticalFailure,
                     format!("duplicate or empty service name: {name}"),
                 ));
             }
@@ -96,14 +96,14 @@ impl Registry {
                 if spec.critical {
                     self.stop_all(deadline);
                     return Err(Error::new(
-                        "critical_failure",
+                        ErrorCode::CriticalFailure,
                         format!("critical service {name} depends on an unavailable service"),
                     ));
                 }
                 unavailable.insert(name);
                 causes.push(ServiceCause {
                     service: name,
-                    code: "dependency_unavailable",
+                    code: ErrorCode::DependencyUnavailable,
                 });
                 continue;
             }
@@ -118,7 +118,7 @@ impl Registry {
                 if spec.critical {
                     self.stop_all(deadline);
                     return Err(Error::new(
-                        "critical_failure",
+                        ErrorCode::CriticalFailure,
                         format!("service {name} failed ({}): {}", error.code, error.message),
                     ));
                 }
@@ -133,7 +133,7 @@ impl Registry {
                     }
                     Ok(StopOutcome::Unknown) | Err(_) => {
                         return Err(Error::new(
-                            "critical_failure",
+                            ErrorCode::CriticalFailure,
                             format!("optional service {name} could not be isolated"),
                         ));
                     }
@@ -180,7 +180,7 @@ fn visit(
     let spec = services[index].spec();
     if marks[index] == 1 {
         return Err(Error::new(
-            "critical_failure",
+            ErrorCode::CriticalFailure,
             format!("service dependency cycle at {}", spec.name),
         ));
     }
@@ -188,7 +188,7 @@ fn visit(
     for dependency in spec.dependencies {
         let dependency_index = names.get(dependency).ok_or_else(|| {
             Error::new(
-                "critical_failure",
+                ErrorCode::CriticalFailure,
                 format!(
                     "service {} depends on unknown service {dependency}",
                     spec.name
@@ -272,7 +272,7 @@ mod tests {
                 .unwrap()
                 .push(format!("{operation}:{}", self.spec.name));
             if self.fail_on == Some(operation) {
-                Err(Error::new("fixture_failure", operation))
+                Err(Error::new(ErrorCode::Unavailable, operation))
             } else {
                 Ok(())
             }
@@ -382,7 +382,7 @@ mod tests {
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
         let error = registry.start_all(true, deadline).unwrap_err();
-        assert_eq!(error.code, "critical_failure");
+        assert_eq!(error.code, ErrorCode::CriticalFailure);
         assert!(error.message.contains("registry"));
         assert_eq!(
             *events.lock().unwrap(),
@@ -441,11 +441,11 @@ mod tests {
             [
                 ServiceCause {
                     service: "provider",
-                    code: "fixture_failure"
+                    code: ErrorCode::Unavailable
                 },
                 ServiceCause {
                     service: "research",
-                    code: "dependency_unavailable"
+                    code: ErrorCode::DependencyUnavailable
                 }
             ]
         );
@@ -474,7 +474,7 @@ mod tests {
         let error = registry
             .start_all(false, Instant::now() + Duration::from_secs(1))
             .unwrap_err();
-        assert_eq!(error.code, "critical_failure");
+        assert_eq!(error.code, ErrorCode::CriticalFailure);
         assert!(error.message.contains("api"));
         let events = events.lock().unwrap();
         assert!(!events.contains(&"start:api".to_string()));
@@ -498,7 +498,7 @@ mod tests {
         let error = registry
             .start_all(false, Instant::now() + Duration::from_secs(1))
             .unwrap_err();
-        assert_eq!(error.code, "critical_failure");
+        assert_eq!(error.code, ErrorCode::CriticalFailure);
         assert!(error.message.contains("could not be isolated"));
         assert_eq!(events.lock().unwrap().last().unwrap(), "stop:provider");
     }

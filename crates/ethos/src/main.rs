@@ -3,6 +3,7 @@ mod control;
 mod daemon;
 
 use clap::Parser;
+use ethos_core::ErrorCode;
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
@@ -16,9 +17,13 @@ async fn main() -> std::process::ExitCode {
         Err(error) => {
             eprintln!("{error}");
             std::process::ExitCode::from(match error.code {
-                "invalid_request" | "invalid_config" | "restart_required" => 2,
-                "instance_busy" | "unavailable" => 3,
-                _ => 4,
+                ErrorCode::InvalidRequest
+                | ErrorCode::InvalidConfig
+                | ErrorCode::RestartRequired => 2,
+                ErrorCode::InstanceBusy | ErrorCode::Unavailable => 3,
+                ErrorCode::CriticalFailure
+                | ErrorCode::DeadlineExpired
+                | ErrorCode::DependencyUnavailable => 4,
             })
         }
     }
@@ -26,6 +31,7 @@ async fn main() -> std::process::ExitCode {
 
 async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
     use cli::{Command, ConfigCommand, MaintenanceCommand};
+    use control::Operation;
     let home = ethos_core::home::Home::resolve(cli.home.as_deref())?;
     match cli.command {
         Command::Init => home.initialise(),
@@ -33,10 +39,10 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
         Command::Status { json } => show_status(&home, json).await,
         Command::Maintenance { command } => {
             let operation = match command {
-                MaintenanceCommand::Enter => "maintenance_enter",
-                MaintenanceCommand::Leave => "maintenance_leave",
+                MaintenanceCommand::Enter => Operation::MaintenanceEnter,
+                MaintenanceCommand::Leave => Operation::MaintenanceLeave,
             };
-            let status = control::request(&home.path.join("run/control.sock"), operation).await?;
+            let status = control::request(&home.control_path(), operation).await?;
             println!("{}", status["state"].as_str().unwrap_or("unknown"));
             Ok(())
         }
@@ -44,25 +50,23 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
             command: ConfigCommand::Check,
         } => {
             home.validate()?;
-            ethos_core::config::load(&home.path.join("config.toml"))?;
+            ethos_core::config::load(&home.config_path())?;
             println!("configuration is valid");
             Ok(())
         }
         Command::Config {
             command: ConfigCommand::Show,
         } => {
-            let data =
-                match control::request(&home.path.join("run/control.sock"), "config_show").await {
-                    Ok(data) => data,
-                    Err(error) if error.code == "unavailable" => {
-                        home.validate()?;
-                        let _lock = home.lock().map_err(unreachable_owner)?;
-                        let resolved =
-                            ethos_core::config::load_with_sources(&home.path.join("config.toml"))?;
-                        control::config_data(&resolved)
-                    }
-                    Err(error) => return Err(error),
-                };
+            let data = match control::request(&home.control_path(), Operation::ConfigShow).await {
+                Ok(data) => data,
+                Err(error) if error.code == ErrorCode::Unavailable => {
+                    home.validate()?;
+                    let _lock = home.lock().map_err(unreachable_owner)?;
+                    let resolved = ethos_core::config::load_with_sources(&home.config_path())?;
+                    control::config_data(&resolved)
+                }
+                Err(error) => return Err(error),
+            };
             println!("home = {} ({})", home.path.display(), home.source.as_str());
             println!("schema_version = {} (file)", data["schema_version"]);
             println!(
@@ -78,24 +82,24 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
             Ok(())
         }
         Command::Reload => {
-            let status = control::request(&home.path.join("run/control.sock"), "reload").await?;
+            let status = control::request(&home.control_path(), Operation::Reload).await?;
             println!("config generation: {}", status["config_generation"]);
             Ok(())
         }
         _ => Err(ethos_core::Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "instance command is being implemented",
         )),
     }
 }
 
 async fn show_status(home: &ethos_core::home::Home, json: bool) -> Result<(), ethos_core::Error> {
-    let status = match control::request(&home.path.join("run/control.sock"), "status").await {
+    let status = match control::request(&home.control_path(), control::Operation::Status).await {
         Ok(status) => status,
-        Err(error) if error.code == "unavailable" => {
+        Err(error) if error.code == ErrorCode::Unavailable => {
             home.validate()?;
             let _lock = home.lock().map_err(unreachable_owner)?;
-            let prior = ethos_core::state::inspect(&home.path.join("state.sqlite"))?;
+            let prior = ethos_core::state::inspect(&home.state_path())?;
             serde_json::json!({
                 "instance_id": prior.instance_id,
                 "run_generation": prior.run_generation,
@@ -138,9 +142,9 @@ async fn show_status(home: &ethos_core::home::Home, json: bool) -> Result<(), et
 }
 
 fn unreachable_owner(error: ethos_core::Error) -> ethos_core::Error {
-    if error.code == "instance_busy" {
+    if error.code == ErrorCode::InstanceBusy {
         ethos_core::Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "instance owns the home but control is unreachable",
         )
     } else {
