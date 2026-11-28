@@ -51,19 +51,35 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
         Command::Config {
             command: ConfigCommand::Show,
         } => {
-            home.validate()?;
-            let _lock = home.lock()?;
-            let resolved = ethos_core::config::load_with_sources(&home.path.join("config.toml"))?;
+            let data =
+                match control::request(&home.path.join("run/control.sock"), "config_show").await {
+                    Ok(data) => data,
+                    Err(error) if error.code == "unavailable" => {
+                        home.validate()?;
+                        let _lock = home.lock().map_err(unreachable_owner)?;
+                        let resolved =
+                            ethos_core::config::load_with_sources(&home.path.join("config.toml"))?;
+                        control::config_data(&resolved)
+                    }
+                    Err(error) => return Err(error),
+                };
             println!("home = {} ({})", home.path.display(), home.source.as_str());
-            println!("schema_version = {} (file)", resolved.config.schema_version);
+            println!("schema_version = {} (file)", data["schema_version"]);
             println!(
                 "logging.level = {} ({})",
-                resolved.config.logging.level, resolved.logging_source
+                data["logging_level"].as_str().unwrap(),
+                data["logging_source"].as_str().unwrap()
             );
             println!(
                 "shutdown.grace_seconds = {} ({})",
-                resolved.config.shutdown.grace_seconds, resolved.shutdown_source
+                data["grace_seconds"],
+                data["shutdown_source"].as_str().unwrap()
             );
+            Ok(())
+        }
+        Command::Reload => {
+            let status = control::request(&home.path.join("run/control.sock"), "reload").await?;
+            println!("config generation: {}", status["config_generation"]);
             Ok(())
         }
         _ => Err(ethos_core::Error::new(
@@ -78,16 +94,7 @@ async fn show_status(home: &ethos_core::home::Home, json: bool) -> Result<(), et
         Ok(status) => status,
         Err(error) if error.code == "unavailable" => {
             home.validate()?;
-            let _lock = home.lock().map_err(|error| {
-                if error.code == "instance_busy" {
-                    ethos_core::Error::new(
-                        "unavailable",
-                        "instance owns the home but control is unreachable",
-                    )
-                } else {
-                    error
-                }
-            })?;
+            let _lock = home.lock().map_err(unreachable_owner)?;
             let prior = ethos_core::state::inspect(&home.path.join("state.sqlite"))?;
             serde_json::json!({
                 "instance_id": prior.instance_id,
@@ -128,4 +135,15 @@ async fn show_status(home: &ethos_core::home::Home, json: bool) -> Result<(), et
         }
     }
     Ok(())
+}
+
+fn unreachable_owner(error: ethos_core::Error) -> ethos_core::Error {
+    if error.code == "instance_busy" {
+        ethos_core::Error::new(
+            "unavailable",
+            "instance owns the home but control is unreachable",
+        )
+    } else {
+        error
+    }
 }

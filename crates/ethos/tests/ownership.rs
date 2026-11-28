@@ -78,6 +78,50 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
     let cli_status: serde_json::Value = serde_json::from_slice(&cli_status.stdout).unwrap();
     assert_eq!(cli_status["state"], "ready");
     assert_eq!(cli_status["admitting"], true);
+    let config_path = first.join("config.toml");
+    fs::write(
+        &config_path,
+        "schema_version = 1\n[shutdown]\ngrace_seconds = 12\n",
+    )
+    .unwrap();
+    let show = command(&first, "config").arg("show").output().unwrap();
+    assert!(show.status.success());
+    assert!(String::from_utf8_lossy(&show.stdout).contains("shutdown.grace_seconds = 30 (file)"));
+    let reload = command(&first, "reload").output().unwrap();
+    assert!(reload.status.success());
+    assert!(String::from_utf8_lossy(&reload.stdout).contains("config generation: 1"));
+    let show = command(&first, "config").arg("show").output().unwrap();
+    let shown = String::from_utf8(show.stdout).unwrap();
+    assert!(shown.contains("logging.level = info (default)"));
+    assert!(shown.contains("shutdown.grace_seconds = 12 (file)"));
+    fs::write(
+        &config_path,
+        "schema_version = 1\n[shutdown]\ngrace_seconds = 0\n",
+    )
+    .unwrap();
+    let invalid = command(&first, "reload").output().unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid_config"));
+    fs::write(
+        &config_path,
+        "schema_version = 1\n[logging]\nlevel = \"debug\"\n[shutdown]\ngrace_seconds = 10\n",
+    )
+    .unwrap();
+    let restart = command(&first, "reload").output().unwrap();
+    assert_eq!(restart.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&restart.stderr).contains("restart_required"));
+    assert!(String::from_utf8_lossy(&restart.stderr).contains("logging.level"));
+    let show = command(&first, "config").arg("show").output().unwrap();
+    assert!(String::from_utf8_lossy(&show.stdout).contains("shutdown.grace_seconds = 12 (file)"));
+    assert_eq!(
+        request(&first, br#"{"v":1,"op":"status"}"#)["data"]["config_generation"],
+        1
+    );
+    fs::write(
+        &config_path,
+        "schema_version = 1\n[shutdown]\ngrace_seconds = 12\n",
+    )
+    .unwrap();
     assert!(
         command(&first, "maintenance")
             .arg("enter")

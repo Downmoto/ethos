@@ -1,6 +1,8 @@
 use ethos_core::{
     Error,
+    config::{self, ResolvedConfig},
     health::Health,
+    home::Home,
     lifecycle::{Registry, Service, ServiceSpec, StopOutcome},
 };
 use std::fs;
@@ -27,7 +29,13 @@ impl Control {
         }
     }
 
-    pub async fn serve(&self, health: &Health, services: &Registry) -> Result<(), Error> {
+    pub async fn serve(
+        &self,
+        health: &Health,
+        services: &Registry,
+        active: &mut ResolvedConfig,
+        home: &Home,
+    ) -> Result<(), Error> {
         let listener = self
             .listener
             .lock()
@@ -40,7 +48,7 @@ impl Control {
                 .accept()
                 .await
                 .map_err(|e| Error::new("critical_failure", format!("control accept: {e}")))?;
-            if let Err(error) = handle(stream, health, services).await {
+            if let Err(error) = handle(stream, health, services, active, home).await {
                 tracing::warn!(code = error.code, message = %error.message, "control request failed");
             }
         }
@@ -108,7 +116,13 @@ impl Service for Control {
     }
 }
 
-async fn handle(mut stream: UnixStream, health: &Health, services: &Registry) -> Result<(), Error> {
+async fn handle(
+    mut stream: UnixStream,
+    health: &Health,
+    services: &Registry,
+    active: &mut ResolvedConfig,
+    home: &Home,
+) -> Result<(), Error> {
     let mut bytes = Vec::new();
     let read = tokio::time::timeout(
         Duration::from_secs(5),
@@ -132,14 +146,20 @@ async fn handle(mut stream: UnixStream, health: &Health, services: &Registry) ->
                 }) =>
             {
                 let operation = value["op"].as_str().unwrap();
-                let result = match operation {
-                    "status" => Ok(()),
-                    "maintenance_enter" => health.enter_maintenance(),
-                    "maintenance_leave" => health.leave_maintenance(services.critical_healthy()),
+                let result: Result<serde_json::Value, Error> = match operation {
+                    "status" => Ok(serde_json::json!(health.status())),
+                    "config_show" => Ok(config_data(active)),
+                    "reload" => reload(active, home, health),
+                    "maintenance_enter" => health
+                        .enter_maintenance()
+                        .map(|()| serde_json::json!(health.status())),
+                    "maintenance_leave" => health
+                        .leave_maintenance(services.critical_healthy())
+                        .map(|()| serde_json::json!(health.status())),
                     _ => Err(Error::new("invalid_request", "unknown control operation")),
                 };
                 match result {
-                    Ok(()) => serde_json::json!({"v":1,"ok":true,"data":health.status()}),
+                    Ok(data) => serde_json::json!({"v":1,"ok":true,"data":data}),
                     Err(error) => failure(error.code, &error.message),
                 }
             }
@@ -151,6 +171,34 @@ async fn handle(mut stream: UnixStream, health: &Health, services: &Registry) ->
     output.push(b'\n');
     stream.write_all(&output).await.map_err(control_io)?;
     stream.shutdown().await.map_err(control_io)
+}
+
+fn reload(
+    active: &mut ResolvedConfig,
+    home: &Home,
+    health: &Health,
+) -> Result<serde_json::Value, Error> {
+    let candidate = config::load_with_sources(&home.path.join("config.toml"))?;
+    let fields = config::restart_fields(&active.config, &candidate.config);
+    if !fields.is_empty() {
+        return Err(Error::new(
+            "restart_required",
+            format!("restart required for: {}", fields.join(", ")),
+        ));
+    }
+    *active = candidate;
+    health.increment_config_generation();
+    Ok(serde_json::json!(health.status()))
+}
+
+pub fn config_data(active: &ResolvedConfig) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": active.config.schema_version,
+        "logging_level": active.config.logging.level,
+        "logging_source": active.logging_source,
+        "grace_seconds": active.config.shutdown.grace_seconds,
+        "shutdown_source": active.shutdown_source,
+    })
 }
 
 fn failure(code: &'static str, message: &str) -> serde_json::Value {
