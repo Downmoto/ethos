@@ -1,4 +1,8 @@
 use std::fs;
+use std::io::{Read, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -47,6 +51,15 @@ fn wait_owned(home: &Path, process: &mut Running) {
     }
 }
 
+fn request(home: &Path, bytes: &[u8]) -> serde_json::Value {
+    let mut stream = UnixStream::connect(home.join("run/control.sock")).unwrap();
+    stream.write_all(bytes).unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    serde_json::from_str(&response).unwrap()
+}
+
 #[test]
 fn processes_own_homes_exclusively_and_release_after_exit() {
     let root = std::env::temp_dir().join(format!("ethos-ownership-{}", std::process::id()));
@@ -60,6 +73,31 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
     let mut second_owner = start(&second);
     wait_owned(&first, &mut first_owner);
     wait_owned(&second, &mut second_owner);
+    let status = request(&first, br#"{"v":1,"op":"status"}"#);
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["data"]["state"], "ready");
+    assert_eq!(status["data"]["run_generation"], 1);
+    assert_eq!(status["data"]["admitting"], true);
+    assert_ne!(
+        status["data"]["instance_id"],
+        request(&second, br#"{"v":1,"op":"status"}"#)["data"]["instance_id"]
+    );
+    assert_eq!(
+        fs::metadata(first.join("run/control.sock"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let oversized = vec![b'x'; 65_537];
+    for invalid in [
+        br#"{"v":2,"op":"status"}"#.as_slice(),
+        br#"{"v":1,"op":"status""#.as_slice(),
+        oversized.as_slice(),
+    ] {
+        assert_eq!(request(&first, invalid)["error"]["code"], "invalid_request");
+    }
     assert!(
         !ethos_core::state::inspect(&first.join("state.sqlite"))
             .unwrap()
@@ -82,11 +120,33 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
     assert!(result.success());
     assert!(first_owner.0.wait().unwrap().success());
     assert!(first.join("instance.lock").exists());
+    assert!(!first.join("run/control.sock").exists());
     assert!(
         ethos_core::state::inspect(&first.join("state.sqlite"))
             .unwrap()
             .clean_shutdown
     );
+    let unexpected = first.join("run/control.sock");
+    fs::write(&unexpected, b"keep this file").unwrap();
+    let rejected = command(&first, "run").output().unwrap();
+    assert_eq!(rejected.status.code(), Some(4));
+    assert_eq!(fs::read(&unexpected).unwrap(), b"keep this file");
+    assert!(
+        !ethos_core::state::inspect(&first.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+    fs::remove_file(&unexpected).unwrap();
+    let stale = UnixListener::bind(&unexpected).unwrap();
+    drop(stale);
+    let mut restarted_first = start(&first);
+    wait_owned(&first, &mut restarted_first);
+    assert_eq!(
+        request(&first, br#"{"v":1,"op":"status"}"#)["data"]["state"],
+        "ready"
+    );
+    restarted_first.0.kill().unwrap();
+    restarted_first.0.wait().unwrap();
     assert!(second_owner.0.try_wait().unwrap().is_none());
 
     second_owner.0.kill().unwrap();

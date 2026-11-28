@@ -1,3 +1,4 @@
+use crate::control::Control;
 use ethos_core::{
     Error,
     config::{self, Config},
@@ -42,21 +43,26 @@ pub async fn run(home: Home) -> Result<(), Error> {
         owner.prior.instance_id.clone(),
         owner.prior.run_generation + 1,
     );
-    let mut services = Registry::new(Vec::new())?;
+    let control = Control::new(owner.home.path.join("run/control.sock"));
+    let mut services = Registry::new(vec![Box::new(control.clone())])?;
     let grace = Duration::from_secs(u64::from(owner.config.shutdown.grace_seconds));
-    services.start_all(!owner.prior.clean_shutdown, Instant::now() + grace)?;
+    let causes = services.start_all(!owner.prior.clean_shutdown, Instant::now() + grace)?;
+    health.publish_ready(causes)?;
     tracing::info!(home = %owner.home.path.display(), "instance ownership acquired");
     if !owner.prior.clean_shutdown {
         tracing::warn!("interrupted prior run detected");
     }
-    tokio::select! {
-        _ = interrupt.recv() => {},
-        _ = terminate.recv() => {},
-    }
+    let serving = tokio::select! {
+        _ = interrupt.recv() => Ok(()),
+        _ = terminate.recv() => Ok(()),
+        result = control.serve(&health) => result,
+    };
     health.begin_stop()?;
     let deadline = Instant::now() + grace;
     let outcome = services.stop_all(deadline);
-    let result = if outcome == StopOutcome::Unknown || health.active_count() != 0 {
+    let result = if let Err(error) = serving {
+        Err(error)
+    } else if outcome == StopOutcome::Unknown || health.active_count() != 0 {
         Err(Error::new(
             "critical_failure",
             "service outcome or admitted work is unresolved",
