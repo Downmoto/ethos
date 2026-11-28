@@ -1,7 +1,7 @@
 use ethos_core::{
     Error,
     health::Health,
-    lifecycle::{Service, ServiceSpec, StopOutcome},
+    lifecycle::{Registry, Service, ServiceSpec, StopOutcome},
 };
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -27,7 +27,7 @@ impl Control {
         }
     }
 
-    pub async fn serve(&self, health: &Health) -> Result<(), Error> {
+    pub async fn serve(&self, health: &Health, services: &Registry) -> Result<(), Error> {
         let listener = self
             .listener
             .lock()
@@ -40,7 +40,7 @@ impl Control {
                 .accept()
                 .await
                 .map_err(|e| Error::new("critical_failure", format!("control accept: {e}")))?;
-            if let Err(error) = handle(stream, health).await {
+            if let Err(error) = handle(stream, health, services).await {
                 tracing::warn!(code = error.code, message = %error.message, "control request failed");
             }
         }
@@ -108,7 +108,7 @@ impl Service for Control {
     }
 }
 
-async fn handle(mut stream: UnixStream, health: &Health) -> Result<(), Error> {
+async fn handle(mut stream: UnixStream, health: &Health, services: &Registry) -> Result<(), Error> {
     let mut bytes = Vec::new();
     let read = tokio::time::timeout(
         Duration::from_secs(5),
@@ -125,12 +125,25 @@ async fn handle(mut stream: UnixStream, health: &Health) -> Result<(), Error> {
                 if value.as_object().is_some_and(|object| {
                     object.len() == 2
                         && object.get("v").and_then(serde_json::Value::as_u64) == Some(1)
-                        && object.get("op").and_then(serde_json::Value::as_str) == Some("status")
+                        && object
+                            .get("op")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some()
                 }) =>
             {
-                serde_json::json!({"v":1,"ok":true,"data":health.status()})
+                let operation = value["op"].as_str().unwrap();
+                let result = match operation {
+                    "status" => Ok(()),
+                    "maintenance_enter" => health.enter_maintenance(),
+                    "maintenance_leave" => health.leave_maintenance(services.critical_healthy()),
+                    _ => Err(Error::new("invalid_request", "unknown control operation")),
+                };
+                match result {
+                    Ok(()) => serde_json::json!({"v":1,"ok":true,"data":health.status()}),
+                    Err(error) => failure(error.code, &error.message),
+                }
             }
-            _ => failure("invalid_request", "expected protocol v1 status request"),
+            _ => failure("invalid_request", "expected protocol v1 request"),
         }
     };
     let mut output =
@@ -140,8 +153,59 @@ async fn handle(mut stream: UnixStream, health: &Health) -> Result<(), Error> {
     stream.shutdown().await.map_err(control_io)
 }
 
-fn failure(code: &'static str, message: &'static str) -> serde_json::Value {
+fn failure(code: &'static str, message: &str) -> serde_json::Value {
     serde_json::json!({"v":1,"ok":false,"error":{"code":code,"message":message}})
+}
+
+pub async fn request(path: &std::path::Path, operation: &str) -> Result<serde_json::Value, Error> {
+    let mut stream = UnixStream::connect(path).await.map_err(control_io)?;
+    let request = serde_json::json!({"v":1,"op":operation}).to_string();
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(control_io)?;
+    stream.shutdown().await.map_err(control_io)?;
+    let mut bytes = Vec::new();
+    (&mut stream)
+        .take(MAX_REQUEST + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(control_io)?;
+    if bytes.len() as u64 > MAX_REQUEST {
+        return Err(Error::new("unavailable", "control response exceeds 64 KiB"));
+    }
+    let response: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| Error::new("unavailable", format!("invalid control response: {e}")))?;
+    if response["v"] != 1 {
+        return Err(Error::new(
+            "unavailable",
+            "unsupported control response version",
+        ));
+    }
+    match response["ok"].as_bool() {
+        Some(true) => response
+            .get("data")
+            .cloned()
+            .ok_or_else(|| Error::new("unavailable", "control response is missing data")),
+        Some(false) => {
+            let code = match response["error"]["code"].as_str() {
+                Some("invalid_request") => "invalid_request",
+                Some("invalid_config") => "invalid_config",
+                Some("restart_required") => "restart_required",
+                Some("instance_busy") => "instance_busy",
+                Some("critical_failure") => "critical_failure",
+                Some("deadline_expired") => "deadline_expired",
+                _ => "unavailable",
+            };
+            Err(Error::new(
+                code,
+                response["error"]["message"]
+                    .as_str()
+                    .unwrap_or("control request failed"),
+            ))
+        }
+        None => Err(Error::new("unavailable", "control response has no outcome")),
+    }
 }
 
 fn control_io(error: std::io::Error) -> Error {

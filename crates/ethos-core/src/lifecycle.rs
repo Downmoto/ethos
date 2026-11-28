@@ -69,6 +69,13 @@ impl Registry {
             .map(|&index| self.services[index].spec().name)
     }
 
+    pub fn critical_healthy(&self) -> bool {
+        self.order.iter().all(|&index| {
+            let service = &self.services[index];
+            !service.spec().critical || (self.started[index] && service.health().is_ok())
+        })
+    }
+
     pub fn start_all(
         &mut self,
         interrupted: bool,
@@ -338,7 +345,9 @@ mod tests {
         ])
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(!registry.critical_healthy());
         registry.start_all(true, deadline).unwrap();
+        assert!(registry.critical_healthy());
         assert_eq!(registry.stop_all(deadline), StopOutcome::Completed);
         assert_eq!(
             *events.lock().unwrap(),
@@ -351,6 +360,9 @@ mod tests {
                 "health:registry",
                 "start:api",
                 "recover:api",
+                "health:api",
+                "health:control",
+                "health:registry",
                 "health:api",
                 "stop:api",
                 "stop:registry",

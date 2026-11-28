@@ -73,6 +73,30 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
     let mut second_owner = start(&second);
     wait_owned(&first, &mut first_owner);
     wait_owned(&second, &mut second_owner);
+    let cli_status = command(&first, "status").arg("--json").output().unwrap();
+    assert!(cli_status.status.success());
+    let cli_status: serde_json::Value = serde_json::from_slice(&cli_status.stdout).unwrap();
+    assert_eq!(cli_status["state"], "ready");
+    assert_eq!(cli_status["admitting"], true);
+    assert!(
+        command(&first, "maintenance")
+            .arg("enter")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let maintenance = request(&first, br#"{"v":1,"op":"status"}"#);
+    assert_eq!(maintenance["data"]["state"], "maintenance");
+    assert_eq!(maintenance["data"]["admitting"], false);
+    assert!(
+        command(&first, "maintenance")
+            .arg("leave")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
     let status = request(&first, br#"{"v":1,"op":"status"}"#);
     assert_eq!(status["ok"], true);
     assert_eq!(status["data"]["state"], "ready");
@@ -121,6 +145,11 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
     assert!(first_owner.0.wait().unwrap().success());
     assert!(first.join("instance.lock").exists());
     assert!(!first.join("run/control.sock").exists());
+    let stopped = command(&first, "status").arg("--json").output().unwrap();
+    assert!(stopped.status.success());
+    let stopped: serde_json::Value = serde_json::from_slice(&stopped.stdout).unwrap();
+    assert_eq!(stopped["state"], "stopped");
+    assert_eq!(stopped["clean_shutdown"], true);
     assert!(
         ethos_core::state::inspect(&first.join("state.sqlite"))
             .unwrap()
@@ -131,6 +160,11 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
     let rejected = command(&first, "run").output().unwrap();
     assert_eq!(rejected.status.code(), Some(4));
     assert_eq!(fs::read(&unexpected).unwrap(), b"keep this file");
+    let failed = command(&first, "status").arg("--json").output().unwrap();
+    assert!(failed.status.success());
+    let failed: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["clean_shutdown"], false);
     assert!(
         !ethos_core::state::inspect(&first.join("state.sqlite"))
             .unwrap()

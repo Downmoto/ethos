@@ -55,7 +55,7 @@ pub async fn run(home: Home) -> Result<(), Error> {
     let serving = tokio::select! {
         _ = interrupt.recv() => Ok(()),
         _ = terminate.recv() => Ok(()),
-        result = control.serve(&health) => result,
+        result = control.serve(&health, &services) => result,
     };
     health.begin_stop()?;
     let deadline = Instant::now() + grace;
