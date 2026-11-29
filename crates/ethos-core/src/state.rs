@@ -119,7 +119,7 @@ pub fn finish_run(path: &Path, deadline: Instant) -> Result<(), Error> {
     shutdown_remaining(deadline)?;
     let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(|error| shutdown_error_at(deadline, error))?;
-    db.busy_timeout(shutdown_remaining(deadline)?)
+    db.busy_timeout(sqlite_timeout(deadline)?)
         .map_err(shutdown_error)?;
     db.pragma_update(None, "foreign_keys", "ON")
         .map_err(|error| shutdown_error_at(deadline, error))?;
@@ -138,7 +138,7 @@ pub fn finish_run(path: &Path, deadline: Instant) -> Result<(), Error> {
             "state.sqlite instance row missing during shutdown",
         ));
     }
-    tx.busy_timeout(shutdown_remaining(deadline)?)
+    tx.busy_timeout(sqlite_timeout(deadline)?)
         .map_err(shutdown_error)?;
     tx.commit()
         .map_err(|error| shutdown_error_at(deadline, error))?;
@@ -155,6 +155,11 @@ fn shutdown_remaining(deadline: Instant) -> Result<std::time::Duration, Error> {
     } else {
         Ok(remaining)
     }
+}
+
+fn sqlite_timeout(deadline: Instant) -> Result<std::time::Duration, Error> {
+    // SQLite truncates durations to milliseconds, so allow one extra millisecond for a lock wait.
+    Ok(shutdown_remaining(deadline)? + std::time::Duration::from_millis(1))
 }
 
 fn shutdown_error_at(deadline: Instant, error: rusqlite::Error) -> Error {
