@@ -39,6 +39,10 @@ pub fn registered(control: Control) -> Result<Vec<Box<dyn Service>>, Error> {
         Ok(value) if value == "during_recovery" => {
             services.push(Box::new(FaultService::DuringRecovery));
         }
+        Ok(value) if value == "recovery_order" => {
+            services.push(Box::new(FaultService::RecoveryOrder));
+            services.push(Box::new(FaultService::RecoveryDependent));
+        }
         Ok(value) if value == "before_clean_commit" => {}
         Ok(value) => {
             return Err(Error::new(
@@ -57,13 +61,24 @@ enum FaultService {
     DuringStop,
     DuringRecovery,
     OptionalStartFailure,
+    RecoveryOrder,
+    RecoveryDependent,
 }
 
 impl Service for FaultService {
     fn spec(&self) -> ServiceSpec {
+        let dependent = matches!(self, Self::RecoveryDependent);
         ServiceSpec {
-            name: "fault_fixture",
-            dependencies: &["control"],
+            name: if dependent {
+                "recovery_dependent"
+            } else {
+                "fault_fixture"
+            },
+            dependencies: if dependent {
+                &["fault_fixture"]
+            } else {
+                &["control"]
+            },
             critical: !matches!(self, Self::OptionalStartFailure),
         }
     }
@@ -75,6 +90,9 @@ impl Service for FaultService {
         if matches!(self, Self::AfterControlBind) {
             std::thread::sleep(Duration::from_secs(10));
         }
+        if matches!(self, Self::RecoveryDependent) {
+            tracing::info!("fixture dependent started");
+        }
         Ok(())
     }
 
@@ -82,6 +100,9 @@ impl Service for FaultService {
         if matches!(self, Self::DuringRecovery) {
             tracing::info!("fixture recovery entered");
             std::thread::sleep(Duration::from_secs(10));
+        }
+        if matches!(self, Self::RecoveryOrder) {
+            tracing::info!("fixture recovery completed");
         }
         Ok(())
     }

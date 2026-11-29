@@ -576,3 +576,36 @@ fn termination_before_clean_commit_leaves_dirty_marker() {
     );
     fs::remove_dir_all(home).unwrap();
 }
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn recovery_finishes_before_dependent_start_and_readiness() {
+    let home = std::env::temp_dir().join(format!("eo2-{}", std::process::id()));
+    assert!(command(&home, "init").status().unwrap().success());
+    let mut first = start(&home);
+    wait_owned(&home, &mut first);
+    first.0.kill().unwrap();
+    assert!(!first.0.wait().unwrap().success());
+
+    let log = fs::File::create(home.with_extension("stderr")).unwrap();
+    let mut recovering = Running(
+        command(&home, "run")
+            .env("ETHOS_TEST_FAULT", "recovery_order")
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap(),
+    );
+    wait_owned(&home, &mut recovering);
+    let log = fs::read_to_string(home.with_extension("stderr")).unwrap();
+    let recovered = log.find("fixture recovery completed").unwrap();
+    let dependent = log.find("fixture dependent started").unwrap();
+    let ready = log.find("instance ownership acquired").unwrap();
+    assert!(recovered < dependent && dependent < ready);
+    let status = request(&home, br#"{"v":1,"op":"status"}"#);
+    assert_eq!(status["data"]["state"], "ready");
+    assert_eq!(status["data"]["run_generation"], 2);
+    assert!(command(&home, "stop").output().unwrap().status.success());
+    assert!(recovering.0.wait().unwrap().success());
+    fs::remove_dir_all(home).unwrap();
+}
