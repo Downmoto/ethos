@@ -310,3 +310,62 @@ fn expired_stop_keeps_dirty_marker_for_next_run() {
     );
     fs::remove_dir_all(home).unwrap();
 }
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn termination_after_control_bind_recovers_on_next_run() {
+    let home = std::env::temp_dir().join(format!("eb-{}", std::process::id()));
+    assert!(command(&home, "init").status().unwrap().success());
+    let log = fs::File::create(home.with_extension("stderr")).unwrap();
+    let mut owner = Running(
+        command(&home, "run")
+            .env("ETHOS_TEST_FAULT", "after_control_bind")
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = owner.0.try_wait().unwrap() {
+            let error = fs::read_to_string(home.with_extension("stderr")).unwrap();
+            panic!("owner exited early: {status}: {error}");
+        }
+        let status = command(&home, "status").arg("--json").output().unwrap();
+        if status.status.success() {
+            let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+            if status["state"] == "starting" {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "control did not report startup");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(home.join("run/control.sock").exists());
+    assert!(
+        !ethos_core::state::inspect(&home.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+    owner.0.kill().unwrap();
+    assert!(!owner.0.wait().unwrap().success());
+
+    let mut replacement = start(&home);
+    wait_owned(&home, &mut replacement);
+    let state = ethos_core::state::inspect(&home.join("state.sqlite")).unwrap();
+    assert_eq!(state.run_generation, 2);
+    assert!(!state.clean_shutdown);
+    assert!(
+        fs::read_to_string(home.with_extension("stderr"))
+            .unwrap()
+            .contains("interrupted prior run detected")
+    );
+    assert!(command(&home, "stop").output().unwrap().status.success());
+    assert!(replacement.0.wait().unwrap().success());
+    assert!(
+        ethos_core::state::inspect(&home.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+    fs::remove_dir_all(home).unwrap();
+}

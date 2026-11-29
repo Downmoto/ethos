@@ -5,12 +5,15 @@ use ethos_core::{
     Error, ErrorCode,
     lifecycle::{Service, ServiceSpec, StopOutcome},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub fn registered(control: Control) -> Result<Vec<Box<dyn Service>>, Error> {
     let mut services = production_services::registered(control)?;
     match std::env::var("ETHOS_TEST_FAULT") {
-        Ok(value) if value == "during_stop" => services.push(Box::new(DeadlineStop)),
+        Ok(value) if value == "during_stop" => services.push(Box::new(FaultService::DuringStop)),
+        Ok(value) if value == "after_control_bind" => {
+            services.push(Box::new(FaultService::AfterControlBind));
+        }
         Ok(value) => {
             return Err(Error::new(
                 ErrorCode::InvalidConfig,
@@ -23,18 +26,24 @@ pub fn registered(control: Control) -> Result<Vec<Box<dyn Service>>, Error> {
     Ok(services)
 }
 
-struct DeadlineStop;
+enum FaultService {
+    AfterControlBind,
+    DuringStop,
+}
 
-impl Service for DeadlineStop {
+impl Service for FaultService {
     fn spec(&self) -> ServiceSpec {
         ServiceSpec {
-            name: "deadline_stop_fixture",
+            name: "fault_fixture",
             dependencies: &["control"],
             critical: true,
         }
     }
 
     fn start(&mut self) -> Result<(), Error> {
+        if matches!(self, Self::AfterControlBind) {
+            std::thread::sleep(Duration::from_secs(10));
+        }
         Ok(())
     }
 
@@ -47,7 +56,10 @@ impl Service for DeadlineStop {
     }
 
     fn stop(&mut self, deadline: Instant) -> Result<StopOutcome, Error> {
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-        Ok(StopOutcome::Unknown)
+        if matches!(self, Self::DuringStop) {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            return Ok(StopOutcome::Unknown);
+        }
+        Ok(StopOutcome::Completed)
     }
 }
