@@ -1,10 +1,11 @@
 //! Durable instance identity and the clean shutdown marker.
 
 use crate::{Error, ErrorCode};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::time::Instant;
 
 /// Last committed lifecycle values from the singleton database row.
 #[derive(Debug)]
@@ -113,27 +114,55 @@ pub fn begin_run(path: &Path) -> Result<InstanceState, Error> {
     Ok(prior)
 }
 
-/// Marks a run clean after the coordinator has verified every work outcome.
-pub fn finish_run(path: &Path) -> Result<(), Error> {
+/// Marks a run clean before the shared shutdown deadline expires.
+pub fn finish_run(path: &Path, deadline: Instant) -> Result<(), Error> {
+    shutdown_remaining(deadline)?;
     let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|error| shutdown_error_at(deadline, error))?;
+    db.busy_timeout(shutdown_remaining(deadline)?)
         .map_err(shutdown_error)?;
     db.pragma_update(None, "foreign_keys", "ON")
-        .map_err(shutdown_error)?;
-    let tx = db.transaction().map_err(shutdown_error)?;
+        .map_err(|error| shutdown_error_at(deadline, error))?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| shutdown_error_at(deadline, error))?;
     let changed = tx
         .execute(
             "UPDATE instance_state SET clean_shutdown = 1 WHERE singleton = 1",
             [],
         )
-        .map_err(shutdown_error)?;
+        .map_err(|error| shutdown_error_at(deadline, error))?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::CriticalFailure,
             "state.sqlite instance row missing during shutdown",
         ));
     }
-    tx.commit().map_err(shutdown_error)?;
+    tx.busy_timeout(shutdown_remaining(deadline)?)
+        .map_err(shutdown_error)?;
+    tx.commit()
+        .map_err(|error| shutdown_error_at(deadline, error))?;
     Ok(())
+}
+
+fn shutdown_remaining(deadline: Instant) -> Result<std::time::Duration, Error> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        Err(Error::new(
+            ErrorCode::DeadlineExpired,
+            "shutdown deadline expired",
+        ))
+    } else {
+        Ok(remaining)
+    }
+}
+
+fn shutdown_error_at(deadline: Instant, error: rusqlite::Error) -> Error {
+    if Instant::now() >= deadline {
+        Error::new(ErrorCode::DeadlineExpired, "shutdown deadline expired")
+    } else {
+        shutdown_error(error)
+    }
 }
 
 fn db_error(e: rusqlite::Error) -> Error {
@@ -161,8 +190,27 @@ mod tests {
         assert_eq!(dirty.run_generation, 1);
         let prior = begin_run(&path).unwrap();
         assert!(!prior.clean_shutdown);
-        finish_run(&path).unwrap();
+        finish_run(&path, Instant::now() + std::time::Duration::from_secs(1)).unwrap();
         assert!(inspect(&path).unwrap().clean_shutdown);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn locked_clean_commit_expires_without_changing_marker() {
+        let path =
+            std::env::temp_dir().join(format!("ethos-state-{}.sqlite", uuid::Uuid::new_v4()));
+        initialise(&path).unwrap();
+        begin_run(&path).unwrap();
+        let mut holder = Connection::open(&path).unwrap();
+        let lock = holder
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let started = Instant::now();
+        let error = finish_run(&path, started + std::time::Duration::from_millis(200)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::DeadlineExpired);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        drop(lock);
+        assert!(!inspect(&path).unwrap().clean_shutdown);
         fs::remove_file(path).unwrap();
     }
 
@@ -197,7 +245,7 @@ mod tests {
         drop(db);
         fs::remove_file(&path).unwrap();
         assert!(begin_run(&path).is_err());
-        assert!(finish_run(&path).is_err());
+        assert!(finish_run(&path, Instant::now() + std::time::Duration::from_secs(1)).is_err());
         assert!(!path.exists());
 
         fs::write(&path, b"not a SQLite database").unwrap();

@@ -127,7 +127,7 @@ pub async fn run(home: Home) -> Result<(), Error> {
     } else {
         #[cfg(feature = "test-fixtures")]
         service_catalog::before_clean_commit();
-        state::finish_run(&owner.home.state_path())
+        state::finish_run(&owner.home.state_path(), deadline)
     };
     health.finish_stop(result.is_ok())?;
     drop(services);
