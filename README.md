@@ -130,3 +130,61 @@ Ethos operation errors print a stable code and a diagnostic to stderr. The local
 | `dependency_unavailable` | A service depends on an isolated, unavailable service. |
 
 `stop` reports success only after the daemon releases its lock. If the connection breaks before the final response, the CLI reports `unavailable` even if the process later exits. A blocked hook can force process exit at the deadline; the durable marker remains dirty for recovery.
+
+## systemd supervision
+
+Install the Linux `ethos` binary at `/usr/local/bin/ethos`. This example uses a Linux system user named `ethosUser` to run the daemon and own its private home. On a host with `useradd`, create that account and initialise the home before starting the service:
+
+```sh
+sudo useradd --system --user-group --home-dir /var/lib/ethos --no-create-home --shell /usr/sbin/nologin ethosUser
+sudo install -d -o ethosUser -g ethosUser -m 0700 /var/lib/ethos
+sudo -u ethosUser /usr/local/bin/ethos --home /var/lib/ethos init
+```
+
+The `nologin` path varies by distribution. An existing account also works when `User=` names it and that account owns the home directory. See the [useradd manual](https://man7.org/linux/man-pages/man8/useradd.8.html) and [systemd execution manual](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html) for the account and `User=` settings.
+
+Save this example as `/etc/systemd/system/ethos.service`:
+
+```ini
+[Unit]
+Description=Ethos instance
+
+[Service]
+Type=simple
+User=ethosUser
+Environment=ETHOS_HOME=/var/lib/ethos
+ExecStart=/usr/local/bin/ethos run
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=35s
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Enable and start the service. systemd runs `ExecStart=/usr/local/bin/ethos run`:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now ethos.service
+```
+
+Check the running instance's readiness:
+
+```sh
+sudo -u ethosUser /usr/local/bin/ethos --home /var/lib/ethos status
+```
+
+The longer command selects the service account and its instance home. `ETHOS_HOME` in the unit applies to the daemon process; a separate terminal does not inherit it. For repeated host commands, an interactive shell function keeps those choices together:
+
+```sh
+ethosctl() {
+  sudo -u ethosUser /usr/local/bin/ethos --home /var/lib/ethos "$@"
+}
+ethosctl status
+ethosctl config show
+```
+
+When Ethos runs under your own account with the default `~/.ethos` home, `ethos status` is sufficient once the binary is on your `PATH`.
+
+Without `ExecStop`, systemd sends `SIGTERM` on stop, which Ethos handles through its shutdown coordinator. Keep `TimeoutStopSec` above the configured `shutdown.grace_seconds`; the example allows five extra seconds above the default grace of 30 seconds. `Type=simple` tracks the foreground process but does not signal application readiness, so use `ethos status` to check it. See the [systemd service manual](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html) for these directives.
