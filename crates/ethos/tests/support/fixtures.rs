@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 pub fn registered(control: Control) -> Result<Vec<Box<dyn Service>>, Error> {
     let mut services = production_services::registered(control)?;
     match std::env::var("ETHOS_TEST_FAULT") {
+        Ok(value) if value == "after_dirty_commit" => std::process::abort(),
         Ok(value) if value == "during_stop" => services.push(Box::new(FaultService::DuringStop)),
         Ok(value) if value == "after_control_bind" => {
             services.push(Box::new(FaultService::AfterControlBind));

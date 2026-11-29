@@ -464,3 +464,41 @@ fn termination_during_recovery_keeps_admission_closed() {
     );
     fs::remove_dir_all(home).unwrap();
 }
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn termination_after_dirty_commit_recovers_on_next_run() {
+    let home = std::env::temp_dir().join(format!("ec-{}", std::process::id()));
+    assert!(command(&home, "init").status().unwrap().success());
+    let failed = command(&home, "run")
+        .env("ETHOS_TEST_FAULT", "after_dirty_commit")
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(!home.join("run/control.sock").exists());
+    let state = ethos_core::state::inspect(&home.join("state.sqlite")).unwrap();
+    assert_eq!(state.run_generation, 1);
+    assert!(!state.clean_shutdown);
+
+    let mut replacement = start(&home);
+    wait_owned(&home, &mut replacement);
+    assert!(
+        fs::read_to_string(home.with_extension("stderr"))
+            .unwrap()
+            .contains("interrupted prior run detected")
+    );
+    assert_eq!(
+        ethos_core::state::inspect(&home.join("state.sqlite"))
+            .unwrap()
+            .run_generation,
+        2
+    );
+    assert!(command(&home, "stop").output().unwrap().status.success());
+    assert!(replacement.0.wait().unwrap().success());
+    assert!(
+        ethos_core::state::inspect(&home.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+    fs::remove_dir_all(home).unwrap();
+}
