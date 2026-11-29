@@ -331,11 +331,13 @@ fn termination_after_control_bind_recovers_on_next_run() {
             let error = fs::read_to_string(home.with_extension("stderr")).unwrap();
             panic!("owner exited early: {status}: {error}");
         }
-        let status = command(&home, "status").arg("--json").output().unwrap();
-        if status.status.success() {
-            let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-            if status["state"] == "starting" {
-                break;
+        if home.join("run/control.sock").exists() {
+            let status = command(&home, "status").arg("--json").output().unwrap();
+            if status.status.success() {
+                let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+                if status["state"] == "starting" {
+                    break;
+                }
             }
         }
         assert!(Instant::now() < deadline, "control did not report startup");
@@ -362,6 +364,38 @@ fn termination_after_control_bind_recovers_on_next_run() {
     );
     assert!(command(&home, "stop").output().unwrap().status.success());
     assert!(replacement.0.wait().unwrap().success());
+    assert!(
+        ethos_core::state::inspect(&home.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn optional_start_failure_reports_degraded_health() {
+    let home = std::env::temp_dir().join(format!("eo-{}", std::process::id()));
+    assert!(command(&home, "init").status().unwrap().success());
+    let log = fs::File::create(home.with_extension("stderr")).unwrap();
+    let mut owner = Running(
+        command(&home, "run")
+            .env("ETHOS_TEST_FAULT", "optional_start_failure")
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap(),
+    );
+    wait_owned(&home, &mut owner);
+    let status = request(&home, br#"{"v":1,"op":"status"}"#);
+    assert_eq!(status["data"]["state"], "degraded");
+    assert_eq!(status["data"]["ready"], true);
+    assert_eq!(status["data"]["admitting"], true);
+    assert_eq!(status["data"]["degraded"][0]["service"], "fault_fixture");
+    assert_eq!(status["data"]["degraded"][0]["code"], "unavailable");
+
+    assert!(command(&home, "stop").output().unwrap().status.success());
+    assert!(owner.0.wait().unwrap().success());
     assert!(
         ethos_core::state::inspect(&home.join("state.sqlite"))
             .unwrap()
