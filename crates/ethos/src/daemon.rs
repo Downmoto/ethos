@@ -6,7 +6,7 @@ use crate::{
 };
 use ethos_core::{
     Error, ErrorCode,
-    config::{self, ResolvedConfig},
+    config::{self, LogLevel, ResolvedConfig},
     health::Health,
     home::Home,
     lifecycle::{Registry, Service, StopOutcome},
@@ -15,7 +15,7 @@ use ethos_core::{
 use std::fs::File;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
 // Keeping the lock handle here ties ownership to the full daemon lifetime.
 struct Owner {
@@ -43,19 +43,44 @@ impl Owner {
     }
 }
 
+/// Owned instance and installed signals, ready for the host to configure logging.
+pub(crate) struct PreparedRun {
+    owner: Owner,
+    interrupt: Signal,
+    terminate: Signal,
+}
+
+impl PreparedRun {
+    pub(crate) fn acquire(home: Home) -> Result<Self, Error> {
+        let interrupt = signal(SignalKind::interrupt())
+            .map_err(|e| Error::new(ErrorCode::CriticalFailure, format!("SIGINT handler: {e}")))?;
+        let terminate = signal(SignalKind::terminate())
+            .map_err(|e| Error::new(ErrorCode::CriticalFailure, format!("SIGTERM handler: {e}")))?;
+        Ok(Self {
+            owner: Owner::acquire(home)?,
+            interrupt,
+            terminate,
+        })
+    }
+
+    pub(crate) fn logging_level(&self) -> LogLevel {
+        self.owner.config.config.logging.level
+    }
+}
+
 enum StartupEvent {
     Ready,
     Failed(Error),
     Shutdown(Result<Option<tokio::net::UnixStream>, Error>),
 }
 
-/// Runs one owned instance until a signal or control-loop failure begins shutdown.
-pub async fn run(home: Home) -> Result<(), Error> {
-    let mut interrupt = signal(SignalKind::interrupt())
-        .map_err(|e| Error::new(ErrorCode::CriticalFailure, format!("SIGINT handler: {e}")))?;
-    let mut terminate = signal(SignalKind::terminate())
-        .map_err(|e| Error::new(ErrorCode::CriticalFailure, format!("SIGTERM handler: {e}")))?;
-    let mut owner = Owner::acquire(home)?;
+/// Runs one prepared instance until a signal or control-loop failure begins shutdown.
+pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
+    let PreparedRun {
+        mut owner,
+        mut interrupt,
+        mut terminate,
+    } = prepared;
     let health = Health::new(
         owner.prior.instance_id.clone(),
         owner.prior.run_generation + 1,

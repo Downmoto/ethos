@@ -77,7 +77,7 @@ grace_seconds = 30
 | Field | Accepted values | Source and change rule |
 |---|---|---|
 | `schema_version` | `1` | Required in the file. A different version is rejected. |
-| `logging.level` | `off`, `error`, `warn`, `info`, `debug`, `trace` | Defaults to `info` when omitted. A change requires restart. |
+| `logging.level` | `off`, `error`, `warn`, `info`, `debug`, `trace` | Filters daemon events written to stderr. Defaults to `info` when omitted. A change requires restart. |
 | `shutdown.grace_seconds` | Integer from `1` through `600` | Defaults to `30` when omitted. A valid change can be reloaded. |
 
 `config show` labels each defaultable value as `file` or `default`. `config check` reads the file without changing the active daemon. After editing `config.toml`, run `reload` to apply a new grace period. Reload validates the whole file and rejects the entire change if a restart-class field changed. The active configuration remains in use after a rejected reload. Unknown fields, wrong types, and unsupported values are rejected.

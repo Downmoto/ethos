@@ -13,15 +13,15 @@ use fixtures as service_catalog;
 use production_services as service_catalog;
 
 use clap::Parser;
-use ethos_core::ErrorCode;
+use ethos_core::{ErrorCode, config::LogLevel};
+use tracing_subscriber::filter::LevelFilter;
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    tracing_subscriber::fmt()
-        .json()
-        .with_writer(std::io::stderr)
-        .init();
     let cli = cli::Cli::parse();
+    if !matches!(&cli.command, cli::Command::Run) {
+        init_logging(LevelFilter::INFO);
+    }
     match execute(cli).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
@@ -39,13 +39,36 @@ async fn main() -> std::process::ExitCode {
     }
 }
 
+fn init_logging(level: LevelFilter) {
+    tracing_subscriber::fmt()
+        .json()
+        .with_max_level(level)
+        .with_writer(std::io::stderr)
+        .init();
+}
+
+fn logging_filter(level: LogLevel) -> LevelFilter {
+    match level {
+        LogLevel::Off => LevelFilter::OFF,
+        LogLevel::Error => LevelFilter::ERROR,
+        LogLevel::Warn => LevelFilter::WARN,
+        LogLevel::Info => LevelFilter::INFO,
+        LogLevel::Debug => LevelFilter::DEBUG,
+        LogLevel::Trace => LevelFilter::TRACE,
+    }
+}
+
 async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
     use cli::{Command, ConfigCommand, MaintenanceCommand};
     use control::Operation;
     let home = ethos_core::home::Home::resolve(cli.home.as_deref())?;
     match cli.command {
         Command::Init => home.initialise(),
-        Command::Run => daemon::run(home).await,
+        Command::Run => {
+            let prepared = daemon::PreparedRun::acquire(home)?;
+            init_logging(logging_filter(prepared.logging_level()));
+            daemon::run(prepared).await
+        }
         Command::Status { json } => show_status(&home, json).await,
         Command::Maintenance { command } => {
             let operation = match command {
