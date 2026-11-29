@@ -43,6 +43,11 @@ impl Owner {
     }
 }
 
+enum StartupEvent {
+    Ready,
+    Shutdown(Result<Option<tokio::net::UnixStream>, Error>),
+}
+
 /// Runs one owned instance until a signal or control-loop failure begins shutdown.
 pub async fn run(home: Home) -> Result<(), Error> {
     let mut interrupt = signal(SignalKind::interrupt())
@@ -68,44 +73,64 @@ pub async fn run(home: Home) -> Result<(), Error> {
             .start_all(interrupted, Instant::now() + startup_grace)
     });
     let mut serving = Box::pin(control.serve(&health, &services, &mut owner.config, &owner.home));
-    let early_failure = tokio::select! {
+    let startup_event = tokio::select! {
         result = &mut startup => {
             let causes = result
                 .map_err(|e| Error::new(ErrorCode::CriticalFailure, format!("service startup task: {e}")))??;
             health.publish_ready(causes)?;
-            None
+            StartupEvent::Ready
         }
-        result = &mut serving => Some(result),
+        result = &mut serving => StartupEvent::Shutdown(result.map(Some)),
+        _ = interrupt.recv() => StartupEvent::Shutdown(Ok(None)),
+        _ = terminate.recv() => StartupEvent::Shutdown(Ok(None)),
     };
-    if early_failure.is_none() {
-        tracing::info!(home = %owner.home.path.display(), "instance ownership acquired");
-        if !owner.prior.clean_shutdown {
-            tracing::warn!("interrupted prior run detected");
+    let (shutdown_request, startup_deadline) = match startup_event {
+        StartupEvent::Ready => {
+            tracing::info!(home = %owner.home.path.display(), "instance ownership acquired");
+            if !owner.prior.clean_shutdown {
+                tracing::warn!("interrupted prior run detected");
+            }
+            let request = tokio::select! {
+                _ = interrupt.recv() => Ok(None),
+                _ = terminate.recv() => Ok(None),
+                result = &mut serving => result.map(Some),
+            };
+            (request, None)
         }
-    }
-    let shutdown_request = if let Some(result) = early_failure {
-        startup.await.map_err(|e| {
-            Error::new(
-                ErrorCode::CriticalFailure,
-                format!("service startup task: {e}"),
-            )
-        })??;
-        result.map(Some)
-    } else {
-        tokio::select! {
-            _ = interrupt.recv() => Ok(None),
-            _ = terminate.recv() => Ok(None),
-            result = &mut serving => result.map(Some),
-        }
+        StartupEvent::Shutdown(request) => (request, Some(Instant::now() + startup_grace)),
     };
     drop(serving);
+    let deadline = startup_deadline.unwrap_or_else(|| {
+        Instant::now() + Duration::from_secs(u64::from(owner.config.config.shutdown.grace_seconds))
+    });
+    health.begin_stop()?;
+    if startup_deadline.is_some() {
+        match tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            &mut startup,
+        )
+        .await
+        {
+            Ok(result) => {
+                result.map_err(|e| {
+                    Error::new(
+                        ErrorCode::CriticalFailure,
+                        format!("service startup task: {e}"),
+                    )
+                })??;
+            }
+            Err(_) => {
+                // A blocking service hook cannot be cancelled safely. Process exit
+                // releases ownership while leaving the committed dirty marker.
+                eprintln!("deadline_expired: shutdown deadline expired during startup");
+                std::process::exit(4);
+            }
+        }
+    }
     let (stop_stream, serving_error) = match shutdown_request {
         Ok(stream) => (stream, None),
         Err(error) => (None, Some(error)),
     };
-    let grace = Duration::from_secs(u64::from(owner.config.config.shutdown.grace_seconds));
-    let deadline = Instant::now() + grace;
-    health.begin_stop()?;
     let outcome = services.lock().unwrap().stop_all(deadline);
     // An unknown dependent may have stopped registry teardown before control.
     let control_cleanup = control.stop(deadline);

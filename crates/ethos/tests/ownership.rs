@@ -672,3 +672,71 @@ fn sigint_stops_cleanly_and_releases_ownership() {
     );
     fs::remove_dir_all(home).unwrap();
 }
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn signal_during_recovery_exits_at_shutdown_deadline() {
+    let home = std::env::temp_dir().join(format!("es-{}", std::process::id()));
+    assert!(command(&home, "init").status().unwrap().success());
+    fs::write(
+        home.join("config.toml"),
+        "schema_version = 1\n[shutdown]\ngrace_seconds = 1\n",
+    )
+    .unwrap();
+    let mut first = start(&home);
+    wait_owned(&home, &mut first);
+    first.0.kill().unwrap();
+    assert!(!first.0.wait().unwrap().success());
+
+    let log = fs::File::create(home.with_extension("stderr")).unwrap();
+    let mut recovering = Running(
+        command(&home, "run")
+            .env("ETHOS_TEST_FAULT", "during_recovery")
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if fs::read_to_string(home.with_extension("stderr"))
+            .unwrap()
+            .contains("fixture recovery entered")
+        {
+            break;
+        }
+        assert!(recovering.0.try_wait().unwrap().is_none());
+        assert!(Instant::now() < deadline, "recovery hook did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let signal = Command::new("kill")
+        .arg("-TERM")
+        .arg(recovering.0.id().to_string())
+        .status()
+        .unwrap();
+    assert!(signal.success());
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let exit = loop {
+        if let Some(exit) = recovering.0.try_wait().unwrap() {
+            break exit;
+        }
+        assert!(Instant::now() < deadline, "shutdown exceeded its deadline");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(exit.code(), Some(4));
+    assert!(
+        fs::read_to_string(home.with_extension("stderr"))
+            .unwrap()
+            .contains("deadline_expired")
+    );
+    assert!(
+        !ethos_core::state::inspect(&home.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+    let mut replacement = start(&home);
+    wait_owned(&home, &mut replacement);
+    assert!(command(&home, "stop").output().unwrap().status.success());
+    assert!(replacement.0.wait().unwrap().success());
+    fs::remove_dir_all(home).unwrap();
+}
