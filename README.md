@@ -188,3 +188,32 @@ ethosctl config show
 When Ethos runs under your own account with the default `~/.ethos` home, `ethos status` is sufficient once the binary is on your `PATH`.
 
 Without `ExecStop`, systemd sends `SIGTERM` on stop, which Ethos handles through its shutdown coordinator. Keep `TimeoutStopSec` above the configured `shutdown.grace_seconds`; the example allows five extra seconds above the default grace of 30 seconds. `Type=simple` tracks the foreground process but does not signal application readiness, so use `ethos status` to check it. See the [systemd service manual](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html) for these directives.
+
+## Container
+
+On a Linux Docker host, build the image and create a private home beside this repository:
+
+```sh
+docker build -t ethos:0.1.0 .
+mkdir -p -m 700 ethos-home
+docker run --rm --user "$(id -u):$(id -g)" \
+  --mount "type=bind,src=$PWD/ethos-home,dst=/data" \
+  ethos:0.1.0 init
+```
+
+Run the daemon in the foreground:
+
+```sh
+docker run --rm --init --name ethos --user "$(id -u):$(id -g)" \
+  --mount "type=bind,src=$PWD/ethos-home,dst=/data" \
+  ethos:0.1.0 run
+```
+
+In another terminal, check readiness and stop it:
+
+```sh
+docker exec --user "$(id -u):$(id -g)" ethos /usr/local/bin/ethos status
+docker stop --timeout 35 ethos
+```
+
+The bind mount preserves the instance home across containers. The container uses your host UID and GID so Ethos can own the private files. It publishes no network port; the control socket stays in the mounted home. Docker's stop timeout allows five seconds beyond the default Ethos grace period. Increase it if you raise `shutdown.grace_seconds`. See the [Docker bind mount](https://docs.docker.com/engine/storage/bind-mounts/), [run](https://docs.docker.com/reference/cli/docker/container/run/), and [stop](https://docs.docker.com/reference/cli/docker/container/stop/) documentation for these options.
