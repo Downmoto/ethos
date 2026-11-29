@@ -16,6 +16,15 @@ pub fn after_lock() {
     }
 }
 
+pub fn before_clean_commit() {
+    if matches!(
+        std::env::var("ETHOS_TEST_FAULT").as_deref(),
+        Ok("before_clean_commit")
+    ) {
+        std::process::abort();
+    }
+}
+
 pub fn registered(control: Control) -> Result<Vec<Box<dyn Service>>, Error> {
     let mut services = production_services::registered(control)?;
     match std::env::var("ETHOS_TEST_FAULT") {
@@ -30,6 +39,7 @@ pub fn registered(control: Control) -> Result<Vec<Box<dyn Service>>, Error> {
         Ok(value) if value == "during_recovery" => {
             services.push(Box::new(FaultService::DuringRecovery));
         }
+        Ok(value) if value == "before_clean_commit" => {}
         Ok(value) => {
             return Err(Error::new(
                 ErrorCode::InvalidConfig,

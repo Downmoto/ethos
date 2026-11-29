@@ -535,3 +535,44 @@ fn termination_after_lock_preserves_clean_marker() {
     assert!(replacement.0.wait().unwrap().success());
     fs::remove_dir_all(home).unwrap();
 }
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn termination_before_clean_commit_leaves_dirty_marker() {
+    let home = std::env::temp_dir().join(format!("ef-{}", std::process::id()));
+    assert!(command(&home, "init").status().unwrap().success());
+    let log = fs::File::create(home.with_extension("stderr")).unwrap();
+    let mut owner = Running(
+        command(&home, "run")
+            .env("ETHOS_TEST_FAULT", "before_clean_commit")
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap(),
+    );
+    wait_owned(&home, &mut owner);
+    let stop = command(&home, "stop").output().unwrap();
+    assert_eq!(stop.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&stop.stderr).contains("unavailable"));
+    assert!(!owner.0.wait().unwrap().success());
+    assert!(!home.join("run/control.sock").exists());
+    let state = ethos_core::state::inspect(&home.join("state.sqlite")).unwrap();
+    assert_eq!(state.run_generation, 1);
+    assert!(!state.clean_shutdown);
+
+    let mut replacement = start(&home);
+    wait_owned(&home, &mut replacement);
+    assert!(
+        fs::read_to_string(home.with_extension("stderr"))
+            .unwrap()
+            .contains("interrupted prior run detected")
+    );
+    assert!(command(&home, "stop").output().unwrap().status.success());
+    assert!(replacement.0.wait().unwrap().success());
+    assert!(
+        ethos_core::state::inspect(&home.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+    fs::remove_dir_all(home).unwrap();
+}

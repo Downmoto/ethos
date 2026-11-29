@@ -123,6 +123,8 @@ pub async fn run(home: Home) -> Result<(), Error> {
             "service outcome or admitted work is unresolved",
         ))
     } else {
+        #[cfg(feature = "test-fixtures")]
+        service_catalog::before_clean_commit();
         state::finish_run(&owner.home.state_path())
     };
     health.finish_stop(result.is_ok())?;
