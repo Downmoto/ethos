@@ -30,6 +30,9 @@ pub fn registered(control: Control) -> Result<Vec<Box<dyn Service>>, Error> {
     match std::env::var("ETHOS_TEST_FAULT") {
         Ok(value) if value == "after_dirty_commit" => std::process::abort(),
         Ok(value) if value == "during_stop" => services.push(Box::new(FaultService::DuringStop)),
+        Ok(value) if value == "stop_ignores_deadline" => {
+            services.push(Box::new(FaultService::StopIgnoresDeadline));
+        }
         Ok(value) if value == "after_control_bind" => {
             services.push(Box::new(FaultService::AfterControlBind));
         }
@@ -62,6 +65,7 @@ pub fn registered(control: Control) -> Result<Vec<Box<dyn Service>>, Error> {
 enum FaultService {
     AfterControlBind,
     DuringStop,
+    StopIgnoresDeadline,
     DuringRecovery,
     OptionalStartFailure,
     RecoveryOrder,
@@ -122,6 +126,10 @@ impl Service for FaultService {
     }
 
     fn stop(&mut self, deadline: Instant) -> Result<StopOutcome, Error> {
+        if matches!(self, Self::StopIgnoresDeadline) {
+            std::thread::sleep(Duration::from_secs(10));
+            return Ok(StopOutcome::Completed);
+        }
         if matches!(self, Self::DuringStop) {
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
             return Ok(StopOutcome::Unknown);

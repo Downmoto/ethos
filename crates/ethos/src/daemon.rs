@@ -131,7 +131,29 @@ pub async fn run(home: Home) -> Result<(), Error> {
         Ok(stream) => (stream, None),
         Err(error) => (None, Some(error)),
     };
-    let outcome = services.lock().unwrap().stop_all(deadline);
+    let stopping_services = Arc::clone(&services);
+    let stop =
+        tokio::task::spawn_blocking(move || stopping_services.lock().unwrap().stop_all(deadline));
+    let outcome = match tokio::time::timeout(
+        deadline.saturating_duration_since(Instant::now()),
+        stop,
+    )
+    .await
+    {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => {
+            return Err(Error::new(
+                ErrorCode::CriticalFailure,
+                format!("service stop task: {error}"),
+            ));
+        }
+        Err(_) => {
+            // A blocked hook still owns the registry. Exit to release OS ownership
+            // without recording a clean shutdown.
+            eprintln!("deadline_expired: shutdown deadline expired during service stop");
+            std::process::exit(4);
+        }
+    };
     // An unknown dependent may have stopped registry teardown before control.
     let control_cleanup = control.stop(deadline);
     // The prior dirty marker remains until every authoritative outcome is known.
