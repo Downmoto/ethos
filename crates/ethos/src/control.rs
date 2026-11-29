@@ -334,6 +334,34 @@ mod tests {
     use ethos_core::home::Source;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    struct Uncertain;
+
+    impl Service for Uncertain {
+        fn spec(&self) -> ServiceSpec {
+            ServiceSpec {
+                name: "work",
+                dependencies: &["control"],
+                critical: true,
+            }
+        }
+
+        fn start(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn recover(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn health(&self) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn stop(&mut self, _: Instant) -> Result<StopOutcome, Error> {
+            Ok(StopOutcome::Unknown)
+        }
+    }
+
     #[tokio::test]
     async fn serves_status_but_rejects_changes_during_startup() {
         let unique = SystemTime::now()
@@ -404,5 +432,25 @@ mod tests {
         let error = client.await.unwrap().unwrap_err();
         assert_eq!(error.code, ErrorCode::Unavailable);
         fs::remove_file(listener.local_addr().unwrap().as_pathname().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn control_socket_closes_after_unknown_dependent_outcome() {
+        let home = Home {
+            path: std::env::temp_dir().join(format!("eu-{}", std::process::id())),
+            source: Source::Argument,
+        };
+        home.initialise().unwrap();
+        let mut control = Control::new(home.control_path());
+        let mut registry =
+            Registry::new(vec![Box::new(control.clone()), Box::new(Uncertain)]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        registry.start_all(false, deadline).unwrap();
+        assert_eq!(registry.stop_all(deadline), StopOutcome::Unknown);
+        assert!(home.control_path().exists());
+        assert_eq!(control.stop(deadline).unwrap(), StopOutcome::Completed);
+        assert!(!home.control_path().exists());
+        drop(registry);
+        fs::remove_dir_all(home.path).unwrap();
     }
 }

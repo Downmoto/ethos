@@ -6,7 +6,7 @@ use ethos_core::{
     config::{self, ResolvedConfig},
     health::Health,
     home::Home,
-    lifecycle::{Registry, StopOutcome},
+    lifecycle::{Registry, Service, StopOutcome},
     state::{self, InstanceState},
 };
 use std::fs::File;
@@ -49,7 +49,7 @@ pub async fn run(home: Home) -> Result<(), Error> {
         owner.prior.instance_id.clone(),
         owner.prior.run_generation + 1,
     );
-    let control = Control::new(owner.home.control_path());
+    let mut control = Control::new(owner.home.control_path());
     let services = Arc::new(Mutex::new(Registry::new(vec![Box::new(control.clone())])?));
     let startup_grace = Duration::from_secs(u64::from(owner.config.config.shutdown.grace_seconds));
     let startup_services = Arc::clone(&services);
@@ -98,8 +98,12 @@ pub async fn run(home: Home) -> Result<(), Error> {
     let deadline = Instant::now() + grace;
     health.begin_stop()?;
     let outcome = services.lock().unwrap().stop_all(deadline);
+    // An unknown dependent may have stopped registry teardown before control.
+    let control_cleanup = control.stop(deadline);
     // The prior dirty marker remains until every authoritative outcome is known.
     let result = if let Some(error) = serving_error {
+        Err(error)
+    } else if let Err(error) = control_cleanup {
         Err(error)
     } else if Instant::now() >= deadline {
         Err(Error::new(
@@ -115,6 +119,7 @@ pub async fn run(home: Home) -> Result<(), Error> {
         state::finish_run(&owner.home.state_path())
     };
     health.finish_stop(result.is_ok())?;
+    drop(services);
     drop(owner);
     if let Some(stream) = stop_stream
         && let Err(error) = control::finish_stop(stream, &result, &health).await
