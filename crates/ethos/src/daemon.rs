@@ -45,6 +45,7 @@ impl Owner {
 
 enum StartupEvent {
     Ready,
+    Failed(Error),
     Shutdown(Result<Option<tokio::net::UnixStream>, Error>),
 }
 
@@ -75,10 +76,14 @@ pub async fn run(home: Home) -> Result<(), Error> {
     let mut serving = Box::pin(control.serve(&health, &services, &mut owner.config, &owner.home));
     let startup_event = tokio::select! {
         result = &mut startup => {
-            let causes = result
-                .map_err(|e| Error::new(ErrorCode::CriticalFailure, format!("service startup task: {e}")))??;
-            health.publish_ready(causes)?;
-            StartupEvent::Ready
+            match result
+                .map_err(|e| Error::new(ErrorCode::CriticalFailure, format!("service startup task: {e}")))
+                .and_then(std::convert::identity)
+                .and_then(|causes| health.publish_ready(causes))
+            {
+                Ok(()) => StartupEvent::Ready,
+                Err(error) => StartupEvent::Failed(error),
+            }
         }
         result = &mut serving => StartupEvent::Shutdown(result.map(Some)),
         _ = interrupt.recv() => StartupEvent::Shutdown(Ok(None)),
@@ -98,6 +103,7 @@ pub async fn run(home: Home) -> Result<(), Error> {
             (request, None)
         }
         StartupEvent::Shutdown(request) => (request, Some(Instant::now() + startup_grace)),
+        StartupEvent::Failed(error) => (Err(error), None),
     };
     drop(serving);
     let deadline = startup_deadline.unwrap_or_else(|| {

@@ -647,6 +647,30 @@ fn critical_recovery_failure_stays_unready_and_dirty() {
     fs::remove_dir_all(home).unwrap();
 }
 
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn unresolved_recovery_failure_removes_control_socket() {
+    let home = std::env::temp_dir().join(format!("eur-{}", std::process::id()));
+    assert!(command(&home, "init").status().unwrap().success());
+    let mut first = start(&home);
+    wait_owned(&home, &mut first);
+    first.0.kill().unwrap();
+    assert!(!first.0.wait().unwrap().success());
+
+    let failed = command(&home, "run")
+        .env("ETHOS_TEST_FAULT", "unresolved_recovery_stop")
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(4));
+    assert!(!home.join("run/control.sock").exists());
+    assert!(
+        !ethos_core::state::inspect(&home.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn sigint_stops_cleanly_and_releases_ownership() {
     let home = std::env::temp_dir().join(format!("ei-{}", std::process::id()));
