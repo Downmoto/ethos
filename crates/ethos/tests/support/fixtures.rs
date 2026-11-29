@@ -7,6 +7,15 @@ use ethos_core::{
 };
 use std::time::{Duration, Instant};
 
+pub fn after_lock() {
+    if matches!(
+        std::env::var("ETHOS_TEST_FAULT").as_deref(),
+        Ok("after_lock")
+    ) {
+        std::process::abort();
+    }
+}
+
 pub fn registered(control: Control) -> Result<Vec<Box<dyn Service>>, Error> {
     let mut services = production_services::registered(control)?;
     match std::env::var("ETHOS_TEST_FAULT") {

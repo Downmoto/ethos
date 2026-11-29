@@ -30,6 +30,8 @@ impl Owner {
     fn acquire(home: Home) -> Result<Self, Error> {
         home.validate()?;
         let lock = home.lock()?;
+        #[cfg(feature = "test-fixtures")]
+        service_catalog::after_lock();
         let config = config::load_with_sources(&home.config_path())?;
         let prior = state::begin_run(&home.state_path())?;
         Ok(Self {
