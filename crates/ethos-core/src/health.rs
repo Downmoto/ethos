@@ -36,7 +36,7 @@ struct Inner {
     config_generation: u64,
     state: State,
     degraded: Vec<ServiceCause>,
-    active: usize,
+    active_admissions: usize,
 }
 
 /// Shared lifecycle state and admission gate.
@@ -55,7 +55,7 @@ impl Health {
             config_generation: 0,
             state: State::Starting,
             degraded: Vec::new(),
-            active: 0,
+            active_admissions: 0,
         })))
     }
 
@@ -96,13 +96,13 @@ impl Health {
         if !matches!(inner.state, State::Ready | State::Degraded) {
             return Err(Error::new(ErrorCode::Unavailable, "admission is closed"));
         }
-        inner.active += 1;
+        inner.active_admissions += 1;
         Ok(Admission(Arc::clone(&self.0)))
     }
 
     /// Counts operations whose admission guards are still alive.
     pub fn active_count(&self) -> usize {
-        self.0.lock().unwrap().active
+        self.0.lock().unwrap().active_admissions
     }
 
     /// Closes admission while leaving already admitted work counted.
@@ -163,7 +163,7 @@ impl Health {
 
 impl Drop for Admission {
     fn drop(&mut self) {
-        self.0.lock().unwrap().active -= 1;
+        self.0.lock().unwrap().active_admissions -= 1;
     }
 }
 

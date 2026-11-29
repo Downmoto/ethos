@@ -106,7 +106,7 @@ impl Home {
     /// Partial homes are rejected without replacing their configuration or state.
     pub fn initialise(&self) -> Result<(), Error> {
         if self.path.exists() {
-            private(&self.path, false)?;
+            validate_private_path(&self.path, false)?;
         } else {
             fs::DirBuilder::new()
                 .mode(0o700)
@@ -134,13 +134,13 @@ impl Home {
             ));
         }
         if has_config {
-            private(&config_path, true)?;
-            private(&state_path, true)?;
+            validate_private_path(&config_path, true)?;
+            validate_private_path(&state_path, true)?;
             config::load(&config_path)?;
             state::inspect(&state_path)?;
         }
         if run_path.symlink_metadata().is_ok() {
-            private(&run_path, false)?;
+            validate_private_path(&run_path, false)?;
         } else if has_config {
             return Err(Error::new(
                 ErrorCode::InvalidConfig,
@@ -167,7 +167,7 @@ impl Home {
     pub fn lock(&self) -> Result<File, Error> {
         let path = self.lock_path();
         if path.symlink_metadata().is_ok() {
-            private(&path, true)?;
+            validate_private_path(&path, true)?;
         }
         let file = OpenOptions::new()
             .read(true)
@@ -177,7 +177,7 @@ impl Home {
             .mode(0o600)
             .open(&path)
             .map_err(io_error)?;
-        private(&path, true)?;
+        validate_private_path(&path, true)?;
         file.try_lock().map_err(|e| {
             let e: std::io::Error = e.into();
             if e.kind() == std::io::ErrorKind::WouldBlock {
@@ -194,21 +194,21 @@ impl Home {
 
     /// Checks managed paths for type, owner, and private permissions.
     pub fn validate(&self) -> Result<(), Error> {
-        private(&self.path, false)?;
-        private(&self.lock_path(), true)?;
-        private(&self.config_path(), true)?;
-        private(&self.state_path(), true)?;
-        private(&self.run_path(), false)
+        validate_private_path(&self.path, false)?;
+        validate_private_path(&self.lock_path(), true)?;
+        validate_private_path(&self.config_path(), true)?;
+        validate_private_path(&self.state_path(), true)?;
+        validate_private_path(&self.run_path(), false)
     }
 }
 
-fn private(path: &Path, file: bool) -> Result<(), Error> {
+fn validate_private_path(path: &Path, expect_file: bool) -> Result<(), Error> {
     // Inspect the path itself so a symlink cannot pass by pointing at a private file.
     let meta = fs::symlink_metadata(path)
         .map_err(|e| Error::new(ErrorCode::InvalidConfig, format!("{}: {e}", path.display())))?;
     if meta.file_type().is_symlink()
-        || (file && !meta.is_file())
-        || (!file && !meta.is_dir())
+        || (expect_file && !meta.is_file())
+        || (!expect_file && !meta.is_dir())
         || meta.uid() != unsafe { libc::geteuid() }
         || meta.mode() & 0o077 != 0
     {
