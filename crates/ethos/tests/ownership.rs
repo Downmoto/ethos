@@ -609,3 +609,37 @@ fn recovery_finishes_before_dependent_start_and_readiness() {
     assert!(recovering.0.wait().unwrap().success());
     fs::remove_dir_all(home).unwrap();
 }
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn critical_recovery_failure_stays_unready_and_dirty() {
+    let home = std::env::temp_dir().join(format!("efr-{}", std::process::id()));
+    assert!(command(&home, "init").status().unwrap().success());
+    let mut first = start(&home);
+    wait_owned(&home, &mut first);
+    first.0.kill().unwrap();
+    assert!(!first.0.wait().unwrap().success());
+
+    let failed = command(&home, "run")
+        .env("ETHOS_TEST_FAULT", "critical_recovery_failure")
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(4));
+    let error = String::from_utf8(failed.stderr).unwrap();
+    assert!(error.contains("fixture recovery unresolved"));
+    assert!(!error.contains("instance ownership acquired"), "{error}");
+    assert!(!home.join("run/control.sock").exists());
+    let state = ethos_core::state::inspect(&home.join("state.sqlite")).unwrap();
+    assert_eq!(state.run_generation, 2);
+    assert!(!state.clean_shutdown);
+
+    let mut replacement = start(&home);
+    wait_owned(&home, &mut replacement);
+    assert_eq!(
+        request(&home, br#"{"v":1,"op":"status"}"#)["data"]["state"],
+        "ready"
+    );
+    assert!(command(&home, "stop").output().unwrap().status.success());
+    assert!(replacement.0.wait().unwrap().success());
+    fs::remove_dir_all(home).unwrap();
+}

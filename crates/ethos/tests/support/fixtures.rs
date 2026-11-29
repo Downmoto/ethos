@@ -43,6 +43,9 @@ pub fn registered(control: Control) -> Result<Vec<Box<dyn Service>>, Error> {
             services.push(Box::new(FaultService::RecoveryOrder));
             services.push(Box::new(FaultService::RecoveryDependent));
         }
+        Ok(value) if value == "critical_recovery_failure" => {
+            services.push(Box::new(FaultService::CriticalRecoveryFailure));
+        }
         Ok(value) if value == "before_clean_commit" => {}
         Ok(value) => {
             return Err(Error::new(
@@ -63,6 +66,7 @@ enum FaultService {
     OptionalStartFailure,
     RecoveryOrder,
     RecoveryDependent,
+    CriticalRecoveryFailure,
 }
 
 impl Service for FaultService {
@@ -97,6 +101,12 @@ impl Service for FaultService {
     }
 
     fn recover(&mut self) -> Result<(), Error> {
+        if matches!(self, Self::CriticalRecoveryFailure) {
+            return Err(Error::new(
+                ErrorCode::CriticalFailure,
+                "fixture recovery unresolved",
+            ));
+        }
         if matches!(self, Self::DuringRecovery) {
             tracing::info!("fixture recovery entered");
             std::thread::sleep(Duration::from_secs(10));

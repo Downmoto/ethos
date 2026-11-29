@@ -77,9 +77,11 @@ pub async fn run(home: Home) -> Result<(), Error> {
         }
         result = &mut serving => Some(result),
     };
-    tracing::info!(home = %owner.home.path.display(), "instance ownership acquired");
-    if !owner.prior.clean_shutdown {
-        tracing::warn!("interrupted prior run detected");
+    if early_failure.is_none() {
+        tracing::info!(home = %owner.home.path.display(), "instance ownership acquired");
+        if !owner.prior.clean_shutdown {
+            tracing::warn!("interrupted prior run detected");
+        }
     }
     let shutdown_request = if let Some(result) = early_failure {
         startup.await.map_err(|e| {
