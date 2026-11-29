@@ -1,6 +1,6 @@
 //! Foreground instance ownership, service startup, and signal-driven shutdown.
 
-use crate::control::Control;
+use crate::control::{self, Control};
 use ethos_core::{
     Error, ErrorCode,
     config::{self, ResolvedConfig},
@@ -10,6 +10,7 @@ use ethos_core::{
     state::{self, InstanceState},
 };
 use std::fs::File;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -49,26 +50,62 @@ pub async fn run(home: Home) -> Result<(), Error> {
         owner.prior.run_generation + 1,
     );
     let control = Control::new(owner.home.control_path());
-    let mut services = Registry::new(vec![Box::new(control.clone())])?;
+    let services = Arc::new(Mutex::new(Registry::new(vec![Box::new(control.clone())])?));
     let startup_grace = Duration::from_secs(u64::from(owner.config.config.shutdown.grace_seconds));
-    let causes = services.start_all(!owner.prior.clean_shutdown, Instant::now() + startup_grace)?;
-    health.publish_ready(causes)?;
+    let startup_services = Arc::clone(&services);
+    let interrupted = !owner.prior.clean_shutdown;
+    let mut startup = tokio::task::spawn_blocking(move || {
+        startup_services
+            .lock()
+            .unwrap()
+            .start_all(interrupted, Instant::now() + startup_grace)
+    });
+    let mut serving = Box::pin(control.serve(&health, &services, &mut owner.config, &owner.home));
+    let early_failure = tokio::select! {
+        result = &mut startup => {
+            let causes = result
+                .map_err(|e| Error::new(ErrorCode::CriticalFailure, format!("service startup task: {e}")))??;
+            health.publish_ready(causes)?;
+            None
+        }
+        result = &mut serving => Some(result),
+    };
     tracing::info!(home = %owner.home.path.display(), "instance ownership acquired");
     if !owner.prior.clean_shutdown {
         tracing::warn!("interrupted prior run detected");
     }
-    let serving = tokio::select! {
-        _ = interrupt.recv() => Ok(()),
-        _ = terminate.recv() => Ok(()),
-        result = control.serve(&health, &services, &mut owner.config, &owner.home) => result,
+    let shutdown_request = if let Some(result) = early_failure {
+        startup.await.map_err(|e| {
+            Error::new(
+                ErrorCode::CriticalFailure,
+                format!("service startup task: {e}"),
+            )
+        })??;
+        result.map(Some)
+    } else {
+        tokio::select! {
+            _ = interrupt.recv() => Ok(None),
+            _ = terminate.recv() => Ok(None),
+            result = &mut serving => result.map(Some),
+        }
+    };
+    drop(serving);
+    let (stop_stream, serving_error) = match shutdown_request {
+        Ok(stream) => (stream, None),
+        Err(error) => (None, Some(error)),
     };
     let grace = Duration::from_secs(u64::from(owner.config.config.shutdown.grace_seconds));
     let deadline = Instant::now() + grace;
     health.begin_stop()?;
-    let outcome = services.stop_all(deadline);
+    let outcome = services.lock().unwrap().stop_all(deadline);
     // The prior dirty marker remains until every authoritative outcome is known.
-    let result = if let Err(error) = serving {
+    let result = if let Some(error) = serving_error {
         Err(error)
+    } else if Instant::now() >= deadline {
+        Err(Error::new(
+            ErrorCode::DeadlineExpired,
+            "shutdown deadline expired",
+        ))
     } else if outcome == StopOutcome::Unknown || health.active_count() != 0 {
         Err(Error::new(
             ErrorCode::CriticalFailure,
@@ -79,5 +116,10 @@ pub async fn run(home: Home) -> Result<(), Error> {
     };
     health.finish_stop(result.is_ok())?;
     drop(owner);
+    if let Some(stream) = stop_stream
+        && let Err(error) = control::finish_stop(stream, &result, &health).await
+    {
+        tracing::warn!(code = %error.code, message = %error.message, "stop response failed");
+    }
     result
 }

@@ -89,10 +89,11 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
             println!("config generation: {}", status["config_generation"]);
             Ok(())
         }
-        _ => Err(ethos_core::Error::new(
-            ErrorCode::Unavailable,
-            "instance command is being implemented",
-        )),
+        Command::Stop => {
+            control::request(&home.control_path(), Operation::Stop).await?;
+            println!("stopped");
+            Ok(())
+        }
     }
 }
 

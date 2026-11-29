@@ -225,8 +225,27 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
         request(&first, br#"{"v":1,"op":"status"}"#)["data"]["state"],
         "ready"
     );
-    restarted_first.0.kill().unwrap();
-    restarted_first.0.wait().unwrap();
+    let stop = command(&first, "stop").output().unwrap();
+    assert!(
+        stop.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    assert_eq!(stop.stdout, b"stopped\n");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(first.join("instance.lock"))
+        .unwrap();
+    assert!(lock.try_lock().is_ok());
+    drop(lock);
+    assert!(!first.join("run/control.sock").exists());
+    assert!(restarted_first.0.wait().unwrap().success());
+    assert!(
+        ethos_core::state::inspect(&first.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
     assert!(second_owner.0.try_wait().unwrap().is_none());
 
     second_owner.0.kill().unwrap();

@@ -3,7 +3,7 @@
 use ethos_core::{
     Error, ErrorCode,
     config::{self, ResolvedConfig},
-    health::Health,
+    health::{Health, State},
     home::Home,
     lifecycle::{Registry, Service, ServiceSpec, StopOutcome},
 };
@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Notify;
 
 const MAX_REQUEST: u64 = 64 * 1024;
 
@@ -27,6 +28,7 @@ pub enum Operation {
     Reload,
     MaintenanceEnter,
     MaintenanceLeave,
+    Stop,
 }
 
 #[derive(Deserialize)]
@@ -41,6 +43,7 @@ struct Request {
 pub struct Control {
     path: PathBuf,
     listener: Arc<Mutex<Option<Arc<UnixListener>>>>,
+    started: Arc<Notify>,
 }
 
 impl Control {
@@ -49,6 +52,7 @@ impl Control {
         Self {
             path,
             listener: Arc::new(Mutex::new(None)),
+            started: Arc::new(Notify::new()),
         }
     }
 
@@ -64,17 +68,18 @@ impl Control {
         fs::remove_file(&self.path).map_err(control_io)
     }
 
-    /// Serves requests after the lifecycle registry has started the listener.
+    /// Waits for the lifecycle registry to bind the listener, then serves requests.
     ///
     /// Serial handling keeps config replacement and generation changes ordered
     /// with later `config_show` and `status` requests.
     pub async fn serve(
         &self,
         health: &Health,
-        services: &Registry,
+        services: &Mutex<Registry>,
         active: &mut ResolvedConfig,
         home: &Home,
-    ) -> Result<(), Error> {
+    ) -> Result<UnixStream, Error> {
+        self.started.notified().await;
         let listener = self
             .listener
             .lock()
@@ -91,8 +96,12 @@ impl Control {
             let (stream, _) = listener.accept().await.map_err(|e| {
                 Error::new(ErrorCode::CriticalFailure, format!("control accept: {e}"))
             })?;
-            if let Err(error) = handle(stream, health, services, active, home).await {
-                tracing::warn!(code = %error.code, message = %error.message, "control request failed");
+            match handle(stream, health, services, active, home).await {
+                Ok(Some(stream)) => return Ok(stream),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(code = %error.code, message = %error.message, "control request failed");
+                }
             }
         }
     }
@@ -117,6 +126,7 @@ impl Service for Control {
         let listener = UnixListener::bind(&self.path).map_err(control_io)?;
         fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600)).map_err(control_io)?;
         *self.listener.lock().unwrap() = Some(Arc::new(listener));
+        self.started.notify_one();
         Ok(())
     }
 
@@ -148,10 +158,10 @@ impl Service for Control {
 async fn handle(
     mut stream: UnixStream,
     health: &Health,
-    services: &Registry,
+    services: &Mutex<Registry>,
     active: &mut ResolvedConfig,
     home: &Home,
-) -> Result<(), Error> {
+) -> Result<Option<UnixStream>, Error> {
     // Read until the client closes its write half, with a size and time limit.
     let mut bytes = Vec::new();
     let read = tokio::time::timeout(
@@ -169,13 +179,18 @@ async fn handle(
                 let result: Result<serde_json::Value, Error> = match op {
                     Operation::Status => Ok(serde_json::json!(health.status())),
                     Operation::ConfigShow => Ok(config_data(active)),
+                    _ if health.status().state == State::Starting => Err(Error::new(
+                        ErrorCode::Unavailable,
+                        "instance startup is still in progress",
+                    )),
                     Operation::Reload => reload(active, home, health),
                     Operation::MaintenanceEnter => health
                         .enter_maintenance()
                         .map(|()| serde_json::json!(health.status())),
                     Operation::MaintenanceLeave => health
-                        .leave_maintenance(services.critical_healthy())
+                        .leave_maintenance(services.lock().unwrap().critical_healthy())
                         .map(|()| serde_json::json!(health.status())),
+                    Operation::Stop => return Ok(Some(stream)),
                 };
                 match result {
                     Ok(data) => serde_json::json!({"v":1,"ok":true,"data":data}),
@@ -187,6 +202,24 @@ async fn handle(
     };
     let mut output = serde_json::to_vec(&response)
         .map_err(|e| Error::new(ErrorCode::CriticalFailure, e.to_string()))?;
+    output.push(b'\n');
+    stream.write_all(&output).await.map_err(control_io)?;
+    stream.shutdown().await.map_err(control_io)?;
+    Ok(None)
+}
+
+/// Replies to a host stop only after the daemon has released ownership.
+pub async fn finish_stop(
+    mut stream: UnixStream,
+    result: &Result<(), Error>,
+    health: &Health,
+) -> Result<(), Error> {
+    let response = match result {
+        Ok(()) => serde_json::json!({"v":1,"ok":true,"data":health.status()}),
+        Err(error) => failure(error.code, &error.message),
+    };
+    let mut output = serde_json::to_vec(&response)
+        .map_err(|error| Error::new(ErrorCode::CriticalFailure, error.to_string()))?;
     output.push(b'\n');
     stream.write_all(&output).await.map_err(control_io)?;
     stream.shutdown().await.map_err(control_io)
@@ -293,4 +326,83 @@ pub async fn request(
 
 fn control_io(error: std::io::Error) -> Error {
     Error::new(ErrorCode::Unavailable, format!("control socket: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethos_core::home::Source;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[tokio::test]
+    async fn serves_status_but_rejects_changes_during_startup() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home = Home {
+            path: std::env::temp_dir().join(format!(
+                "es-{}-{}",
+                std::process::id(),
+                unique % 1_000_000
+            )),
+            source: Source::Argument,
+        };
+        home.initialise().unwrap();
+        let control = Control::new(home.control_path());
+        let mut registry = Registry::new(vec![Box::new(control.clone())]).unwrap();
+        registry
+            .start_all(false, Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        let services = Mutex::new(registry);
+        let health = Health::new("instance".into(), 1);
+        let mut active = config::load_with_sources(&home.config_path()).unwrap();
+        let path = home.control_path();
+        {
+            let mut serving = Box::pin(control.serve(&health, &services, &mut active, &home));
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let status = tokio::select! {
+                    result = request(&path, Operation::Status) => result.unwrap(),
+                    result = &mut serving => panic!("control server exited: {result:?}"),
+                };
+                assert_eq!(status["state"], "starting");
+                let rejected = tokio::select! {
+                    result = request(&path, Operation::Reload) => result.unwrap_err(),
+                    result = &mut serving => panic!("control server exited: {result:?}"),
+                };
+                assert_eq!(rejected.code, ErrorCode::Unavailable);
+                let rejected = tokio::select! {
+                    result = request(&path, Operation::MaintenanceEnter) => result.unwrap_err(),
+                    result = &mut serving => panic!("control server exited: {result:?}"),
+                };
+                assert_eq!(rejected.code, ErrorCode::Unavailable);
+                assert_eq!(health.status().state, State::Starting);
+                health.publish_ready(Vec::new()).unwrap();
+                let status = tokio::select! {
+                    result = request(&path, Operation::Status) => result.unwrap(),
+                    result = &mut serving => panic!("control server exited: {result:?}"),
+                };
+                assert_eq!(status["state"], "ready");
+            })
+            .await
+            .unwrap();
+        }
+        services
+            .lock()
+            .unwrap()
+            .stop_all(Instant::now() + Duration::from_secs(5));
+        fs::remove_dir_all(home.path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn broken_stop_connection_is_unavailable() {
+        let path = std::env::temp_dir().join(format!("eb-{}", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let client = tokio::spawn(async move { request(&path, Operation::Stop).await });
+        let (stream, _) = listener.accept().await.unwrap();
+        drop(stream);
+        let error = client.await.unwrap().unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        fs::remove_file(listener.local_addr().unwrap().as_pathname().unwrap()).unwrap();
+    }
 }

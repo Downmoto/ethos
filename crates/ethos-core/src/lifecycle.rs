@@ -35,7 +35,8 @@ pub struct ServiceCause {
 }
 
 /// Hooks the coordinator calls in dependency order, or reverse order on stop.
-pub trait Service {
+/// Startup may run on a blocking thread while local status remains available.
+pub trait Service: Send {
     /// Describes this service without starting it.
     fn spec(&self) -> ServiceSpec;
     /// Acquires resources needed to serve requests.
