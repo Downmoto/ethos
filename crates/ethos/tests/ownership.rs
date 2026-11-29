@@ -643,3 +643,32 @@ fn critical_recovery_failure_stays_unready_and_dirty() {
     assert!(replacement.0.wait().unwrap().success());
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn sigint_stops_cleanly_and_releases_ownership() {
+    let home = std::env::temp_dir().join(format!("ei-{}", std::process::id()));
+    assert!(command(&home, "init").status().unwrap().success());
+    let mut owner = start(&home);
+    wait_owned(&home, &mut owner);
+
+    let signal = Command::new("kill")
+        .arg("-INT")
+        .arg(owner.0.id().to_string())
+        .status()
+        .unwrap();
+    assert!(signal.success());
+    assert!(owner.0.wait().unwrap().success());
+    assert!(!home.join("run/control.sock").exists());
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(home.join("instance.lock"))
+        .unwrap();
+    assert!(lock.try_lock().is_ok());
+    assert!(
+        ethos_core::state::inspect(&home.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+    fs::remove_dir_all(home).unwrap();
+}
