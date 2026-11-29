@@ -17,6 +17,9 @@ pub fn registered(control: Control) -> Result<Vec<Box<dyn Service>>, Error> {
         Ok(value) if value == "optional_start_failure" => {
             services.push(Box::new(FaultService::OptionalStartFailure));
         }
+        Ok(value) if value == "during_recovery" => {
+            services.push(Box::new(FaultService::DuringRecovery));
+        }
         Ok(value) => {
             return Err(Error::new(
                 ErrorCode::InvalidConfig,
@@ -32,6 +35,7 @@ pub fn registered(control: Control) -> Result<Vec<Box<dyn Service>>, Error> {
 enum FaultService {
     AfterControlBind,
     DuringStop,
+    DuringRecovery,
     OptionalStartFailure,
 }
 
@@ -55,6 +59,10 @@ impl Service for FaultService {
     }
 
     fn recover(&mut self) -> Result<(), Error> {
+        if matches!(self, Self::DuringRecovery) {
+            tracing::info!("fixture recovery entered");
+            std::thread::sleep(Duration::from_secs(10));
+        }
         Ok(())
     }
 

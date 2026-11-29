@@ -403,3 +403,64 @@ fn optional_start_failure_reports_degraded_health() {
     );
     fs::remove_dir_all(home).unwrap();
 }
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn termination_during_recovery_keeps_admission_closed() {
+    let home = std::env::temp_dir().join(format!("er-{}", std::process::id()));
+    assert!(command(&home, "init").status().unwrap().success());
+    let mut first = start(&home);
+    wait_owned(&home, &mut first);
+    first.0.kill().unwrap();
+    assert!(!first.0.wait().unwrap().success());
+
+    let log = fs::File::create(home.with_extension("stderr")).unwrap();
+    let mut recovering = Running(
+        command(&home, "run")
+            .env("ETHOS_TEST_FAULT", "during_recovery")
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = recovering.0.try_wait().unwrap() {
+            let error = fs::read_to_string(home.with_extension("stderr")).unwrap();
+            panic!("recovery exited early: {status}: {error}");
+        }
+        if fs::read_to_string(home.with_extension("stderr"))
+            .unwrap()
+            .contains("fixture recovery entered")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "recovery hook did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let status = request(&home, br#"{"v":1,"op":"status"}"#);
+    assert_eq!(status["data"]["state"], "starting");
+    assert_eq!(status["data"]["admitting"], false);
+    recovering.0.kill().unwrap();
+    assert!(!recovering.0.wait().unwrap().success());
+    let state = ethos_core::state::inspect(&home.join("state.sqlite")).unwrap();
+    assert_eq!(state.run_generation, 2);
+    assert!(!state.clean_shutdown);
+
+    let mut replacement = start(&home);
+    wait_owned(&home, &mut replacement);
+    assert_eq!(
+        ethos_core::state::inspect(&home.join("state.sqlite"))
+            .unwrap()
+            .run_generation,
+        3
+    );
+    assert!(command(&home, "stop").output().unwrap().status.success());
+    assert!(replacement.0.wait().unwrap().success());
+    assert!(
+        ethos_core::state::inspect(&home.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+    fs::remove_dir_all(home).unwrap();
+}
