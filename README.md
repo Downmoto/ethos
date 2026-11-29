@@ -39,7 +39,7 @@ All commands accept `--home PATH`, including when it appears before a subcommand
 | `config check` | Validate the configuration file without applying it. |
 | `config show` | Show effective values and their sources. A running instance shows its active snapshot. |
 | `reload` | Apply a valid live configuration change to a running instance. |
-| `maintenance enter` | Close admission to new work while keeping host administration available. |
+| `maintenance enter` | Close the operation admission gate while keeping host administration available. |
 | `maintenance leave` | Reopen admission if critical services are healthy. |
 | `stop` | Request shutdown and wait for the final result. |
 
@@ -81,3 +81,52 @@ grace_seconds = 30
 | `shutdown.grace_seconds` | Integer from `1` through `600` | Defaults to `30` when omitted. A valid change can be reloaded. |
 
 `config show` labels each defaultable value as `file` or `default`. `config check` reads the file without changing the active daemon. After editing `config.toml`, run `reload` to apply a new grace period. Reload validates the whole file and rejects the entire change if a restart-class field changed. The active configuration remains in use after a rejected reload. Unknown fields, wrong types, and unsupported values are rejected.
+
+## Status and interrupted runs
+
+`status --json` returns the live daemon's snapshot when its control socket responds. With no owner, it reads the last durable state under the instance lock. A held lock with no responding control socket returns `unavailable`.
+
+Admission is the lifecycle gate for starting a managed operation. An admitted operation holds a guard until it finishes, so maintenance and shutdown can close the gate and account for operations already running. Version 0.1.0 has no agent or workflow operations that use this gate; `admitting` reports whether the gate would accept one.
+
+| Field | Meaning |
+|---|---|
+| `instance_id` | Stable identity created by `init` for this home. |
+| `run_generation` | Number of runs whose startup marker was committed. It increases before service startup. |
+| `config_generation` | Successful live reloads in the current run. It starts at `0` on each run. |
+| `state` | Lifecycle state from the table below. |
+| `live` | Whether the reporting daemon still owns a live lifecycle. |
+| `ready` | Whether critical services have resolved and the instance can serve unaffected operations. |
+| `admitting` | Whether the lifecycle gate would admit a new managed operation. |
+| `degraded` | Array of `{service, code}` causes for isolated optional services and dependents. |
+| `clean_shutdown` | Last durable shutdown marker, shown only when no daemon owns the home. |
+
+| State | Meaning |
+|---|---|
+| `starting` | Services are starting or recovering; admission is closed. |
+| `ready` | Critical services are healthy; admission is open. |
+| `degraded` | An optional failure was isolated; the gate remains open for unaffected operations. |
+| `maintenance` | Host administration remains available; admission is closed. |
+| `stopping` | Shutdown is in progress; admission is closed. |
+| `stopped` | No owner remains after a clean shutdown. |
+| `failed` | No owner remains and the last run has a dirty marker. |
+
+`init` creates a clean marker with run generation `0`. Starting a run commits a dirty marker and increases the generation before services start. A confirmed stop writes a clean marker. A crash, failed startup after that commit, unknown service outcome, or expired deadline leaves the marker dirty. The next run invokes recovery hooks before dependent services start or admission opens. An unresolved critical recovery failure keeps the instance unready. `init` does not clear a dirty marker.
+
+An abrupt exit can leave the socket path behind. A new owner checks its type and ownership before removing that stale socket. Use `status --json` and stderr logs to inspect a failed run; repair invalid configuration or database state before restarting.
+
+## Errors and exit status
+
+Ethos operation errors print a stable code and a diagnostic to stderr. The local control protocol uses the same codes. Exit status `0` means success; `2` covers invalid input, configuration, or a restart-required reload; `3` covers an occupied or unavailable instance; `4` covers critical, dependency, or deadline failure.
+
+| Code | Meaning |
+|---|---|
+| `invalid_request` | Invalid local control request or lifecycle transition. |
+| `invalid_config` | Invalid configuration, home, or durable state. |
+| `restart_required` | Reload rejected a field that needs a process restart. |
+| `instance_busy` | Another process owns the selected home. |
+| `unavailable` | A required live owner or its control response cannot be reached or confirmed. |
+| `critical_failure` | A critical service or required shutdown outcome failed. |
+| `deadline_expired` | Shutdown exceeded its configured grace period. |
+| `dependency_unavailable` | A service depends on an isolated, unavailable service. |
+
+`stop` reports success only after the daemon releases its lock. If the connection breaks before the final response, the CLI reports `unavailable` even if the process later exits. A blocked hook can force process exit at the deadline; the durable marker remains dirty for recovery.
