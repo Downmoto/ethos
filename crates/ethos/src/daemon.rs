@@ -78,7 +78,7 @@ pub async fn run(home: Home) -> Result<(), Error> {
         result = &mut startup => {
             match result
                 .map_err(|e| Error::new(ErrorCode::CriticalFailure, format!("service startup task: {e}")))
-                .and_then(std::convert::identity)
+                .and_then(|started| started)
                 .and_then(|causes| health.publish_ready(causes))
             {
                 Ok(()) => StartupEvent::Ready,

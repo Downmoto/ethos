@@ -33,6 +33,19 @@ fn start(home: &Path) -> Running {
     )
 }
 
+#[cfg(feature = "test-fixtures")]
+fn start_with_fault(home: &Path, fault: &str) -> Running {
+    let log = fs::File::create(home.with_extension("stderr")).unwrap();
+    Running(
+        command(home, "run")
+            .env("ETHOS_TEST_FAULT", fault)
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap(),
+    )
+}
+
 fn wait_owned(home: &Path, process: &mut Running) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -278,15 +291,7 @@ fn expired_stop_keeps_dirty_marker_for_next_run() {
         "schema_version = 1\n[shutdown]\ngrace_seconds = 1\n",
     )
     .unwrap();
-    let log = fs::File::create(home.with_extension("stderr")).unwrap();
-    let mut owner = Running(
-        command(&home, "run")
-            .env("ETHOS_TEST_FAULT", "during_stop")
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap(),
-    );
+    let mut owner = start_with_fault(&home, "during_stop");
     wait_owned(&home, &mut owner);
     let stop = command(&home, "stop").output().unwrap();
     let error = String::from_utf8_lossy(&stop.stderr);
@@ -319,15 +324,7 @@ fn expired_stop_keeps_dirty_marker_for_next_run() {
 fn termination_after_control_bind_recovers_on_next_run() {
     let home = std::env::temp_dir().join(format!("eb-{}", std::process::id()));
     assert!(command(&home, "init").status().unwrap().success());
-    let log = fs::File::create(home.with_extension("stderr")).unwrap();
-    let mut owner = Running(
-        command(&home, "run")
-            .env("ETHOS_TEST_FAULT", "after_control_bind")
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap(),
-    );
+    let mut owner = start_with_fault(&home, "after_control_bind");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(status) = owner.0.try_wait().unwrap() {
@@ -380,15 +377,7 @@ fn termination_after_control_bind_recovers_on_next_run() {
 fn optional_start_failure_reports_degraded_health() {
     let home = std::env::temp_dir().join(format!("eo-{}", std::process::id()));
     assert!(command(&home, "init").status().unwrap().success());
-    let log = fs::File::create(home.with_extension("stderr")).unwrap();
-    let mut owner = Running(
-        command(&home, "run")
-            .env("ETHOS_TEST_FAULT", "optional_start_failure")
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap(),
-    );
+    let mut owner = start_with_fault(&home, "optional_start_failure");
     wait_owned(&home, &mut owner);
     let status = request(&home, br#"{"v":1,"op":"status"}"#);
     assert_eq!(status["data"]["state"], "degraded");
@@ -417,15 +406,7 @@ fn termination_during_recovery_keeps_admission_closed() {
     first.0.kill().unwrap();
     assert!(!first.0.wait().unwrap().success());
 
-    let log = fs::File::create(home.with_extension("stderr")).unwrap();
-    let mut recovering = Running(
-        command(&home, "run")
-            .env("ETHOS_TEST_FAULT", "during_recovery")
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap(),
-    );
+    let mut recovering = start_with_fault(&home, "during_recovery");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(status) = recovering.0.try_wait().unwrap() {
@@ -544,15 +525,7 @@ fn termination_after_lock_preserves_clean_marker() {
 fn termination_before_clean_commit_leaves_dirty_marker() {
     let home = std::env::temp_dir().join(format!("ef-{}", std::process::id()));
     assert!(command(&home, "init").status().unwrap().success());
-    let log = fs::File::create(home.with_extension("stderr")).unwrap();
-    let mut owner = Running(
-        command(&home, "run")
-            .env("ETHOS_TEST_FAULT", "before_clean_commit")
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap(),
-    );
+    let mut owner = start_with_fault(&home, "before_clean_commit");
     wait_owned(&home, &mut owner);
     let stop = command(&home, "stop").output().unwrap();
     assert_eq!(stop.status.code(), Some(3));
@@ -590,15 +563,7 @@ fn recovery_finishes_before_dependent_start_and_readiness() {
     first.0.kill().unwrap();
     assert!(!first.0.wait().unwrap().success());
 
-    let log = fs::File::create(home.with_extension("stderr")).unwrap();
-    let mut recovering = Running(
-        command(&home, "run")
-            .env("ETHOS_TEST_FAULT", "recovery_order")
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap(),
-    );
+    let mut recovering = start_with_fault(&home, "recovery_order");
     wait_owned(&home, &mut recovering);
     let log = fs::read_to_string(home.with_extension("stderr")).unwrap();
     let recovered = log.find("fixture recovery completed").unwrap();
@@ -715,15 +680,7 @@ fn signal_during_recovery_exits_at_shutdown_deadline() {
     first.0.kill().unwrap();
     assert!(!first.0.wait().unwrap().success());
 
-    let log = fs::File::create(home.with_extension("stderr")).unwrap();
-    let mut recovering = Running(
-        command(&home, "run")
-            .env("ETHOS_TEST_FAULT", "during_recovery")
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap(),
-    );
+    let mut recovering = start_with_fault(&home, "during_recovery");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if fs::read_to_string(home.with_extension("stderr"))
@@ -778,15 +735,7 @@ fn blocking_stop_hook_exits_at_shutdown_deadline() {
         "schema_version = 1\n[shutdown]\ngrace_seconds = 1\n",
     )
     .unwrap();
-    let log = fs::File::create(home.with_extension("stderr")).unwrap();
-    let mut owner = Running(
-        command(&home, "run")
-            .env("ETHOS_TEST_FAULT", "stop_ignores_deadline")
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap(),
-    );
+    let mut owner = start_with_fault(&home, "stop_ignores_deadline");
     wait_owned(&home, &mut owner);
     let signal = Command::new("kill")
         .arg("-TERM")
