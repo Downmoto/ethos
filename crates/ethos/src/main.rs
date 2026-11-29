@@ -3,6 +3,14 @@
 mod cli;
 mod control;
 mod daemon;
+#[cfg(feature = "test-fixtures")]
+#[path = "../tests/support/fixtures.rs"]
+mod fixtures;
+mod production_services;
+#[cfg(feature = "test-fixtures")]
+use fixtures as service_catalog;
+#[cfg(not(feature = "test-fixtures"))]
+use production_services as service_catalog;
 
 use clap::Parser;
 use ethos_core::ErrorCode;

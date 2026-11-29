@@ -1,6 +1,9 @@
 //! Foreground instance ownership, service startup, and signal-driven shutdown.
 
-use crate::control::{self, Control};
+use crate::{
+    control::{self, Control},
+    service_catalog,
+};
 use ethos_core::{
     Error, ErrorCode,
     config::{self, ResolvedConfig},
@@ -50,7 +53,9 @@ pub async fn run(home: Home) -> Result<(), Error> {
         owner.prior.run_generation + 1,
     );
     let mut control = Control::new(owner.home.control_path());
-    let services = Arc::new(Mutex::new(Registry::new(vec![Box::new(control.clone())])?));
+    let services = Arc::new(Mutex::new(Registry::new(service_catalog::registered(
+        control.clone(),
+    )?)?));
     let startup_grace = Duration::from_secs(u64::from(owner.config.config.shutdown.grace_seconds));
     let startup_services = Arc::clone(&services);
     let interrupted = !owner.prior.clean_shutdown;

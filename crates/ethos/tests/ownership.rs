@@ -267,3 +267,46 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
     drop(replacement);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn expired_stop_keeps_dirty_marker_for_next_run() {
+    let home = std::env::temp_dir().join(format!("ed-{}", std::process::id()));
+    assert!(command(&home, "init").status().unwrap().success());
+    fs::write(
+        home.join("config.toml"),
+        "schema_version = 1\n[shutdown]\ngrace_seconds = 1\n",
+    )
+    .unwrap();
+    let log = fs::File::create(home.with_extension("stderr")).unwrap();
+    let mut owner = Running(
+        command(&home, "run")
+            .env("ETHOS_TEST_FAULT", "during_stop")
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap(),
+    );
+    wait_owned(&home, &mut owner);
+    let stop = command(&home, "stop").output().unwrap();
+    assert_eq!(stop.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&stop.stderr).contains("deadline_expired"));
+    assert_eq!(owner.0.wait().unwrap().code(), Some(4));
+    assert!(!home.join("run/control.sock").exists());
+    assert!(
+        !ethos_core::state::inspect(&home.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+
+    let mut replacement = start(&home);
+    wait_owned(&home, &mut replacement);
+    assert!(command(&home, "stop").output().unwrap().status.success());
+    assert!(replacement.0.wait().unwrap().success());
+    assert!(
+        ethos_core::state::inspect(&home.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+    fs::remove_dir_all(home).unwrap();
+}
