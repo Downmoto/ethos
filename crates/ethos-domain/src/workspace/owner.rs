@@ -16,6 +16,9 @@ const PROJECTS: &str = "projects";
 const DEFAULT_PROJECT: &str = "default";
 const PROJECT_MANIFEST: &str = "project.toml";
 const FILES: &str = "files";
+pub(super) const TEMP_PREFIX: &str = ".creating-";
+pub(super) const TEMP_MARKER: &str = ".ethos-incomplete";
+pub(super) const TEMP_MAGIC: &[u8] = b"ethos-workspace-create-v1\n";
 
 /// One validated workspace, held until its database and lock are released.
 pub struct WorkspaceOwner {
@@ -30,9 +33,10 @@ impl WorkspaceOwner {
         validate_private_path(root, false)?;
         let id = WorkspaceId::generate();
         let manifest = WorkspaceManifest::new(id, name)?;
-        let temporary = root.join(format!(".creating-{id}"));
+        let temporary = root.join(format!("{TEMP_PREFIX}{id}"));
         let published = root.join(id.to_string());
         create_directory(&temporary)?;
+        write_private(&temporary.join(TEMP_MARKER), TEMP_MAGIC)?;
         let lock = write_private(&temporary.join(LOCK), b"")?;
         lock.try_lock().map_err(|error| io_error(error.into()))?;
         write_private(&temporary.join(MANIFEST), manifest.to_toml()?.as_bytes())?;
@@ -52,6 +56,8 @@ impl WorkspaceOwner {
         for directory in [&files, &default, &projects, &agents, &temporary] {
             sync_directory(directory)?;
         }
+        fs::remove_file(temporary.join(TEMP_MARKER)).map_err(io_error)?;
+        sync_directory(&temporary)?;
         rename_no_replace(&temporary, &published)?;
         sync_directory(root).map_err(|_| {
             Error::new(
@@ -158,7 +164,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<File, Error> {
     Ok(file)
 }
 
-fn sync_directory(path: &Path) -> Result<(), Error> {
+pub(super) fn sync_directory(path: &Path) -> Result<(), Error> {
     File::open(path)
         .and_then(|directory| directory.sync_all())
         .map_err(io_error)

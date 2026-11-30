@@ -2,6 +2,7 @@
 
 pub mod database;
 pub mod owner;
+pub mod registry;
 
 use ethos_core::{Error, ErrorCode};
 use serde::{Deserialize, Serialize};
@@ -9,7 +10,7 @@ use std::str::FromStr;
 use uuid::Uuid;
 
 /// Canonical, lowercase UUID used in workspace directories and references.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WorkspaceId(Uuid);
 
 impl WorkspaceId {
