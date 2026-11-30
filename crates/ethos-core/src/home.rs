@@ -244,7 +244,8 @@ impl Home {
     }
 }
 
-fn validate_private_path(path: &Path, expect_file: bool) -> Result<(), Error> {
+/// Rejects managed paths with an unsafe type, owner, or permission mode.
+pub fn validate_private_path(path: &Path, expect_file: bool) -> Result<(), Error> {
     // Inspect the path itself so a symlink cannot pass by pointing at a private file.
     let meta = fs::symlink_metadata(path)
         .map_err(|e| Error::new(ErrorCode::InvalidConfig, format!("{}: {e}", path.display())))?;

@@ -1,6 +1,7 @@
 //! Workspace identity, independent of its current instance home.
 
 pub mod database;
+pub mod owner;
 
 use ethos_core::{Error, ErrorCode};
 use serde::Deserialize;
