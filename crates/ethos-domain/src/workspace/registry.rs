@@ -57,6 +57,16 @@ impl WorkspaceRegistry {
             };
             match WorkspaceOwner::open(root, id) {
                 Ok(owner) => {
+                    if marker_matches(&entry.path()) {
+                        tracing::warn!(workspace_id = %id, "finished interrupted workspace publication");
+                        let path = entry.path();
+                        if let Err(error) = fs::remove_file(path.join(TEMP_MARKER))
+                            .map_err(io_error)
+                            .and_then(|()| sync_directory(&path))
+                        {
+                            tracing::warn!(workspace_id = %id, error = %error, "could not clear workspace marker");
+                        }
+                    }
                     owners.insert(id, owner);
                 }
                 Err(error) => {
@@ -102,6 +112,10 @@ fn identifiable_temporary(path: &Path) -> bool {
     if validate_private_path(path, false).is_err() {
         return false;
     }
+    marker_matches(path) || fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+}
+
+fn marker_matches(path: &Path) -> bool {
     let marker = path.join(TEMP_MARKER);
     validate_private_path(&marker, true).is_ok()
         && fs::read(marker).is_ok_and(|bytes| bytes == TEMP_MAGIC)
@@ -183,10 +197,37 @@ mod tests {
         marker.sync_all().unwrap();
         let unknown = root.join(format!("{TEMP_PREFIX}{}", WorkspaceId::generate()));
         fs::DirBuilder::new().mode(0o700).create(&unknown).unwrap();
+        fs::write(unknown.join("unrecognised-data"), b"keep this").unwrap();
+        let empty = root.join(format!("{TEMP_PREFIX}{}", WorkspaceId::generate()));
+        fs::DirBuilder::new().mode(0o700).create(&empty).unwrap();
         let registry = WorkspaceRegistry::discover(&root).unwrap();
         assert!(!temporary.exists());
+        assert!(!empty.exists());
         assert!(unknown.exists());
         assert_eq!(registry.issues(), &[invalid_name()]);
+        registry.close().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn completes_a_published_workspace_left_with_its_marker() {
+        let root = root();
+        let owner = WorkspaceOwner::create(&root, "Published").unwrap();
+        let id = owner.manifest().id;
+        owner.close().unwrap();
+        let path = root.join(id.to_string());
+        let marker = path.join(TEMP_MARKER);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&marker)
+            .unwrap();
+        file.write_all(TEMP_MAGIC).unwrap();
+        file.sync_all().unwrap();
+        let registry = WorkspaceRegistry::discover(&root).unwrap();
+        assert!(registry.get(id).is_some());
+        assert!(!marker.exists());
         registry.close().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
@@ -196,6 +237,42 @@ mod tests {
         let root = root();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(WorkspaceRegistry::discover(&root).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn swapped_and_missing_databases_are_isolated() {
+        let root = root();
+        let first = WorkspaceOwner::create(&root, "First").unwrap();
+        let first_id = first.manifest().id;
+        first.close().unwrap();
+        let second = WorkspaceOwner::create(&root, "Second").unwrap();
+        let second_id = second.manifest().id;
+        second.close().unwrap();
+        let first_db = root.join(first_id.to_string()).join("workspace.sqlite");
+        let second_db = root.join(second_id.to_string()).join("workspace.sqlite");
+        let temporary = root.join("swap.sqlite");
+        fs::rename(&first_db, &temporary).unwrap();
+        fs::rename(&second_db, &first_db).unwrap();
+        fs::rename(&temporary, &second_db).unwrap();
+        let registry = WorkspaceRegistry::discover(&root).unwrap();
+        assert!(registry.get(first_id).is_none());
+        assert!(registry.get(second_id).is_none());
+        assert_eq!(registry.issues().len(), 2);
+        registry.close().unwrap();
+
+        fs::rename(&first_db, &temporary).unwrap();
+        fs::rename(&second_db, &first_db).unwrap();
+        fs::rename(&temporary, &second_db).unwrap();
+        fs::remove_file(&second_db).unwrap();
+        let registry = WorkspaceRegistry::discover(&root).unwrap();
+        assert!(registry.get(first_id).is_some());
+        assert!(registry.get(second_id).is_none());
+        assert!(registry.issues().contains(&WorkspaceIssue {
+            resource_id: Some(second_id),
+            code: ErrorCode::InvalidConfig,
+        }));
+        registry.close().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 }

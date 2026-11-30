@@ -56,13 +56,25 @@ impl WorkspaceOwner {
         for directory in [&files, &default, &projects, &agents, &temporary] {
             sync_directory(directory)?;
         }
-        fs::remove_file(temporary.join(TEMP_MARKER)).map_err(io_error)?;
-        sync_directory(&temporary)?;
         rename_no_replace(&temporary, &published)?;
         sync_directory(root).map_err(|_| {
             Error::new(
                 ErrorCode::CriticalFailure,
                 format!("workspace {id} was published but its directory sync failed"),
+            )
+        })?;
+        fs::remove_file(published.join(TEMP_MARKER)).map_err(|error| {
+            Error::new(
+                ErrorCode::CriticalFailure,
+                format!(
+                    "workspace {id} was published but its marker could not be removed: {error}"
+                ),
+            )
+        })?;
+        sync_directory(&published).map_err(|_| {
+            Error::new(
+                ErrorCode::CriticalFailure,
+                format!("workspace {id} was published but its marker removal could not be synced"),
             )
         })?;
         let database = WorkspaceDatabase::open(&published.join(DATABASE), id).map_err(|error| {

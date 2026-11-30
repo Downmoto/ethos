@@ -1,6 +1,7 @@
-use ethos_domain::workspace::{owner::WorkspaceOwner, registry::WorkspaceRegistry};
+use ethos_domain::workspace::{WorkspaceId, owner::WorkspaceOwner, registry::WorkspaceRegistry};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -131,5 +132,62 @@ fn clean_workspace_copy_keeps_id_and_data_in_another_instance() {
         b"portable data"
     );
     registry.close().unwrap();
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn creation_child_dies_after_marker() {
+    let Some(root) = std::env::var_os("ETHOS_TEST_CREATION_ROOT") else {
+        return;
+    };
+    let id = std::env::var("ETHOS_TEST_CREATION_ID").unwrap();
+    let root = std::path::PathBuf::from(root);
+    // Reproduce the first durable step of workspace creation in a separate process.
+    let temporary = root.join(format!(".creating-{id}"));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&temporary)
+        .unwrap();
+    let mut marker = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(temporary.join(".ethos-incomplete"))
+        .unwrap();
+    marker.write_all(b"ethos-workspace-create-v1\n").unwrap();
+    marker.sync_all().unwrap();
+    fs::File::open(&temporary).unwrap().sync_all().unwrap();
+    fs::File::open(&root).unwrap().sync_all().unwrap();
+    std::process::abort();
+}
+
+#[test]
+fn startup_discards_creation_left_by_a_dead_process() {
+    let base = std::env::temp_dir().join(format!("ewd-{}", std::process::id()));
+    fs::create_dir(&base).unwrap();
+    let home = base.join("home");
+    assert!(invoke(&home, &["init"]).status.success());
+    let root = home.join("workspaces");
+    let id = WorkspaceId::generate();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("creation_child_dies_after_marker")
+        .env("ETHOS_TEST_CREATION_ROOT", &root)
+        .env("ETHOS_TEST_CREATION_ID", id.to_string())
+        .output()
+        .unwrap();
+    assert!(!child.status.success());
+    let temporary = root.join(format!(".creating-{id}"));
+    assert!(temporary.exists());
+
+    let mut owner = start(&home);
+    wait_ready(&home, &mut owner);
+    assert!(!temporary.exists());
+    let status = invoke(&home, &["status", "--json"]);
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["state"], "ready");
+    assert_eq!(status["degraded"].as_array().unwrap().len(), 0);
+    assert!(invoke(&home, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
     fs::remove_dir_all(base).unwrap();
 }
