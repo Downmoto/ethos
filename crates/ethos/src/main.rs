@@ -7,6 +7,7 @@ mod daemon;
 #[path = "../tests/support/fixtures.rs"]
 mod fixtures;
 mod production_services;
+mod workspace_service;
 #[cfg(feature = "test-fixtures")]
 use fixtures as service_catalog;
 #[cfg(not(feature = "test-fixtures"))]
