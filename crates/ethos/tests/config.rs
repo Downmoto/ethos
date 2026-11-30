@@ -21,6 +21,7 @@ fn stopped_config_show_tracks_file_and_default_sources() {
     let output = String::from_utf8(show.stdout).unwrap();
     assert!(output.contains("logging.level = info (file)"));
     assert!(output.contains("shutdown.grace_seconds = 30 (file)"));
+    assert!(output.contains("api.listen = 127.0.0.1:8765 (file)"));
 
     fs::write(home.join("config.toml"), "schema_version = 1\n").unwrap();
     let show = invoke(&home, &["config", "show"]);
@@ -28,6 +29,7 @@ fn stopped_config_show_tracks_file_and_default_sources() {
     let output = String::from_utf8(show.stdout).unwrap();
     assert!(output.contains("logging.level = info (default)"));
     assert!(output.contains("shutdown.grace_seconds = 30 (default)"));
+    assert!(output.contains("api.listen = 127.0.0.1:8765 (default)"));
 
     fs::write(
         home.join("config.toml"),

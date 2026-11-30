@@ -107,6 +107,7 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
     let shown = String::from_utf8(show.stdout).unwrap();
     assert!(shown.contains("logging.level = info (default)"));
     assert!(shown.contains("shutdown.grace_seconds = 12 (file)"));
+    assert!(shown.contains("api.listen = 127.0.0.1:8765 (default)"));
     fs::write(
         &config_path,
         "schema_version = 1\n[shutdown]\ngrace_seconds = 0\n",
@@ -117,15 +118,18 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid_config"));
     fs::write(
         &config_path,
-        "schema_version = 1\n[logging]\nlevel = \"debug\"\n[shutdown]\ngrace_seconds = 10\n",
+        "schema_version = 1\n[shutdown]\ngrace_seconds = 10\n[api]\nlisten = \"127.0.0.1:8766\"\n",
     )
     .unwrap();
     let restart = command(&first, "reload").output().unwrap();
     assert_eq!(restart.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&restart.stderr).contains("restart_required"));
-    assert!(String::from_utf8_lossy(&restart.stderr).contains("logging.level"));
+    assert!(String::from_utf8_lossy(&restart.stderr).contains("api.listen"));
     let show = command(&first, "config").arg("show").output().unwrap();
     assert!(String::from_utf8_lossy(&show.stdout).contains("shutdown.grace_seconds = 12 (file)"));
+    assert!(
+        String::from_utf8_lossy(&show.stdout).contains("api.listen = 127.0.0.1:8765 (default)")
+    );
     assert_eq!(
         request(&first, br#"{"v":1,"op":"status"}"#)["data"]["config_generation"],
         1

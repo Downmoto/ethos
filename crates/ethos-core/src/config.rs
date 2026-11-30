@@ -2,11 +2,11 @@
 
 use crate::{Error, ErrorCode};
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 use std::path::Path;
 
 /// Configuration written when an instance home is first initialised.
-pub const INITIAL: &str =
-    "schema_version = 1\n\n[logging]\nlevel = \"info\"\n\n[shutdown]\ngrace_seconds = 30\n";
+pub const INITIAL: &str = "schema_version = 1\n\n[logging]\nlevel = \"info\"\n\n[shutdown]\ngrace_seconds = 30\n\n[api]\nlisten = \"127.0.0.1:8765\"\n";
 
 /// Validated values for one instance configuration snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +20,9 @@ pub struct Config {
     #[serde(default)]
     /// Live-reloadable shutdown grace period.
     pub shutdown: Shutdown,
+    #[serde(default)]
+    /// Restart-class local API listener configuration.
+    pub api: Api,
 }
 
 /// A configuration snapshot paired with the source of each defaultable value.
@@ -31,6 +34,8 @@ pub struct ResolvedConfig {
     pub logging_source: ValueSource,
     /// Source of `shutdown.grace_seconds`.
     pub shutdown_source: ValueSource,
+    /// Source of `api.listen`.
+    pub api_source: ValueSource,
 }
 
 /// Whether a value was explicitly set or supplied by its default.
@@ -58,6 +63,7 @@ pub enum LogLevel {
 pub enum RestartField {
     SchemaVersion,
     LoggingLevel,
+    ApiListen,
 }
 
 impl std::fmt::Display for RestartField {
@@ -65,6 +71,7 @@ impl std::fmt::Display for RestartField {
         f.write_str(match self {
             Self::SchemaVersion => "schema_version",
             Self::LoggingLevel => "logging.level",
+            Self::ApiListen => "api.listen",
         })
     }
 }
@@ -83,6 +90,13 @@ pub struct Shutdown {
     pub grace_seconds: u16,
 }
 
+/// Local API listener values that default when the TOML table or field is absent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Api {
+    pub listen: SocketAddr,
+}
+
 impl Default for Logging {
     fn default() -> Self {
         Self {
@@ -93,6 +107,13 @@ impl Default for Logging {
 impl Default for Shutdown {
     fn default() -> Self {
         Self { grace_seconds: 30 }
+    }
+}
+impl Default for Api {
+    fn default() -> Self {
+        Self {
+            listen: SocketAddr::from(([127, 0, 0, 1], 8765)),
+        }
     }
 }
 
@@ -130,10 +151,20 @@ pub fn load_with_sources(path: &Path) -> Result<ResolvedConfig, Error> {
     } else {
         ValueSource::Default
     };
+    let api_source = if table
+        .get("api")
+        .and_then(|value| value.get("listen"))
+        .is_some()
+    {
+        ValueSource::File
+    } else {
+        ValueSource::Default
+    };
     Ok(ResolvedConfig {
         config,
         logging_source,
         shutdown_source,
+        api_source,
     })
 }
 
@@ -147,6 +178,9 @@ pub fn restart_fields(active: &Config, candidate: &Config) -> Vec<RestartField> 
     }
     if active.logging.level != candidate.logging.level {
         fields.push(RestartField::LoggingLevel);
+    }
+    if active.api.listen != candidate.api.listen {
+        fields.push(RestartField::ApiListen);
     }
     fields
 }
@@ -166,6 +200,12 @@ fn parse(text: &str) -> Result<Config, Error> {
             "shutdown.grace_seconds must be 1 through 600",
         ));
     }
+    if !config.api.listen.ip().is_loopback() || config.api.listen.port() == 0 {
+        return Err(Error::new(
+            ErrorCode::InvalidConfig,
+            "api.listen must be a loopback address with a nonzero port",
+        ));
+    }
     Ok(config)
 }
 
@@ -182,6 +222,10 @@ mod tests {
             "schema_version = 1\n[logging]\nlevel = \"verbose\"",
             "schema_version = 1\n[shutdown]\ngrace_seconds = 0",
             "schema_version = 1\n[shutdown]\ngrace_seconds = \"30\"",
+            "schema_version = 1\n[api]\nlisten = \"0.0.0.0:8765\"",
+            "schema_version = 1\n[api]\nlisten = \"127.0.0.1:0\"",
+            "schema_version = 1\n[api]\nlisten = \"invalid\"",
+            "schema_version = 1\n[api]\nextra = true",
             "schema_version =",
         ] {
             assert!(parse(text).is_err(), "{text}");
@@ -207,14 +251,26 @@ mod tests {
             [RestartField::LoggingLevel]
         );
         assert_eq!(active.shutdown.grace_seconds, 30);
+        let api = parse("schema_version = 1\n[api]\nlisten = \"127.0.0.1:8766\"").unwrap();
+        assert_eq!(restart_fields(&active, &api), [RestartField::ApiListen]);
+        let mixed_api = parse(
+            "schema_version = 1\n[api]\nlisten = \"127.0.0.1:8766\"\n[shutdown]\ngrace_seconds = 12",
+        )
+        .unwrap();
+        assert_eq!(
+            restart_fields(&active, &mixed_api),
+            [RestartField::ApiListen]
+        );
         assert!(parse("schema_version = 1\n[logging]\nlevel = \"invalid\"").is_err());
         assert_eq!(active, parse(INITIAL).unwrap());
     }
 
     #[test]
     fn empty_tables_use_defaults() {
-        let config = parse("schema_version = 1\n[logging]\n[shutdown]").unwrap();
+        let config = parse("schema_version = 1\n[logging]\n[shutdown]\n[api]").unwrap();
         assert_eq!(config.logging.level, LogLevel::Info);
         assert_eq!(config.shutdown.grace_seconds, 30);
+        assert_eq!(config.api, Api::default());
+        assert_eq!(parse("schema_version = 1\n").unwrap().api, Api::default());
     }
 }

@@ -259,6 +259,8 @@ pub fn config_data(active: &ResolvedConfig) -> serde_json::Value {
         "logging_source": active.logging_source,
         "grace_seconds": active.config.shutdown.grace_seconds,
         "shutdown_source": active.shutdown_source,
+        "api_listen": active.config.api.listen.to_string(),
+        "api_source": active.api_source,
     })
 }
 
