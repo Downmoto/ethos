@@ -28,10 +28,12 @@ pub enum StopOutcome {
 }
 
 /// Stable cause reported for an isolated service or dependent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ServiceCause {
     pub service: &'static str,
     pub code: ErrorCode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
 }
 
 /// Hooks the coordinator calls in dependency order, or reverse order on stop.
@@ -130,6 +132,7 @@ impl Registry {
                 causes.push(ServiceCause {
                     service: name,
                     code: ErrorCode::DependencyUnavailable,
+                    resource_id: None,
                 });
                 continue;
             }
@@ -156,6 +159,7 @@ impl Registry {
                         causes.push(ServiceCause {
                             service: name,
                             code: error.code,
+                            resource_id: None,
                         });
                     }
                     Ok(StopOutcome::Unknown) | Err(_) => {
@@ -471,11 +475,13 @@ mod tests {
             [
                 ServiceCause {
                     service: "provider",
-                    code: ErrorCode::Unavailable
+                    code: ErrorCode::Unavailable,
+                    resource_id: None,
                 },
                 ServiceCause {
                     service: "research",
-                    code: ErrorCode::DependencyUnavailable
+                    code: ErrorCode::DependencyUnavailable,
+                    resource_id: None,
                 }
             ]
         );

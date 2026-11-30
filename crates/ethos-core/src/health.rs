@@ -206,6 +206,7 @@ mod tests {
             .publish_ready(vec![ServiceCause {
                 service: "provider",
                 code: ErrorCode::Unavailable,
+                resource_id: None,
             }])
             .unwrap();
         health.increment_config_generation();
@@ -221,5 +222,24 @@ mod tests {
         health.finish_stop(false).unwrap();
         assert_eq!(health.status().state, State::Failed);
         assert!(!health.status().live);
+    }
+
+    #[test]
+    fn resource_cause_keeps_readiness_and_identity() {
+        let health = Health::new("instance".into(), 1);
+        health
+            .publish_ready(vec![ServiceCause {
+                service: "workspace_registry",
+                code: ErrorCode::InvalidConfig,
+                resource_id: Some("11111111-1111-1111-1111-111111111111".into()),
+            }])
+            .unwrap();
+        let status = health.status();
+        assert_eq!(status.state, State::Degraded);
+        assert!(status.ready && status.admitting);
+        assert_eq!(
+            status.degraded[0].resource_id.as_deref(),
+            Some("11111111-1111-1111-1111-111111111111")
+        );
     }
 }
