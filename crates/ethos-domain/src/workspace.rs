@@ -4,7 +4,7 @@ pub mod database;
 pub mod owner;
 
 use ethos_core::{Error, ErrorCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use uuid::Uuid;
 
@@ -56,7 +56,7 @@ pub struct WorkspaceManifest {
     pub name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawWorkspaceManifest {
     schema_version: u32,
@@ -65,6 +65,30 @@ struct RawWorkspaceManifest {
 }
 
 impl WorkspaceManifest {
+    /// Validates metadata for a workspace about to be created.
+    pub fn new(id: WorkspaceId, name: &str) -> Result<Self, Error> {
+        if name.trim().is_empty() {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "workspace name must not be empty",
+            ));
+        }
+        Ok(Self {
+            id,
+            name: name.to_owned(),
+        })
+    }
+
+    /// Encodes the strict on-disk form.
+    pub fn to_toml(&self) -> Result<String, Error> {
+        toml::to_string(&RawWorkspaceManifest {
+            schema_version: 1,
+            id: self.id.to_string(),
+            name: self.name.clone(),
+        })
+        .map_err(|error| Error::new(ErrorCode::CriticalFailure, error.to_string()))
+    }
+
     /// Reads a strict manifest and verifies its ID matches the directory name.
     pub fn parse(text: &str, directory_id: WorkspaceId) -> Result<Self, Error> {
         let raw: RawWorkspaceManifest = toml::from_str(text)
@@ -133,5 +157,16 @@ mod tests {
         ] {
             assert!(WorkspaceManifest::parse(&invalid, id).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn manifest_round_trips_escaped_name() {
+        let id = WorkspaceId::generate();
+        let manifest = WorkspaceManifest::new(id, "Owner's \"Research\"").unwrap();
+        assert_eq!(
+            WorkspaceManifest::parse(&manifest.to_toml().unwrap(), id).unwrap(),
+            manifest
+        );
+        assert!(WorkspaceManifest::new(id, "   ").is_err());
     }
 }

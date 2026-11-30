@@ -230,6 +230,7 @@ name = "ethos-domain"
 version = "0.1.0"
 dependencies = [
  "ethos-core",
+ "libc",
  "rusqlite",
  "serde",
  "toml",
