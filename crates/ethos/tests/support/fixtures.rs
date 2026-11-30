@@ -1,0 +1,149 @@
+//! Process fault fixtures compiled only with the `test-fixtures` feature.
+
+use crate::{control::Control, production_services};
+use ethos_core::{
+    Error, ErrorCode,
+    lifecycle::{Service, ServiceSpec, StopOutcome},
+};
+use std::time::{Duration, Instant};
+
+pub fn after_lock() {
+    if matches!(
+        std::env::var("ETHOS_TEST_FAULT").as_deref(),
+        Ok("after_lock")
+    ) {
+        std::process::abort();
+    }
+}
+
+pub fn before_clean_commit() {
+    if matches!(
+        std::env::var("ETHOS_TEST_FAULT").as_deref(),
+        Ok("before_clean_commit")
+    ) {
+        std::process::abort();
+    }
+}
+
+pub fn registered(control: Control) -> Result<Vec<Box<dyn Service>>, Error> {
+    let mut services = production_services::registered(control)?;
+    match std::env::var("ETHOS_TEST_FAULT") {
+        Ok(value) if value == "after_dirty_commit" => std::process::abort(),
+        Ok(value) if value == "during_stop" => services.push(Box::new(FaultService::DuringStop)),
+        Ok(value) if value == "stop_ignores_deadline" => {
+            services.push(Box::new(FaultService::StopIgnoresDeadline));
+        }
+        Ok(value) if value == "after_control_bind" => {
+            services.push(Box::new(FaultService::AfterControlBind));
+        }
+        Ok(value) if value == "optional_start_failure" => {
+            services.push(Box::new(FaultService::OptionalStartFailure));
+        }
+        Ok(value) if value == "during_recovery" => {
+            services.push(Box::new(FaultService::DuringRecovery));
+        }
+        Ok(value) if value == "recovery_order" => {
+            services.push(Box::new(FaultService::RecoveryOrder));
+            services.push(Box::new(FaultService::RecoveryDependent));
+        }
+        Ok(value) if value == "critical_recovery_failure" => {
+            services.push(Box::new(FaultService::CriticalRecoveryFailure));
+        }
+        Ok(value) if value == "unresolved_recovery_stop" => {
+            services.push(Box::new(FaultService::UnresolvedRecoveryStop));
+        }
+        Ok(value) if value == "before_clean_commit" => {}
+        Ok(value) => {
+            return Err(Error::new(
+                ErrorCode::InvalidConfig,
+                format!("unknown test fault: {value}"),
+            ));
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(error) => return Err(Error::new(ErrorCode::InvalidConfig, error.to_string())),
+    }
+    Ok(services)
+}
+
+enum FaultService {
+    AfterControlBind,
+    DuringStop,
+    StopIgnoresDeadline,
+    DuringRecovery,
+    OptionalStartFailure,
+    RecoveryOrder,
+    RecoveryDependent,
+    CriticalRecoveryFailure,
+    UnresolvedRecoveryStop,
+}
+
+impl Service for FaultService {
+    fn spec(&self) -> ServiceSpec {
+        let dependent = matches!(self, Self::RecoveryDependent);
+        ServiceSpec {
+            name: if dependent {
+                "recovery_dependent"
+            } else {
+                "fault_fixture"
+            },
+            dependencies: if dependent {
+                &["fault_fixture"]
+            } else {
+                &["control"]
+            },
+            critical: !matches!(self, Self::OptionalStartFailure),
+        }
+    }
+
+    fn start(&mut self) -> Result<(), Error> {
+        if matches!(self, Self::OptionalStartFailure) {
+            return Err(Error::new(ErrorCode::Unavailable, "fixture start failed"));
+        }
+        if matches!(self, Self::AfterControlBind) {
+            std::thread::sleep(Duration::from_secs(10));
+        }
+        if matches!(self, Self::RecoveryDependent) {
+            tracing::info!("fixture dependent started");
+        }
+        Ok(())
+    }
+
+    fn recover(&mut self) -> Result<(), Error> {
+        if matches!(
+            self,
+            Self::CriticalRecoveryFailure | Self::UnresolvedRecoveryStop
+        ) {
+            return Err(Error::new(
+                ErrorCode::CriticalFailure,
+                "fixture recovery unresolved",
+            ));
+        }
+        if matches!(self, Self::DuringRecovery) {
+            tracing::info!("fixture recovery entered");
+            std::thread::sleep(Duration::from_secs(10));
+        }
+        if matches!(self, Self::RecoveryOrder) {
+            tracing::info!("fixture recovery completed");
+        }
+        Ok(())
+    }
+
+    fn health(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn stop(&mut self, deadline: Instant) -> Result<StopOutcome, Error> {
+        if matches!(self, Self::UnresolvedRecoveryStop) {
+            return Ok(StopOutcome::Unknown);
+        }
+        if matches!(self, Self::StopIgnoresDeadline) {
+            std::thread::sleep(Duration::from_secs(10));
+            return Ok(StopOutcome::Completed);
+        }
+        if matches!(self, Self::DuringStop) {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            return Ok(StopOutcome::Unknown);
+        }
+        Ok(StopOutcome::Completed)
+    }
+}

@@ -1,0 +1,189 @@
+//! Host CLI dispatch and presentation of live or stopped instance state.
+
+mod cli;
+mod control;
+mod daemon;
+#[cfg(feature = "test-fixtures")]
+#[path = "../tests/support/fixtures.rs"]
+mod fixtures;
+mod production_services;
+#[cfg(feature = "test-fixtures")]
+use fixtures as service_catalog;
+#[cfg(not(feature = "test-fixtures"))]
+use production_services as service_catalog;
+
+use clap::Parser;
+use ethos_core::{ErrorCode, config::LogLevel};
+use tracing_subscriber::filter::LevelFilter;
+
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    let cli = cli::Cli::parse();
+    if !matches!(&cli.command, cli::Command::Run) {
+        init_logging(LevelFilter::INFO);
+    }
+    match execute(cli).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::ExitCode::from(match error.code {
+                ErrorCode::InvalidRequest
+                | ErrorCode::InvalidConfig
+                | ErrorCode::RestartRequired => 2,
+                ErrorCode::InstanceBusy | ErrorCode::Unavailable => 3,
+                ErrorCode::CriticalFailure
+                | ErrorCode::DeadlineExpired
+                | ErrorCode::DependencyUnavailable => 4,
+            })
+        }
+    }
+}
+
+fn init_logging(level: LevelFilter) {
+    tracing_subscriber::fmt()
+        .json()
+        .with_max_level(level)
+        .with_writer(std::io::stderr)
+        .init();
+}
+
+fn logging_filter(level: LogLevel) -> LevelFilter {
+    match level {
+        LogLevel::Off => LevelFilter::OFF,
+        LogLevel::Error => LevelFilter::ERROR,
+        LogLevel::Warn => LevelFilter::WARN,
+        LogLevel::Info => LevelFilter::INFO,
+        LogLevel::Debug => LevelFilter::DEBUG,
+        LogLevel::Trace => LevelFilter::TRACE,
+    }
+}
+
+async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
+    use cli::{Command, ConfigCommand, MaintenanceCommand};
+    use control::Operation;
+    let home = ethos_core::home::Home::resolve(cli.home.as_deref())?;
+    match cli.command {
+        Command::Init => home.initialise(),
+        Command::Run => {
+            let prepared = daemon::PreparedRun::acquire(home)?;
+            init_logging(logging_filter(prepared.logging_level()));
+            daemon::run(prepared).await
+        }
+        Command::Status { json } => show_status(&home, json).await,
+        Command::Maintenance { command } => {
+            let operation = match command {
+                MaintenanceCommand::Enter => Operation::MaintenanceEnter,
+                MaintenanceCommand::Leave => Operation::MaintenanceLeave,
+            };
+            let status = control::request(&home.control_path(), operation).await?;
+            println!("{}", status["state"].as_str().unwrap_or("unknown"));
+            Ok(())
+        }
+        Command::Config {
+            command: ConfigCommand::Check,
+        } => {
+            home.validate()?;
+            ethos_core::config::load(&home.config_path())?;
+            println!("configuration is valid");
+            Ok(())
+        }
+        Command::Config {
+            command: ConfigCommand::Show,
+        } => {
+            let data = match control::request(&home.control_path(), Operation::ConfigShow).await {
+                Ok(data) => data,
+                Err(error) if error.code == ErrorCode::Unavailable => {
+                    // A stopped read holds the lock so a daemon cannot start mid-read.
+                    home.validate()?;
+                    let _lock = home.lock().map_err(unreachable_owner)?;
+                    let resolved = ethos_core::config::load_with_sources(&home.config_path())?;
+                    control::config_data(&resolved)
+                }
+                Err(error) => return Err(error),
+            };
+            println!("home = {} ({})", home.path.display(), home.source.as_str());
+            println!("schema_version = {} (file)", data["schema_version"]);
+            println!(
+                "logging.level = {} ({})",
+                data["logging_level"].as_str().unwrap(),
+                data["logging_source"].as_str().unwrap()
+            );
+            println!(
+                "shutdown.grace_seconds = {} ({})",
+                data["grace_seconds"],
+                data["shutdown_source"].as_str().unwrap()
+            );
+            Ok(())
+        }
+        Command::Reload => {
+            let status = control::request(&home.control_path(), Operation::Reload).await?;
+            println!("config generation: {}", status["config_generation"]);
+            Ok(())
+        }
+        Command::Stop => {
+            control::request(&home.control_path(), Operation::Stop).await?;
+            println!("stopped");
+            Ok(())
+        }
+    }
+}
+
+async fn show_status(home: &ethos_core::home::Home, json: bool) -> Result<(), ethos_core::Error> {
+    let status = match control::request(&home.control_path(), control::Operation::Status).await {
+        Ok(status) => status,
+        Err(error) if error.code == ErrorCode::Unavailable => {
+            // A held lock with no reachable socket is an unavailable owner.
+            home.validate()?;
+            let _lock = home.lock().map_err(unreachable_owner)?;
+            let prior = ethos_core::state::inspect(&home.state_path())?;
+            serde_json::json!({
+                "instance_id": prior.instance_id,
+                "run_generation": prior.run_generation,
+                "config_generation": 0,
+                "state": if prior.clean_shutdown { "stopped" } else { "failed" },
+                "live": false,
+                "ready": false,
+                "admitting": false,
+                "degraded": [],
+                "clean_shutdown": prior.clean_shutdown,
+            })
+        }
+        Err(error) => return Err(error),
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&status).unwrap());
+    } else {
+        println!(
+            "state: {}\ninstance: {}\nrun generation: {}\nready: {}\nadmitting: {}",
+            status["state"].as_str().unwrap_or("unknown"),
+            status["instance_id"].as_str().unwrap_or("unknown"),
+            status["run_generation"],
+            status["ready"],
+            status["admitting"],
+        );
+        if let Some(clean) = status["clean_shutdown"].as_bool() {
+            println!("last clean shutdown: {clean}");
+        }
+        if let Some(causes) = status["degraded"].as_array() {
+            for cause in causes {
+                println!(
+                    "degraded: {} ({})",
+                    cause["service"].as_str().unwrap_or("unknown"),
+                    cause["code"].as_str().unwrap_or("unknown")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unreachable_owner(error: ethos_core::Error) -> ethos_core::Error {
+    if error.code == ErrorCode::InstanceBusy {
+        ethos_core::Error::new(
+            ErrorCode::Unavailable,
+            "instance owns the home but control is unreachable",
+        )
+    } else {
+        error
+    }
+}

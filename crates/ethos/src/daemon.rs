@@ -1,0 +1,219 @@
+//! Foreground instance ownership, service startup, and signal-driven shutdown.
+
+use crate::{
+    control::{self, Control},
+    service_catalog,
+};
+use ethos_core::{
+    Error, ErrorCode,
+    config::{self, LogLevel, ResolvedConfig},
+    health::Health,
+    home::Home,
+    lifecycle::{Registry, Service, StopOutcome},
+    state::{self, InstanceState},
+};
+use std::fs::File;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::signal::unix::{Signal, SignalKind, signal};
+
+// Keeping the lock handle here ties ownership to the full daemon lifetime.
+struct Owner {
+    home: Home,
+    _lock: File,
+    config: ResolvedConfig,
+    prior: InstanceState,
+}
+
+impl Owner {
+    // Validation and the dirty database marker precede all service startup.
+    fn acquire(home: Home) -> Result<Self, Error> {
+        home.validate()?;
+        let lock = home.lock()?;
+        #[cfg(feature = "test-fixtures")]
+        service_catalog::after_lock();
+        let config = config::load_with_sources(&home.config_path())?;
+        let prior = state::begin_run(&home.state_path())?;
+        Ok(Self {
+            home,
+            _lock: lock,
+            config,
+            prior,
+        })
+    }
+}
+
+/// Owned instance and installed signals, ready for the host to configure logging.
+pub(crate) struct PreparedRun {
+    owner: Owner,
+    interrupt: Signal,
+    terminate: Signal,
+}
+
+impl PreparedRun {
+    pub(crate) fn acquire(home: Home) -> Result<Self, Error> {
+        let interrupt = signal(SignalKind::interrupt())
+            .map_err(|e| Error::new(ErrorCode::CriticalFailure, format!("SIGINT handler: {e}")))?;
+        let terminate = signal(SignalKind::terminate())
+            .map_err(|e| Error::new(ErrorCode::CriticalFailure, format!("SIGTERM handler: {e}")))?;
+        Ok(Self {
+            owner: Owner::acquire(home)?,
+            interrupt,
+            terminate,
+        })
+    }
+
+    pub(crate) fn logging_level(&self) -> LogLevel {
+        self.owner.config.config.logging.level
+    }
+}
+
+enum StartupEvent {
+    Ready,
+    Failed(Error),
+    Shutdown(Result<Option<tokio::net::UnixStream>, Error>),
+}
+
+/// Runs one prepared instance until a signal or control-loop failure begins shutdown.
+pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
+    let PreparedRun {
+        mut owner,
+        mut interrupt,
+        mut terminate,
+    } = prepared;
+    let health = Health::new(
+        owner.prior.instance_id.clone(),
+        owner.prior.run_generation + 1,
+    );
+    let mut control = Control::new(owner.home.control_path());
+    let services = Arc::new(Mutex::new(Registry::new(service_catalog::registered(
+        control.clone(),
+    )?)?));
+    let startup_grace = Duration::from_secs(u64::from(owner.config.config.shutdown.grace_seconds));
+    let startup_services = Arc::clone(&services);
+    let interrupted = !owner.prior.clean_shutdown;
+    let mut startup = tokio::task::spawn_blocking(move || {
+        startup_services
+            .lock()
+            .unwrap()
+            .start_all(interrupted, Instant::now() + startup_grace)
+    });
+    let mut serving = Box::pin(control.serve(&health, &services, &mut owner.config, &owner.home));
+    let startup_event = tokio::select! {
+        result = &mut startup => {
+            match result
+                .map_err(|e| Error::new(ErrorCode::CriticalFailure, format!("service startup task: {e}")))
+                .and_then(|started| started)
+                .and_then(|causes| health.publish_ready(causes))
+            {
+                Ok(()) => StartupEvent::Ready,
+                Err(error) => StartupEvent::Failed(error),
+            }
+        }
+        result = &mut serving => StartupEvent::Shutdown(result.map(Some)),
+        _ = interrupt.recv() => StartupEvent::Shutdown(Ok(None)),
+        _ = terminate.recv() => StartupEvent::Shutdown(Ok(None)),
+    };
+    let (shutdown_request, startup_deadline) = match startup_event {
+        StartupEvent::Ready => {
+            tracing::info!(home = %owner.home.path.display(), "instance ownership acquired");
+            if !owner.prior.clean_shutdown {
+                tracing::warn!("interrupted prior run detected");
+            }
+            let request = tokio::select! {
+                _ = interrupt.recv() => Ok(None),
+                _ = terminate.recv() => Ok(None),
+                result = &mut serving => result.map(Some),
+            };
+            (request, None)
+        }
+        StartupEvent::Shutdown(request) => (request, Some(Instant::now() + startup_grace)),
+        StartupEvent::Failed(error) => (Err(error), None),
+    };
+    drop(serving);
+    let deadline = startup_deadline.unwrap_or_else(|| {
+        Instant::now() + Duration::from_secs(u64::from(owner.config.config.shutdown.grace_seconds))
+    });
+    health.begin_stop()?;
+    if startup_deadline.is_some() {
+        match tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            &mut startup,
+        )
+        .await
+        {
+            Ok(result) => {
+                result.map_err(|e| {
+                    Error::new(
+                        ErrorCode::CriticalFailure,
+                        format!("service startup task: {e}"),
+                    )
+                })??;
+            }
+            Err(_) => {
+                // A blocking service hook cannot be cancelled safely. Process exit
+                // releases ownership while leaving the committed dirty marker.
+                eprintln!("deadline_expired: shutdown deadline expired during startup");
+                std::process::exit(4);
+            }
+        }
+    }
+    let (stop_stream, serving_error) = match shutdown_request {
+        Ok(stream) => (stream, None),
+        Err(error) => (None, Some(error)),
+    };
+    let stopping_services = Arc::clone(&services);
+    let stop =
+        tokio::task::spawn_blocking(move || stopping_services.lock().unwrap().stop_all(deadline));
+    let outcome = match tokio::time::timeout(
+        deadline.saturating_duration_since(Instant::now()),
+        stop,
+    )
+    .await
+    {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => {
+            return Err(Error::new(
+                ErrorCode::CriticalFailure,
+                format!("service stop task: {error}"),
+            ));
+        }
+        Err(_) => {
+            // A blocked hook still owns the registry. Exit to release OS ownership
+            // without recording a clean shutdown.
+            eprintln!("deadline_expired: shutdown deadline expired during service stop");
+            std::process::exit(4);
+        }
+    };
+    // An unknown dependent may have stopped registry teardown before control.
+    let control_cleanup = control.stop(deadline);
+    // The prior dirty marker remains until every authoritative outcome is known.
+    let result = if let Some(error) = serving_error {
+        Err(error)
+    } else if let Err(error) = control_cleanup {
+        Err(error)
+    } else if Instant::now() >= deadline {
+        Err(Error::new(
+            ErrorCode::DeadlineExpired,
+            "shutdown deadline expired",
+        ))
+    } else if outcome == StopOutcome::Unknown || health.active_count() != 0 {
+        Err(Error::new(
+            ErrorCode::CriticalFailure,
+            "service outcome or admitted work is unresolved",
+        ))
+    } else {
+        #[cfg(feature = "test-fixtures")]
+        service_catalog::before_clean_commit();
+        state::finish_run(&owner.home.state_path(), deadline)
+    };
+    health.finish_stop(result.is_ok())?;
+    drop(services);
+    drop(owner);
+    if let Some(stream) = stop_stream
+        && let Err(error) = control::finish_stop(stream, &result, &health).await
+    {
+        tracing::warn!(code = %error.code, message = %error.message, "stop response failed");
+    }
+    result
+}
