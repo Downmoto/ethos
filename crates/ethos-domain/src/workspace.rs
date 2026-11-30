@@ -1,5 +1,7 @@
 //! Workspace identity, independent of its current instance home.
 
+pub mod database;
+
 use ethos_core::{Error, ErrorCode};
 use serde::Deserialize;
 use std::str::FromStr;
