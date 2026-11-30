@@ -18,7 +18,7 @@ pub struct InstanceState {
     pub run_generation: i64,
 }
 
-/// Creates schema version 1 and its initial clean singleton row.
+/// Creates schema version 2 and its initial clean singleton row.
 pub fn initialise(path: &Path) -> Result<(), Error> {
     let file = OpenOptions::new()
         .write(true)
@@ -37,7 +37,11 @@ pub fn initialise(path: &Path) -> Result<(), Error> {
         clean_shutdown INTEGER NOT NULL CHECK (clean_shutdown IN (0, 1)),
         run_generation INTEGER NOT NULL CHECK (run_generation >= 0)
     );
-    PRAGMA user_version = 1;",
+    CREATE TABLE api_credential (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        token_hash BLOB NOT NULL CHECK (length(token_hash) = 32)
+    );
+    PRAGMA user_version = 2;",
     )
     .map_err(db_error)?;
     tx.execute(
@@ -56,14 +60,9 @@ pub fn initialise(path: &Path) -> Result<(), Error> {
 pub fn inspect(path: &Path) -> Result<InstanceState, Error> {
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(db_error)?;
-    let version: i64 = db
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(db_error)?;
-    if version != 1 {
-        return Err(Error::new(
-            ErrorCode::InvalidConfig,
-            format!("state.sqlite schema {version} is unsupported; repair it manually"),
-        ));
+    let version = schema_version(&db)?;
+    if version != 2 {
+        return Err(unsupported_schema(version));
     }
     let integrity: String = db
         .pragma_query_value(None, "integrity_check", |row| row.get(0))
@@ -87,7 +86,46 @@ pub fn inspect(path: &Path) -> Result<InstanceState, Error> {
             "state.sqlite has extra instance rows",
         ));
     }
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM api_credential", [], |r| r.get(0))
+        .map_err(db_error)?;
+    if count > 1 {
+        return Err(Error::new(
+            ErrorCode::InvalidConfig,
+            "state.sqlite has extra API credential rows",
+        ));
+    }
+    let invalid: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM api_credential WHERE singleton != 1 OR typeof(token_hash) != 'blob' OR length(token_hash) != 32",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
+    if invalid != 0 {
+        return Err(Error::new(
+            ErrorCode::InvalidConfig,
+            "state.sqlite has an invalid API credential",
+        ));
+    }
     Ok(row)
+}
+
+fn schema_version(db: &Connection) -> Result<i64, Error> {
+    db.pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(db_error)
+}
+
+fn unsupported_schema(version: i64) -> Error {
+    let action = if version < 2 {
+        "initialise a fresh 0.2.0 home"
+    } else {
+        "use a compatible Ethos version"
+    };
+    Error::new(
+        ErrorCode::InvalidConfig,
+        format!("state.sqlite schema {version} is unsupported; {action}"),
+    )
 }
 
 /// Commits the dirty marker and next generation, returning the prior row.
@@ -225,9 +263,9 @@ mod tests {
             std::env::temp_dir().join(format!("ethos-state-{}.sqlite", uuid::Uuid::new_v4()));
         initialise(&path).unwrap();
         let db = Connection::open(&path).unwrap();
-        db.execute_batch("PRAGMA user_version = 2").unwrap();
+        db.execute_batch("PRAGMA user_version = 3").unwrap();
         assert!(inspect(&path).is_err());
-        db.execute_batch("PRAGMA user_version = 1; DELETE FROM instance_state")
+        db.execute_batch("PRAGMA user_version = 2; DELETE FROM instance_state")
             .unwrap();
         assert!(inspect(&path).is_err());
         drop(db);
@@ -276,6 +314,53 @@ mod tests {
         let state = inspect(&path).unwrap();
         assert!(state.clean_shutdown);
         assert_eq!(state.run_generation, 0);
+        drop(db);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn new_schema_has_empty_singleton_credential_table() {
+        let path =
+            std::env::temp_dir().join(format!("ethos-state-{}.sqlite", uuid::Uuid::new_v4()));
+        initialise(&path).unwrap();
+        assert!(inspect(&path).is_ok());
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(schema_version(&db).unwrap(), 2);
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM api_credential", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        db.execute(
+            "INSERT INTO api_credential VALUES (1, ?1)",
+            params![vec![0_u8; 32]],
+        )
+        .unwrap();
+        assert!(
+            db.execute(
+                "INSERT INTO api_credential VALUES (2, ?1)",
+                params![vec![1_u8; 32]],
+            )
+            .is_err()
+        );
+        assert_eq!(schema_version(&db).unwrap(), 2);
+        drop(db);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_old_and_broken_version_two_schema() {
+        let path =
+            std::env::temp_dir().join(format!("ethos-state-{}.sqlite", uuid::Uuid::new_v4()));
+        initialise(&path).unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA user_version = 1").unwrap();
+        assert!(inspect(&path).is_err());
+        assert!(begin_run(&path).is_err());
+        db.execute_batch("PRAGMA user_version = 2; DROP TABLE api_credential")
+            .unwrap();
+        assert!(inspect(&path).is_err());
         drop(db);
         fs::remove_file(path).unwrap();
     }
