@@ -1,0 +1,95 @@
+//! Daemon lifecycle ownership of discovered workspaces.
+
+use ethos_core::{
+    Error, ErrorCode,
+    lifecycle::{Service, ServiceCause, ServiceSpec, StopOutcome},
+};
+use ethos_domain::workspace::registry::WorkspaceRegistry;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+pub const NAME: &str = "workspace_registry";
+
+/// Shared read access to child causes after the lifecycle service starts.
+#[derive(Clone)]
+pub struct WorkspaceHandle(Arc<Mutex<Option<WorkspaceRegistry>>>);
+
+impl WorkspaceHandle {
+    pub fn causes(&self) -> Vec<ServiceCause> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|registry| {
+                registry
+                    .issues()
+                    .iter()
+                    .map(|issue| ServiceCause {
+                        service: NAME,
+                        code: issue.code,
+                        resource_id: issue.resource_id.map(|id| id.to_string()),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// Critical service that opens children before future API dependents start.
+pub struct WorkspaceService {
+    root: PathBuf,
+    handle: WorkspaceHandle,
+}
+
+impl WorkspaceService {
+    pub fn new(root: PathBuf) -> (Self, WorkspaceHandle) {
+        let handle = WorkspaceHandle(Arc::new(Mutex::new(None)));
+        (
+            Self {
+                root,
+                handle: handle.clone(),
+            },
+            handle,
+        )
+    }
+}
+
+impl Service for WorkspaceService {
+    fn spec(&self) -> ServiceSpec {
+        ServiceSpec {
+            name: NAME,
+            dependencies: &["control"],
+            critical: true,
+        }
+    }
+
+    fn start(&mut self) -> Result<(), Error> {
+        let registry = WorkspaceRegistry::discover(&self.root)?;
+        *self.handle.0.lock().unwrap() = Some(registry);
+        Ok(())
+    }
+
+    fn recover(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn health(&self) -> Result<(), Error> {
+        if self.handle.0.lock().unwrap().is_some() {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorCode::Unavailable,
+                "workspace registry is closed",
+            ))
+        }
+    }
+
+    fn stop(&mut self, _: Instant) -> Result<StopOutcome, Error> {
+        let registry = self.handle.0.lock().unwrap().take();
+        if let Some(registry) = registry {
+            registry.close()?;
+        }
+        Ok(StopOutcome::Completed)
+    }
+}

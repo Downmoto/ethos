@@ -1,10 +1,16 @@
 //! Workspace identity, independent of its current instance home.
 
+pub mod database;
+pub mod owner;
+pub mod registry;
+
+use ethos_core::{Error, ErrorCode};
+use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use uuid::Uuid;
 
 /// Canonical, lowercase UUID used in workspace directories and references.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WorkspaceId(Uuid);
 
 impl WorkspaceId {
@@ -44,6 +50,75 @@ impl std::fmt::Display for InvalidWorkspaceId {
 
 impl std::error::Error for InvalidWorkspaceId {}
 
+/// Validated, portable metadata read from `workspace.toml`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceManifest {
+    pub id: WorkspaceId,
+    pub name: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawWorkspaceManifest {
+    schema_version: u32,
+    id: String,
+    name: String,
+}
+
+impl WorkspaceManifest {
+    /// Validates metadata for a workspace about to be created.
+    pub fn new(id: WorkspaceId, name: &str) -> Result<Self, Error> {
+        if name.trim().is_empty() {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "workspace name must not be empty",
+            ));
+        }
+        Ok(Self {
+            id,
+            name: name.to_owned(),
+        })
+    }
+
+    /// Encodes the strict on-disk form.
+    pub fn to_toml(&self) -> Result<String, Error> {
+        toml::to_string(&RawWorkspaceManifest {
+            schema_version: 1,
+            id: self.id.to_string(),
+            name: self.name.clone(),
+        })
+        .map_err(|error| Error::new(ErrorCode::CriticalFailure, error.to_string()))
+    }
+
+    /// Reads a strict manifest and verifies its ID matches the directory name.
+    pub fn parse(text: &str, directory_id: WorkspaceId) -> Result<Self, Error> {
+        let raw: RawWorkspaceManifest = toml::from_str(text)
+            .map_err(|error| Error::new(ErrorCode::InvalidConfig, error.to_string()))?;
+        if raw.schema_version != 1 {
+            return Err(Error::new(
+                ErrorCode::InvalidConfig,
+                "workspace.toml schema_version must be 1",
+            ));
+        }
+        let id = raw.id.parse().map_err(|_| {
+            Error::new(ErrorCode::InvalidConfig, "workspace.toml has an invalid ID")
+        })?;
+        if id != directory_id {
+            return Err(Error::new(
+                ErrorCode::InvalidConfig,
+                "workspace.toml ID does not match its directory",
+            ));
+        }
+        if raw.name.trim().is_empty() {
+            return Err(Error::new(
+                ErrorCode::InvalidConfig,
+                "workspace.toml name must not be empty",
+            ));
+        }
+        Ok(Self { id, name: raw.name })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,5 +136,38 @@ mod tests {
         ] {
             assert!(invalid.parse::<WorkspaceId>().is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn manifest_requires_matching_id_and_strict_fields() {
+        let id = WorkspaceId::generate();
+        let text = format!("schema_version = 1\nid = \"{id}\"\nname = \"Research\"\n");
+        assert_eq!(
+            WorkspaceManifest::parse(&text, id).unwrap(),
+            WorkspaceManifest {
+                id,
+                name: "Research".into()
+            }
+        );
+        for invalid in [
+            text.replace("schema_version = 1", "schema_version = 2"),
+            text.replace(&id.to_string(), &WorkspaceId::generate().to_string()),
+            text.replace("name = \"Research\"", "name = \" \""),
+            format!("{text}extra = true\n"),
+            "schema_version = 1\nid = \"../outside\"\nname = \"Research\"\n".into(),
+        ] {
+            assert!(WorkspaceManifest::parse(&invalid, id).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn manifest_round_trips_escaped_name() {
+        let id = WorkspaceId::generate();
+        let manifest = WorkspaceManifest::new(id, "Owner's \"Research\"").unwrap();
+        assert_eq!(
+            WorkspaceManifest::parse(&manifest.to_toml().unwrap(), id).unwrap(),
+            manifest
+        );
+        assert!(WorkspaceManifest::new(id, "   ").is_err());
     }
 }

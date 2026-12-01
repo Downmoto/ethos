@@ -7,6 +7,7 @@ mod daemon;
 #[path = "../tests/support/fixtures.rs"]
 mod fixtures;
 mod production_services;
+mod workspace_service;
 #[cfg(feature = "test-fixtures")]
 use fixtures as service_catalog;
 #[cfg(not(feature = "test-fixtures"))]
@@ -173,11 +174,13 @@ async fn show_status(home: &ethos_core::home::Home, json: bool) -> Result<(), et
         }
         if let Some(causes) = status["degraded"].as_array() {
             for cause in causes {
-                println!(
-                    "degraded: {} ({})",
-                    cause["service"].as_str().unwrap_or("unknown"),
-                    cause["code"].as_str().unwrap_or("unknown")
-                );
+                let service = cause["service"].as_str().unwrap_or("unknown");
+                let code = cause["code"].as_str().unwrap_or("unknown");
+                if let Some(id) = cause["resource_id"].as_str() {
+                    println!("degraded: {service} ({code}, {id})");
+                } else {
+                    println!("degraded: {service} ({code})");
+                }
             }
         }
     }

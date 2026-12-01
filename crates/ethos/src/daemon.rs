@@ -3,6 +3,7 @@
 use crate::{
     control::{self, Control},
     service_catalog,
+    workspace_service::WorkspaceService,
 };
 use ethos_core::{
     Error, ErrorCode,
@@ -86,8 +87,10 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
         owner.prior.run_generation + 1,
     );
     let mut control = Control::new(owner.home.control_path());
+    let (workspace, workspace_handle) = WorkspaceService::new(owner.home.workspaces_path());
     let services = Arc::new(Mutex::new(Registry::new(service_catalog::registered(
         control.clone(),
+        workspace,
     )?)?));
     let startup_grace = Duration::from_secs(u64::from(owner.config.config.shutdown.grace_seconds));
     let startup_services = Arc::clone(&services);
@@ -104,7 +107,10 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
             match result
                 .map_err(|e| Error::new(ErrorCode::CriticalFailure, format!("service startup task: {e}")))
                 .and_then(|started| started)
-                .and_then(|causes| health.publish_ready(causes))
+                .and_then(|mut causes| {
+                    causes.extend(workspace_handle.causes());
+                    health.publish_ready(causes)
+                })
             {
                 Ok(()) => StartupEvent::Ready,
                 Err(error) => StartupEvent::Failed(error),

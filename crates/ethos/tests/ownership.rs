@@ -1,3 +1,4 @@
+use ethos_domain::workspace::owner::WorkspaceOwner;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::Shutdown;
@@ -71,6 +72,47 @@ fn request(home: &Path, bytes: &[u8]) -> serde_json::Value {
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     serde_json::from_str(&response).unwrap()
+}
+
+#[test]
+fn damaged_workspace_is_isolated_and_healthy_workspace_stays_owned() {
+    let home = std::env::temp_dir().join(format!("ethos-workspace-health-{}", std::process::id()));
+    assert!(command(&home, "init").status().unwrap().success());
+    let root = home.join("workspaces");
+    let good = WorkspaceOwner::create(&root, "Good").unwrap();
+    let good_id = good.manifest().id;
+    good.close().unwrap();
+    let bad = WorkspaceOwner::create(&root, "Bad").unwrap();
+    let bad_id = bad.manifest().id;
+    bad.close().unwrap();
+    fs::write(
+        root.join(bad_id.to_string()).join("workspace.toml"),
+        "invalid",
+    )
+    .unwrap();
+
+    let mut owner = start(&home);
+    wait_owned(&home, &mut owner);
+    let status = request(&home, br#"{"v":1,"op":"status"}"#);
+    assert_eq!(status["data"]["state"], "degraded");
+    assert_eq!(status["data"]["ready"], true);
+    assert_eq!(
+        status["data"]["degraded"][0]["service"],
+        "workspace_registry"
+    );
+    assert_eq!(status["data"]["degraded"][0]["code"], "invalid_config");
+    assert_eq!(
+        status["data"]["degraded"][0]["resource_id"],
+        bad_id.to_string()
+    );
+    assert!(WorkspaceOwner::open(&root, good_id).is_err());
+    assert!(command(&home, "stop").output().unwrap().status.success());
+    assert!(owner.0.wait().unwrap().success());
+    WorkspaceOwner::open(&root, good_id)
+        .unwrap()
+        .close()
+        .unwrap();
+    fs::remove_dir_all(home).unwrap();
 }
 
 #[test]
