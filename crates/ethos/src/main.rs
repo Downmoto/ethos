@@ -89,32 +89,7 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
         }
         Command::Config {
             command: ConfigCommand::Show,
-        } => {
-            let data = match control::request(&home.control_path(), Operation::ConfigShow).await {
-                Ok(data) => data,
-                Err(error) if error.code == ErrorCode::Unavailable => {
-                    // A stopped read holds the lock so a daemon cannot start mid-read.
-                    home.validate()?;
-                    let _lock = home.lock().map_err(unreachable_owner)?;
-                    let resolved = ethos_core::config::load_with_sources(&home.config_path())?;
-                    control::config_data(&resolved)
-                }
-                Err(error) => return Err(error),
-            };
-            println!("home = {} ({})", home.path.display(), home.source.as_str());
-            println!("schema_version = {} (file)", data["schema_version"]);
-            println!(
-                "logging.level = {} ({})",
-                data["logging_level"].as_str().unwrap(),
-                data["logging_source"].as_str().unwrap()
-            );
-            println!(
-                "shutdown.grace_seconds = {} ({})",
-                data["grace_seconds"],
-                data["shutdown_source"].as_str().unwrap()
-            );
-            Ok(())
-        }
+        } => show_config(&home).await,
         Command::Reload => {
             let status = control::request(&home.control_path(), Operation::Reload).await?;
             println!("config generation: {}", status["config_generation"]);
@@ -126,6 +101,38 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
             Ok(())
         }
     }
+}
+
+async fn show_config(home: &ethos_core::home::Home) -> Result<(), ethos_core::Error> {
+    let data = match control::request(&home.control_path(), control::Operation::ConfigShow).await {
+        Ok(data) => data,
+        Err(error) if error.code == ErrorCode::Unavailable => {
+            // A stopped read holds the lock so a daemon cannot start mid-read.
+            home.validate()?;
+            let _lock = home.lock().map_err(unreachable_owner)?;
+            let resolved = ethos_core::config::load_with_sources(&home.config_path())?;
+            control::config_data(&resolved)
+        }
+        Err(error) => return Err(error),
+    };
+    println!("home = {} ({})", home.path.display(), home.source.as_str());
+    println!("schema_version = {} (file)", data["schema_version"]);
+    println!(
+        "logging.level = {} ({})",
+        data["logging_level"].as_str().unwrap(),
+        data["logging_source"].as_str().unwrap()
+    );
+    println!(
+        "shutdown.grace_seconds = {} ({})",
+        data["grace_seconds"],
+        data["shutdown_source"].as_str().unwrap()
+    );
+    println!(
+        "api.listen = {} ({})",
+        data["api_listen"].as_str().unwrap(),
+        data["api_source"].as_str().unwrap()
+    );
+    Ok(())
 }
 
 async fn show_status(home: &ethos_core::home::Home, json: bool) -> Result<(), ethos_core::Error> {

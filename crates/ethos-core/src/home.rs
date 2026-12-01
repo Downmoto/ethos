@@ -43,6 +43,11 @@ impl Home {
         self.path.join("state.sqlite")
     }
 
+    /// Path to the private workspace registry directory.
+    pub fn workspaces_path(&self) -> PathBuf {
+        self.path.join("workspaces")
+    }
+
     /// Path to the private local administration socket.
     pub fn control_path(&self) -> PathBuf {
         self.path.join("run/control.sock")
@@ -155,6 +160,29 @@ impl Home {
                 .create(&run_path)
                 .map_err(io_error)?;
         }
+        let workspaces_path = self.workspaces_path();
+        if workspaces_path.symlink_metadata().is_ok() {
+            validate_private_path(&workspaces_path, false)?;
+        } else if has_config {
+            return Err(Error::new(
+                ErrorCode::InvalidConfig,
+                format!(
+                    "partial instance: {} is missing; initialise a fresh home",
+                    workspaces_path.display()
+                ),
+            ));
+        } else {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&workspaces_path)
+                .map_err(io_error)?;
+            File::open(&workspaces_path)
+                .and_then(|dir| dir.sync_all())
+                .map_err(io_error)?;
+            File::open(&self.path)
+                .and_then(|dir| dir.sync_all())
+                .map_err(io_error)?;
+        }
         if !has_config {
             write_config(&config_path)?;
             state::initialise(&state_path)?;
@@ -198,7 +226,21 @@ impl Home {
         validate_private_path(&self.lock_path(), true)?;
         validate_private_path(&self.config_path(), true)?;
         validate_private_path(&self.state_path(), true)?;
-        validate_private_path(&self.run_path(), false)
+        validate_private_path(&self.run_path(), false)?;
+        let workspaces_path = self.workspaces_path();
+        if let Err(error) = workspaces_path.symlink_metadata() {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return Err(Error::new(
+                    ErrorCode::InvalidConfig,
+                    format!(
+                        "{} is missing; initialise a fresh 0.2.0 home",
+                        workspaces_path.display()
+                    ),
+                ));
+            }
+            return Err(io_error(error));
+        }
+        validate_private_path(&workspaces_path, false)
     }
 }
 
@@ -282,6 +324,7 @@ mod tests {
         for (name, mode) in [
             ("", 0o700),
             ("run", 0o700),
+            ("workspaces", 0o700),
             ("config.toml", 0o600),
             ("state.sqlite", 0o600),
             ("instance.lock", 0o600),
@@ -367,6 +410,62 @@ mod tests {
             home.initialise().unwrap_err().code,
             ErrorCode::InvalidConfig
         );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn missing_workspace_registry_rejects_existing_home() {
+        let path = fixture();
+        let home = Home {
+            path: path.clone(),
+            source: Source::Argument,
+        };
+        home.initialise().unwrap();
+        let before = state::inspect(&home.state_path()).unwrap();
+        fs::remove_dir(home.workspaces_path()).unwrap();
+        let error = home.validate().unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidConfig);
+        assert!(error.message.contains("fresh 0.2.0 home"));
+        assert_eq!(
+            home.initialise().unwrap_err().code,
+            ErrorCode::InvalidConfig
+        );
+        let after = state::inspect(&home.state_path()).unwrap();
+        assert_eq!(after.instance_id, before.instance_id);
+        assert_eq!(after.run_generation, before.run_generation);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn old_database_is_rejected_without_replacement() {
+        let path = fixture();
+        let home = Home {
+            path: path.clone(),
+            source: Source::Argument,
+        };
+        home.initialise().unwrap();
+        let db = rusqlite::Connection::open(home.state_path()).unwrap();
+        let instance_id: String = db
+            .query_row("SELECT instance_id FROM instance_state", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        db.execute_batch("DROP TABLE api_credential; PRAGMA user_version = 1")
+            .unwrap();
+        drop(db);
+        fs::remove_dir(home.workspaces_path()).unwrap();
+        let error = home.initialise().unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidConfig);
+        assert!(error.message.contains("schema 1"));
+        let db = rusqlite::Connection::open(home.state_path()).unwrap();
+        let persisted_id: String = db
+            .query_row("SELECT instance_id FROM instance_state", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(persisted_id, instance_id);
+        drop(db);
+        assert!(!home.workspaces_path().exists());
         fs::remove_dir_all(path).unwrap();
     }
 }
