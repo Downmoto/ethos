@@ -1,12 +1,16 @@
 //! Physical workspace ownership and validation under one held file lock.
 
-use super::{WorkspaceId, WorkspaceManifest, database::WorkspaceDatabase};
+use super::{
+    WorkspaceId, WorkspaceManifest,
+    database::WorkspaceDatabase,
+    project::{ProjectId, ProjectManifest},
+};
 use ethos_core::{Error, ErrorCode, home::validate_private_path};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const LOCK: &str = "workspace.lock";
 const MANIFEST: &str = "workspace.toml";
@@ -24,6 +28,7 @@ pub(super) const TEMP_MAGIC: &[u8] = b"ethos-workspace-create-v1\n";
 pub struct WorkspaceOwner {
     manifest: WorkspaceManifest,
     database: WorkspaceDatabase,
+    path: PathBuf,
     _lock: File,
 }
 
@@ -89,6 +94,7 @@ impl WorkspaceOwner {
         Ok(Self {
             manifest,
             database,
+            path: published,
             _lock: lock,
         })
     }
@@ -128,12 +134,14 @@ impl WorkspaceOwner {
         validate_private_path(&default, false)?;
         validate_private_path(&default.join(PROJECT_MANIFEST), true)?;
         validate_private_path(&default.join(FILES), false)?;
+        ProjectManifest::read(&default, ProjectId::Default, id)?;
         let database_path = path.join(DATABASE);
         validate_private_path(&database_path, true)?;
         let database = WorkspaceDatabase::open(&database_path, id)?;
         Ok(Self {
             manifest,
             database,
+            path,
             _lock: lock,
         })
     }
@@ -141,6 +149,25 @@ impl WorkspaceOwner {
     /// Returns the verified, portable workspace metadata.
     pub fn manifest(&self) -> &WorkspaceManifest {
         &self.manifest
+    }
+
+    /// Creates a visible project inside this workspace.
+    pub fn create_project(&mut self, name: &str) -> Result<ProjectManifest, Error> {
+        ProjectManifest::create(&self.path.join(PROJECTS), self.manifest.id, name)
+    }
+
+    /// Reads a project by its validated ID, including the hidden default.
+    pub fn project(&self, id: ProjectId) -> Result<ProjectManifest, Error> {
+        ProjectManifest::read(
+            &self.path.join(PROJECTS).join(id.to_string()),
+            id,
+            self.manifest.id,
+        )
+    }
+
+    /// Lists visible projects in stable ID order.
+    pub fn projects(&self) -> Result<Vec<ProjectManifest>, Error> {
+        ProjectManifest::list(&self.path.join(PROJECTS), self.manifest.id)
     }
 
     /// Closes the database before releasing physical ownership.
@@ -156,14 +183,14 @@ fn io_error(error: std::io::Error) -> Error {
     Error::new(ErrorCode::InvalidConfig, format!("workspace: {error}"))
 }
 
-fn create_directory(path: &Path) -> Result<(), Error> {
+pub(super) fn create_directory(path: &Path) -> Result<(), Error> {
     fs::DirBuilder::new()
         .mode(0o700)
         .create(path)
         .map_err(io_error)
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<File, Error> {
+pub(super) fn write_private(path: &Path, bytes: &[u8]) -> Result<File, Error> {
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -182,7 +209,7 @@ pub(super) fn sync_directory(path: &Path) -> Result<(), Error> {
         .map_err(io_error)
 }
 
-fn rename_no_replace(from: &Path, to: &Path) -> Result<(), Error> {
+pub(super) fn rename_no_replace(from: &Path, to: &Path) -> Result<(), Error> {
     let from = std::ffi::CString::new(from.as_os_str().as_bytes()).map_err(|_| {
         Error::new(
             ErrorCode::InvalidRequest,

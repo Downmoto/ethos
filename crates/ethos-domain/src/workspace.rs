@@ -2,6 +2,7 @@
 
 pub mod database;
 pub mod owner;
+pub mod project;
 pub mod registry;
 
 use ethos_core::{Error, ErrorCode};
