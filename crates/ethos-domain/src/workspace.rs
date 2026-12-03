@@ -1,5 +1,6 @@
 //! Workspace identity, independent of its current instance home.
 
+pub mod agent;
 pub mod database;
 pub mod owner;
 pub mod project;

@@ -2,6 +2,7 @@
 
 use super::{
     WorkspaceId, WorkspaceManifest,
+    agent::{AgentDefinition, AgentId, AgentInput, AgentListing},
     database::WorkspaceDatabase,
     project::{ProjectId, ProjectManifest},
     revision::FileRevision,
@@ -184,6 +185,37 @@ impl WorkspaceOwner {
             id,
             expected_revision,
             new_name,
+        )
+    }
+
+    /// Creates an agent definition owned by this workspace.
+    pub fn create_agent(&mut self, input: AgentInput) -> Result<AgentDefinition, Error> {
+        AgentDefinition::create(&self.path.join(AGENTS), self.manifest.id, input)
+    }
+
+    /// Reads one saved agent from this workspace.
+    pub fn agent(&self, id: AgentId) -> Result<AgentDefinition, Error> {
+        AgentDefinition::read(&self.path.join(AGENTS), self.manifest.id, id)
+    }
+
+    /// Lists valid agents and identifies invalid files without hiding valid ones.
+    pub fn agents(&self) -> Result<AgentListing, Error> {
+        AgentDefinition::list(&self.path.join(AGENTS), self.manifest.id)
+    }
+
+    /// Replaces an agent definition when its file revision still matches.
+    pub fn replace_agent(
+        &mut self,
+        id: AgentId,
+        expected_revision: FileRevision,
+        input: AgentInput,
+    ) -> Result<AgentDefinition, Error> {
+        AgentDefinition::replace(
+            &self.path.join(AGENTS),
+            self.manifest.id,
+            id,
+            expected_revision,
+            input,
         )
     }
 
