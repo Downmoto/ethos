@@ -292,8 +292,8 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn workspaces_lock_independently_and_close_retained_cells() {
+    #[tokio::test]
+    async fn workspaces_lock_independently_and_close_retained_cells() {
         let root = root();
         let first = WorkspaceOwner::create(&root, "First").unwrap();
         let first_id = first.manifest().id;
@@ -304,36 +304,38 @@ mod tests {
         let registry = WorkspaceRegistry::discover(&root).unwrap();
         let first = registry.get(first_id).unwrap();
         let second = registry.get(second_id).unwrap();
-        let (held_sender, held_receiver) = mpsc::channel();
+        let (held_sender, held_receiver) = tokio::sync::oneshot::channel();
         let (release_sender, release_receiver) = mpsc::channel();
-        let first_thread = std::thread::spawn(move || {
+        let first_thread = tokio::spawn(async move {
             first
-                .with_owner(|_| {
+                .run(move |_| {
                     held_sender.send(()).unwrap();
                     release_receiver.recv().unwrap();
                     Ok(())
                 })
+                .await
                 .unwrap();
         });
-        held_receiver.recv().unwrap();
-        let (done_sender, done_receiver) = mpsc::channel();
+        held_receiver.await.unwrap();
+        let (done_sender, done_receiver) = tokio::sync::oneshot::channel();
         let second_for_thread = Arc::clone(&second);
-        let second_thread = std::thread::spawn(move || {
+        let second_thread = tokio::spawn(async move {
             second_for_thread
-                .with_owner(|owner| {
+                .run(move |owner| {
                     done_sender.send(owner.manifest().id).unwrap();
                     Ok(())
                 })
+                .await
                 .unwrap();
         });
-        let completed = done_receiver.recv_timeout(Duration::from_secs(1));
+        let completed = tokio::time::timeout(Duration::from_secs(1), done_receiver).await;
         release_sender.send(()).unwrap();
-        first_thread.join().unwrap();
-        second_thread.join().unwrap();
-        assert_eq!(completed.unwrap(), second_id);
+        first_thread.await.unwrap();
+        second_thread.await.unwrap();
+        assert_eq!(completed.unwrap().unwrap(), second_id);
         registry.close().unwrap();
         assert_eq!(
-            second.with_owner(|_| Ok(())).unwrap_err().code,
+            second.run(|_| Ok(())).await.unwrap_err().code,
             ErrorCode::Unavailable
         );
         fs::remove_dir_all(root).unwrap();

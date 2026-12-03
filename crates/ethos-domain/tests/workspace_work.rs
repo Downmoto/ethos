@@ -114,7 +114,7 @@ async fn disconnected_caller_does_not_cancel_accepted_work_or_shutdown_drain() {
     shutdown.join().unwrap();
     assert!(completed.load(Ordering::SeqCst));
     assert_eq!(
-        cell.with_owner(|_| Ok(())).unwrap_err().code,
+        cell.run(|_| Ok(())).await.unwrap_err().code,
         ErrorCode::Unavailable
     );
     fs::remove_dir_all(root).unwrap();
@@ -211,5 +211,28 @@ async fn concurrent_event_writes_keep_one_sequence_per_session() {
         .unwrap();
     assert_eq!(sequences, (1..=12).collect::<Vec<_>>());
     drop(connection);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn retained_cell_rejects_work_after_drain_before_close() {
+    let (root, id, registry) = registry();
+    let cell = registry.get(id).unwrap();
+    registry
+        .drain(Instant::now() + Duration::from_secs(1))
+        .unwrap();
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran_in_work = Arc::clone(&ran);
+    let error = cell
+        .run(move |_| {
+            ran_in_work.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    assert!(!ran.load(Ordering::SeqCst));
+    assert_eq!(cell.pending_count().unwrap(), 0);
+    registry.close().unwrap();
     fs::remove_dir_all(root).unwrap();
 }

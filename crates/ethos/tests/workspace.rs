@@ -75,8 +75,8 @@ fn copy_directory(source: &Path, destination: &Path) {
     }
 }
 
-#[test]
-fn clean_workspace_copy_keeps_id_and_data_in_another_instance() {
+#[tokio::test]
+async fn clean_workspace_copy_keeps_id_and_data_in_another_instance() {
     let base = std::env::temp_dir().join(format!("ew-{}", std::process::id()));
     fs::create_dir(&base).unwrap();
     let source = base.join("source");
@@ -125,7 +125,8 @@ fn clean_workspace_copy_keeps_id_and_data_in_another_instance() {
         registry
             .get(id)
             .unwrap()
-            .with_owner(|owner| Ok(owner.manifest().name.clone()))
+            .run(|owner| Ok(owner.manifest().name.clone()))
+            .await
             .unwrap(),
         "Portable"
     );

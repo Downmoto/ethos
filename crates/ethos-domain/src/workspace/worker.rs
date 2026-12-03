@@ -77,7 +77,7 @@ impl WorkspaceCell {
 
     /// Runs a synchronous operation while holding only this workspace's owner.
     /// Call from blocking work, never from an async runtime thread.
-    pub fn with_owner<T>(
+    fn with_owner<T>(
         &self,
         operation: impl FnOnce(&mut WorkspaceOwner) -> Result<T, Error>,
     ) -> Result<T, Error> {
