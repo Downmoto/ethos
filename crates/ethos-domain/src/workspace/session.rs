@@ -1,0 +1,48 @@
+//! Persistent session identity and metadata within one workspace.
+
+use super::{WorkspaceId, agent::AgentId, project::ProjectId};
+use ethos_core::{Error, ErrorCode};
+use std::str::FromStr;
+use uuid::Uuid;
+
+/// Canonical UUID assigned to a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SessionId(Uuid);
+
+impl SessionId {
+    /// Allocates a new session ID.
+    pub fn generate() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl FromStr for SessionId {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let id = Uuid::parse_str(text)
+            .map_err(|_| Error::new(ErrorCode::InvalidRequest, "invalid session ID"))?;
+        if id.to_string() != text {
+            return Err(Error::new(ErrorCode::InvalidRequest, "invalid session ID"));
+        }
+        Ok(Self(id))
+    }
+}
+
+impl std::fmt::Display for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Session metadata; the hidden default project remains an actual stored ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Session {
+    pub workspace_id: WorkspaceId,
+    pub id: SessionId,
+    pub project_id: ProjectId,
+    pub agent_id: AgentId,
+    pub created_at: String,
+    pub updated_at: String,
+    pub revision: i64,
+}

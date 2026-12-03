@@ -29,6 +29,7 @@ async fn main() -> std::process::ExitCode {
             eprintln!("{error}");
             std::process::ExitCode::from(match error.code {
                 ErrorCode::InvalidRequest
+                | ErrorCode::NotFound
                 | ErrorCode::StaleRevision
                 | ErrorCode::InvalidConfig
                 | ErrorCode::RestartRequired => 2,

@@ -6,6 +6,7 @@ use super::{
     database::WorkspaceDatabase,
     project::{ProjectId, ProjectListing, ProjectManifest},
     revision::{self, FileRevision},
+    session::{Session, SessionId},
 };
 use ethos_core::{Error, ErrorCode, home::validate_private_path};
 use std::fs::{self, File, OpenOptions};
@@ -255,6 +256,46 @@ impl WorkspaceOwner {
             expected_revision,
             input,
         )
+    }
+
+    /// Creates a session only after validating both file-backed references here.
+    pub fn create_session(
+        &mut self,
+        project_id: Option<ProjectId>,
+        agent_id: AgentId,
+    ) -> Result<Session, Error> {
+        let _mutation = self.mutation_lock.lock().unwrap();
+        let project_id = project_id.unwrap_or(ProjectId::Default);
+        self.project(project_id)?;
+        self.agent(agent_id)?;
+        self.database
+            .create_session(self.manifest.id, project_id, agent_id)
+    }
+
+    /// Lists sessions in this workspace, optionally for one existing project.
+    pub fn sessions(&self, project_id: Option<ProjectId>) -> Result<Vec<Session>, Error> {
+        if let Some(id) = project_id {
+            self.project(id)?;
+        }
+        self.database.list_sessions(self.manifest.id, project_id)
+    }
+
+    /// Reads session metadata from this workspace.
+    pub fn session(&self, id: SessionId) -> Result<Session, Error> {
+        self.database.get_session(self.manifest.id, id)
+    }
+
+    /// Adds an internal history row and advances the session revision together.
+    pub fn append_session_event(
+        &mut self,
+        id: SessionId,
+        expected_revision: i64,
+        kind: &str,
+        payload_json: &str,
+    ) -> Result<Session, Error> {
+        let _mutation = self.mutation_lock.lock().unwrap();
+        self.database
+            .append_event(self.manifest.id, id, expected_revision, kind, payload_json)
     }
 
     /// Closes the database before releasing physical ownership.
