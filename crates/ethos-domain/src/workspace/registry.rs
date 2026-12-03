@@ -3,12 +3,14 @@
 use super::{
     WorkspaceId,
     owner::{TEMP_MAGIC, TEMP_MARKER, TEMP_PREFIX, WorkspaceOwner, sync_directory},
+    worker::WorkspaceCell,
 };
 use ethos_core::{Error, ErrorCode, home::validate_private_path};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::Instant;
 
 /// A workspace that could not be exposed, without a filesystem path in status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,45 +23,6 @@ pub struct WorkspaceIssue {
 pub struct WorkspaceRegistry {
     owners: BTreeMap<WorkspaceId, Arc<WorkspaceCell>>,
     issues: Vec<WorkspaceIssue>,
-}
-
-/// Independent owner access; closing removes the owner before releasing its lock.
-pub struct WorkspaceCell(Mutex<Option<WorkspaceOwner>>);
-
-impl WorkspaceCell {
-    fn new(owner: WorkspaceOwner) -> Self {
-        Self(Mutex::new(Some(owner)))
-    }
-
-    /// Runs one synchronous domain operation while holding only this workspace.
-    pub fn with_owner<T>(
-        &self,
-        operation: impl FnOnce(&mut WorkspaceOwner) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        let mut guard = self.0.lock().map_err(|_| {
-            Error::new(
-                ErrorCode::CriticalFailure,
-                "workspace owner lock is poisoned",
-            )
-        })?;
-        let owner = guard
-            .as_mut()
-            .ok_or_else(|| Error::new(ErrorCode::Unavailable, "workspace is closed"))?;
-        operation(owner)
-    }
-
-    fn close(&self) -> Result<(), Error> {
-        let mut guard = self.0.lock().map_err(|_| {
-            Error::new(
-                ErrorCode::CriticalFailure,
-                "workspace owner lock is poisoned",
-            )
-        })?;
-        if let Some(owner) = guard.take() {
-            owner.close()?;
-        }
-        Ok(())
-    }
 }
 
 impl WorkspaceRegistry {
@@ -134,6 +97,17 @@ impl WorkspaceRegistry {
     /// Returns isolated failures for lifecycle health publication.
     pub fn issues(&self) -> &[WorkspaceIssue] {
         &self.issues
+    }
+
+    /// Stops new operations and waits for every accepted workspace operation.
+    pub fn drain(&self, deadline: Instant) -> Result<(), Error> {
+        for cell in self.owners.values() {
+            cell.close_admission();
+        }
+        for cell in self.owners.values() {
+            cell.drain(deadline)?;
+        }
+        Ok(())
     }
 
     /// Closes every workspace database before releasing its lock.

@@ -14,7 +14,6 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 const LOCK: &str = "workspace.lock";
 const MANIFEST: &str = "workspace.toml";
@@ -33,7 +32,6 @@ pub struct WorkspaceOwner {
     manifest: WorkspaceManifest,
     database: WorkspaceDatabase,
     path: PathBuf,
-    mutation_lock: Mutex<()>,
     _lock: File,
 }
 
@@ -100,7 +98,6 @@ impl WorkspaceOwner {
             manifest,
             database,
             path: published,
-            mutation_lock: Mutex::new(()),
             _lock: lock,
         })
     }
@@ -150,7 +147,6 @@ impl WorkspaceOwner {
             manifest,
             database,
             path,
-            mutation_lock: Mutex::new(()),
             _lock: lock,
         })
     }
@@ -175,7 +171,6 @@ impl WorkspaceOwner {
         expected_revision: FileRevision,
         new_name: &str,
     ) -> Result<WorkspaceManifest, Error> {
-        let _mutation = self.mutation_lock.lock().unwrap();
         self.current_manifest()?;
         let mut renamed = WorkspaceManifest::new(self.manifest.id, new_name)?;
         let manifest_toml = renamed.to_toml()?;
@@ -190,7 +185,6 @@ impl WorkspaceOwner {
 
     /// Creates a visible project inside this workspace.
     pub fn create_project(&mut self, name: &str) -> Result<ProjectManifest, Error> {
-        let _mutation = self.mutation_lock.lock().unwrap();
         ProjectManifest::create(&self.path.join(PROJECTS), self.manifest.id, name)
     }
 
@@ -215,7 +209,6 @@ impl WorkspaceOwner {
         expected_revision: FileRevision,
         new_name: &str,
     ) -> Result<ProjectManifest, Error> {
-        let _mutation = self.mutation_lock.lock().unwrap();
         ProjectManifest::rename(
             &self.path.join(PROJECTS),
             self.manifest.id,
@@ -227,7 +220,6 @@ impl WorkspaceOwner {
 
     /// Creates an agent definition owned by this workspace.
     pub fn create_agent(&mut self, input: AgentInput) -> Result<AgentDefinition, Error> {
-        let _mutation = self.mutation_lock.lock().unwrap();
         AgentDefinition::create(&self.path.join(AGENTS), self.manifest.id, input)
     }
 
@@ -248,7 +240,6 @@ impl WorkspaceOwner {
         expected_revision: FileRevision,
         input: AgentInput,
     ) -> Result<AgentDefinition, Error> {
-        let _mutation = self.mutation_lock.lock().unwrap();
         AgentDefinition::replace(
             &self.path.join(AGENTS),
             self.manifest.id,
@@ -264,7 +255,6 @@ impl WorkspaceOwner {
         project_id: Option<ProjectId>,
         agent_id: AgentId,
     ) -> Result<Session, Error> {
-        let _mutation = self.mutation_lock.lock().unwrap();
         let project_id = project_id.unwrap_or(ProjectId::Default);
         self.project(project_id)?;
         self.agent(agent_id)?;
@@ -293,7 +283,6 @@ impl WorkspaceOwner {
         kind: &str,
         payload_json: &str,
     ) -> Result<Session, Error> {
-        let _mutation = self.mutation_lock.lock().unwrap();
         self.database
             .append_event(self.manifest.id, id, expected_revision, kind, payload_json)
     }

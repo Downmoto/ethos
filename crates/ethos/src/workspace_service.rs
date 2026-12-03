@@ -85,8 +85,18 @@ impl Service for WorkspaceService {
         }
     }
 
-    fn stop(&mut self, _: Instant) -> Result<StopOutcome, Error> {
-        let registry = self.handle.0.lock().unwrap().take();
+    fn stop(&mut self, deadline: Instant) -> Result<StopOutcome, Error> {
+        let mut guard = self.handle.0.lock().unwrap();
+        if let Some(registry) = guard.as_ref()
+            && let Err(error) = registry.drain(deadline)
+        {
+            // A blocking operation can still own SQLite and its workspace lock.
+            // Keep the instance dirty and retain all locks until process exit.
+            eprintln!("{error}");
+            std::process::exit(4);
+        }
+        let registry = guard.take();
+        drop(guard);
         if let Some(registry) = registry {
             registry.close()?;
         }

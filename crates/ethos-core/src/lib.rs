@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 pub enum ErrorCode {
     InvalidRequest,
     NotFound,
+    WorkspaceOverloaded,
     StaleRevision,
     InvalidConfig,
     RestartRequired,
@@ -30,6 +31,7 @@ impl ErrorCode {
         match self {
             Self::InvalidRequest => "invalid_request",
             Self::NotFound => "not_found",
+            Self::WorkspaceOverloaded => "workspace_overloaded",
             Self::StaleRevision => "stale_revision",
             Self::InvalidConfig => "invalid_config",
             Self::RestartRequired => "restart_required",
