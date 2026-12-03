@@ -6,7 +6,11 @@ use ethos_domain::workspace::{
     project::ProjectId,
     session::SessionId,
 };
-use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
+use std::{
+    fs,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+};
 
 fn root() -> PathBuf {
     let path = std::env::temp_dir().join(format!("ethos-sessions-{}", WorkspaceId::generate()));
@@ -23,6 +27,20 @@ fn agent_input() -> AgentInput {
         },
         options: toml::Table::new(),
         capabilities: Vec::new(),
+    }
+}
+
+fn copy_directory(source: &Path, destination: &Path) {
+    fs::create_dir(destination).unwrap();
+    fs::set_permissions(destination, fs::metadata(source).unwrap().permissions()).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let target = destination.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_directory(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
     }
 }
 
@@ -118,4 +136,46 @@ fn history_append_advances_revision_in_one_transaction() {
     assert_eq!(sequences, [1, 2]);
     drop(connection);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn clean_workspace_copy_preserves_session_and_history() {
+    let source = root();
+    let destination = root();
+    let mut owner = WorkspaceOwner::create(&source, "Portable").unwrap();
+    let workspace_id = owner.manifest().id;
+    let project = owner.create_project("Project").unwrap();
+    let agent = owner.create_agent(agent_input()).unwrap();
+    let session = owner.create_session(Some(project.id), agent.id).unwrap();
+    let updated = owner
+        .append_session_event(session.id, 0, "test", "{\"saved\":true}")
+        .unwrap();
+    owner.close().unwrap();
+
+    copy_directory(
+        &source.join(workspace_id.to_string()),
+        &destination.join(workspace_id.to_string()),
+    );
+    let copied = WorkspaceOwner::open(&destination, workspace_id).unwrap();
+    assert_eq!(copied.project(project.id).unwrap(), project);
+    assert_eq!(copied.agent(agent.id).unwrap(), agent);
+    assert_eq!(copied.session(session.id).unwrap(), updated);
+    copied.close().unwrap();
+    let db = rusqlite::Connection::open(
+        destination
+            .join(workspace_id.to_string())
+            .join("workspace.sqlite"),
+    )
+    .unwrap();
+    let payload: String = db
+        .query_row(
+            "SELECT payload_json FROM session_events WHERE session_id = ?1 AND sequence = 1",
+            [session.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(payload, "{\"saved\":true}");
+    drop(db);
+    fs::remove_dir_all(source).unwrap();
+    fs::remove_dir_all(destination).unwrap();
 }

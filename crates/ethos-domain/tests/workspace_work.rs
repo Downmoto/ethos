@@ -1,5 +1,10 @@
 use ethos_core::ErrorCode;
-use ethos_domain::workspace::{WorkspaceId, owner::WorkspaceOwner, registry::WorkspaceRegistry};
+use ethos_domain::workspace::{
+    WorkspaceId,
+    agent::{AgentInput, ModelReference},
+    owner::WorkspaceOwner,
+    registry::WorkspaceRegistry,
+};
 use std::{
     fs,
     os::unix::fs::DirBuilderExt,
@@ -148,5 +153,63 @@ async fn expired_drain_keeps_workspace_owned_until_accepted_work_finishes() {
         .unwrap();
     registry.close().unwrap();
     WorkspaceOwner::open(&root, id).unwrap().close().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_event_writes_keep_one_sequence_per_session() {
+    let (root, id, registry) = registry();
+    let cell = registry.get(id).unwrap();
+    let session = cell
+        .run(|owner| {
+            let agent = owner.create_agent(AgentInput {
+                name: "Agent".into(),
+                model: ModelReference {
+                    provider: "example".into(),
+                    name: "model-1".into(),
+                },
+                options: toml::Table::new(),
+                capabilities: Vec::new(),
+            })?;
+            owner.create_session(None, agent.id)
+        })
+        .await
+        .unwrap();
+    let mut callers = Vec::new();
+    for _ in 0..12 {
+        let cell = Arc::clone(&cell);
+        callers.push(tokio::spawn(async move {
+            cell.run(move |owner| {
+                let revision = owner.session(session.id)?.revision;
+                owner.append_session_event(session.id, revision, "test", "{}")
+            })
+            .await
+        }));
+    }
+    for caller in callers {
+        caller.await.unwrap().unwrap();
+    }
+    assert_eq!(
+        cell.run(move |owner| owner.session(session.id))
+            .await
+            .unwrap()
+            .revision,
+        12
+    );
+    registry
+        .drain(Instant::now() + Duration::from_secs(2))
+        .unwrap();
+    registry.close().unwrap();
+    let connection =
+        rusqlite::Connection::open(root.join(id.to_string()).join("workspace.sqlite")).unwrap();
+    let sequences = connection
+        .prepare("SELECT sequence FROM session_events WHERE session_id = ?1 ORDER BY sequence")
+        .unwrap()
+        .query_map([session.id.to_string()], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(sequences, (1..=12).collect::<Vec<_>>());
+    drop(connection);
     fs::remove_dir_all(root).unwrap();
 }
