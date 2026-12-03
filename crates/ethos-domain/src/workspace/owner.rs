@@ -4,7 +4,7 @@ use super::{
     WorkspaceId, WorkspaceManifest,
     agent::{AgentDefinition, AgentId, AgentInput, AgentListing},
     database::WorkspaceDatabase,
-    project::{ProjectId, ProjectManifest},
+    project::{ProjectId, ProjectListing, ProjectManifest},
     revision::{self, FileRevision},
 };
 use ethos_core::{Error, ErrorCode, home::validate_private_path};
@@ -202,8 +202,8 @@ impl WorkspaceOwner {
         )
     }
 
-    /// Lists visible projects in stable ID order.
-    pub fn projects(&self) -> Result<Vec<ProjectManifest>, Error> {
+    /// Lists valid visible projects in stable ID order and reports damaged entries.
+    pub fn projects(&self) -> Result<ProjectListing, Error> {
         ProjectManifest::list(&self.path.join(PROJECTS), self.manifest.id)
     }
 

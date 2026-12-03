@@ -54,6 +54,25 @@ pub struct ProjectManifest {
     pub revision: FileRevision,
 }
 
+/// A project entry that could not be exposed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectIssue {
+    Invalid {
+        id: Option<ProjectId>,
+        code: ErrorCode,
+    },
+    InterruptedCreation {
+        id: Option<ProjectId>,
+    },
+}
+
+/// Valid visible projects and issues in one workspace.
+#[derive(Debug)]
+pub struct ProjectListing {
+    pub items: Vec<ProjectManifest>,
+    pub issues: Vec<ProjectIssue>,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawProjectManifest {
@@ -186,25 +205,53 @@ impl ProjectManifest {
     pub(super) fn list(
         projects_directory: &Path,
         workspace_id: WorkspaceId,
-    ) -> Result<Vec<Self>, Error> {
+    ) -> Result<ProjectListing, Error> {
         validate_private_path(projects_directory, false)?;
-        let mut projects = Vec::new();
+        let mut listing = ProjectListing {
+            items: Vec::new(),
+            issues: Vec::new(),
+        };
         for entry in fs::read_dir(projects_directory).map_err(io_error)? {
             let entry = entry.map_err(io_error)?;
             let name = entry.file_name();
-            let name = name.to_str().ok_or_else(|| {
-                Error::new(ErrorCode::InvalidConfig, "invalid project directory name")
-            })?;
-            if name == "default" || name.starts_with(".creating-") {
+            let Some(name) = name.to_str() else {
+                listing.issues.push(ProjectIssue::Invalid {
+                    id: None,
+                    code: ErrorCode::InvalidConfig,
+                });
+                continue;
+            };
+            if name == "default" {
                 continue;
             }
-            let id: ProjectId = name.parse().map_err(|_| {
-                Error::new(ErrorCode::InvalidConfig, "invalid project directory name")
-            })?;
-            projects.push(Self::read(&entry.path(), id, workspace_id)?);
+            if let Some(suffix) = name.strip_prefix(".creating-") {
+                listing.issues.push(ProjectIssue::InterruptedCreation {
+                    id: suffix
+                        .parse::<ProjectId>()
+                        .ok()
+                        .filter(|id| *id != ProjectId::Default),
+                });
+                continue;
+            }
+            match name.parse::<ProjectId>() {
+                Ok(id) => match Self::read(&entry.path(), id, workspace_id) {
+                    Ok(project) => listing.items.push(project),
+                    Err(error) => listing.issues.push(ProjectIssue::Invalid {
+                        id: Some(id),
+                        code: error.code,
+                    }),
+                },
+                Err(_) => listing.issues.push(ProjectIssue::Invalid {
+                    id: None,
+                    code: ErrorCode::InvalidConfig,
+                }),
+            }
         }
-        projects.sort_by_key(|project| project.id);
-        Ok(projects)
+        listing.items.sort_by_key(|project| project.id);
+        listing.issues.sort_by_key(|issue| match issue {
+            ProjectIssue::Invalid { id, .. } | ProjectIssue::InterruptedCreation { id } => *id,
+        });
+        Ok(listing)
     }
 }
 

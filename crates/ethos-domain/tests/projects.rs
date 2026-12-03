@@ -1,5 +1,9 @@
 use ethos_core::ErrorCode;
-use ethos_domain::workspace::{WorkspaceId, owner::WorkspaceOwner, project::ProjectId};
+use ethos_domain::workspace::{
+    WorkspaceId,
+    owner::WorkspaceOwner,
+    project::{ProjectId, ProjectIssue},
+};
 use std::{
     fs,
     os::unix::fs::{DirBuilderExt, symlink},
@@ -20,7 +24,7 @@ fn projects_are_owned_by_their_workspace_and_default_is_hidden() {
     let project = first.create_project("Research").unwrap();
     assert_eq!(project.workspace_id, first.manifest().id);
     assert_eq!(
-        first.projects().unwrap().as_slice(),
+        first.projects().unwrap().items.as_slice(),
         std::slice::from_ref(&project)
     );
     assert_eq!(first.project(ProjectId::Default).unwrap().name, "Default");
@@ -29,7 +33,42 @@ fn projects_are_owned_by_their_workspace_and_default_is_hidden() {
     first.close().unwrap();
     second.close().unwrap();
     let reopened = WorkspaceOwner::open(&root, project.workspace_id).unwrap();
-    assert_eq!(reopened.projects().unwrap(), [project]);
+    assert_eq!(reopened.projects().unwrap().items, [project]);
+    reopened.close().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn invalid_projects_and_interrupted_creations_are_reported_individually() {
+    let root = root();
+    let mut owner = WorkspaceOwner::create(&root, "Research").unwrap();
+    let healthy = owner.create_project("Healthy").unwrap();
+    let damaged = owner.create_project("Damaged").unwrap();
+    let projects = root.join(owner.manifest().id.to_string()).join("projects");
+    fs::write(
+        projects.join(damaged.id.to_string()).join("project.toml"),
+        b"invalid",
+    )
+    .unwrap();
+    let interrupted_id = ProjectId::Visible(uuid::Uuid::new_v4());
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(projects.join(format!(".creating-{interrupted_id}")))
+        .unwrap();
+
+    let workspace_id = owner.manifest().id;
+    owner.close().unwrap();
+    let reopened = WorkspaceOwner::open(&root, workspace_id).unwrap();
+    let listing = reopened.projects().unwrap();
+    assert_eq!(listing.items, [healthy]);
+    assert!(listing.issues.contains(&ProjectIssue::Invalid {
+        id: Some(damaged.id),
+        code: ErrorCode::InvalidConfig,
+    }));
+    assert!(listing.issues.contains(&ProjectIssue::InterruptedCreation {
+        id: Some(interrupted_id),
+    }));
+    assert_eq!(listing.issues.len(), 2);
     reopened.close().unwrap();
     fs::remove_dir_all(root).unwrap();
 }
