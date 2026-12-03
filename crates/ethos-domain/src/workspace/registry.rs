@@ -8,6 +8,7 @@ use ethos_core::{Error, ErrorCode, home::validate_private_path};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 /// A workspace that could not be exposed, without a filesystem path in status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,8 +19,47 @@ pub struct WorkspaceIssue {
 
 /// Workspaces held by this instance and failures isolated during discovery.
 pub struct WorkspaceRegistry {
-    owners: BTreeMap<WorkspaceId, WorkspaceOwner>,
+    owners: BTreeMap<WorkspaceId, Arc<WorkspaceCell>>,
     issues: Vec<WorkspaceIssue>,
+}
+
+/// Independent owner access; closing removes the owner before releasing its lock.
+pub struct WorkspaceCell(Mutex<Option<WorkspaceOwner>>);
+
+impl WorkspaceCell {
+    fn new(owner: WorkspaceOwner) -> Self {
+        Self(Mutex::new(Some(owner)))
+    }
+
+    /// Runs one synchronous domain operation while holding only this workspace.
+    pub fn with_owner<T>(
+        &self,
+        operation: impl FnOnce(&mut WorkspaceOwner) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut guard = self.0.lock().map_err(|_| {
+            Error::new(
+                ErrorCode::CriticalFailure,
+                "workspace owner lock is poisoned",
+            )
+        })?;
+        let owner = guard
+            .as_mut()
+            .ok_or_else(|| Error::new(ErrorCode::Unavailable, "workspace is closed"))?;
+        operation(owner)
+    }
+
+    fn close(&self) -> Result<(), Error> {
+        let mut guard = self.0.lock().map_err(|_| {
+            Error::new(
+                ErrorCode::CriticalFailure,
+                "workspace owner lock is poisoned",
+            )
+        })?;
+        if let Some(owner) = guard.take() {
+            owner.close()?;
+        }
+        Ok(())
+    }
 }
 
 impl WorkspaceRegistry {
@@ -67,7 +107,7 @@ impl WorkspaceRegistry {
                             tracing::warn!(workspace_id = %id, error = %error, "could not clear workspace marker");
                         }
                     }
-                    owners.insert(id, owner);
+                    owners.insert(id, Arc::new(WorkspaceCell::new(owner)));
                 }
                 Err(error) => {
                     tracing::warn!(workspace_id = %id, error = %error, "isolated workspace");
@@ -82,8 +122,8 @@ impl WorkspaceRegistry {
     }
 
     /// Returns one workspace only when it passed all startup checks.
-    pub fn get(&self, id: WorkspaceId) -> Option<&WorkspaceOwner> {
-        self.owners.get(&id)
+    pub fn get(&self, id: WorkspaceId) -> Option<Arc<WorkspaceCell>> {
+        self.owners.get(&id).cloned()
     }
 
     /// Lists owned workspace IDs in stable order.
@@ -99,8 +139,8 @@ impl WorkspaceRegistry {
     /// Closes every workspace database before releasing its lock.
     pub fn close(self) -> Result<(), Error> {
         let mut first_error = None;
-        for (_, owner) in self.owners {
-            if let Err(error) = owner.close() {
+        for (_, cell) in self.owners {
+            if let Err(error) = cell.close() {
                 first_error.get_or_insert(error);
             }
         }
@@ -140,6 +180,8 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     fn root() -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -273,6 +315,53 @@ mod tests {
             code: ErrorCode::InvalidConfig,
         }));
         registry.close().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workspaces_lock_independently_and_close_retained_cells() {
+        let root = root();
+        let first = WorkspaceOwner::create(&root, "First").unwrap();
+        let first_id = first.manifest().id;
+        first.close().unwrap();
+        let second = WorkspaceOwner::create(&root, "Second").unwrap();
+        let second_id = second.manifest().id;
+        second.close().unwrap();
+        let registry = WorkspaceRegistry::discover(&root).unwrap();
+        let first = registry.get(first_id).unwrap();
+        let second = registry.get(second_id).unwrap();
+        let (held_sender, held_receiver) = mpsc::channel();
+        let (release_sender, release_receiver) = mpsc::channel();
+        let first_thread = std::thread::spawn(move || {
+            first
+                .with_owner(|_| {
+                    held_sender.send(()).unwrap();
+                    release_receiver.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        held_receiver.recv().unwrap();
+        let (done_sender, done_receiver) = mpsc::channel();
+        let second_for_thread = Arc::clone(&second);
+        let second_thread = std::thread::spawn(move || {
+            second_for_thread
+                .with_owner(|owner| {
+                    done_sender.send(owner.manifest().id).unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        let completed = done_receiver.recv_timeout(Duration::from_secs(1));
+        release_sender.send(()).unwrap();
+        first_thread.join().unwrap();
+        second_thread.join().unwrap();
+        assert_eq!(completed.unwrap(), second_id);
+        registry.close().unwrap();
+        assert_eq!(
+            second.with_owner(|_| Ok(())).unwrap_err().code,
+            ErrorCode::Unavailable
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

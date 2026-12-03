@@ -121,7 +121,14 @@ fn clean_workspace_copy_keeps_id_and_data_in_another_instance() {
 
     let registry = WorkspaceRegistry::discover(&destination_root).unwrap();
     assert_eq!(registry.ids().collect::<Vec<_>>(), vec![id]);
-    assert_eq!(registry.get(id).unwrap().manifest().name, "Portable");
+    assert_eq!(
+        registry
+            .get(id)
+            .unwrap()
+            .with_owner(|owner| Ok(owner.manifest().name.clone()))
+            .unwrap(),
+        "Portable"
+    );
     assert_eq!(
         fs::read(
             destination_root
