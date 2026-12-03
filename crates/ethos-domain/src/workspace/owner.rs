@@ -1,12 +1,19 @@
 //! Physical workspace ownership and validation under one held file lock.
 
-use super::{WorkspaceId, WorkspaceManifest, database::WorkspaceDatabase};
+use super::{
+    WorkspaceId, WorkspaceManifest,
+    agent::{AgentDefinition, AgentId, AgentInput, AgentListing},
+    database::WorkspaceDatabase,
+    project::{ProjectId, ProjectListing, ProjectManifest},
+    revision::{self, FileRevision},
+};
 use ethos_core::{Error, ErrorCode, home::validate_private_path};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 const LOCK: &str = "workspace.lock";
 const MANIFEST: &str = "workspace.toml";
@@ -24,6 +31,8 @@ pub(super) const TEMP_MAGIC: &[u8] = b"ethos-workspace-create-v1\n";
 pub struct WorkspaceOwner {
     manifest: WorkspaceManifest,
     database: WorkspaceDatabase,
+    path: PathBuf,
+    mutation_lock: Mutex<()>,
     _lock: File,
 }
 
@@ -89,6 +98,8 @@ impl WorkspaceOwner {
         Ok(Self {
             manifest,
             database,
+            path: published,
+            mutation_lock: Mutex::new(()),
             _lock: lock,
         })
     }
@@ -118,8 +129,10 @@ impl WorkspaceOwner {
         })?;
         let manifest_path = path.join(MANIFEST);
         validate_private_path(&manifest_path, true)?;
-        let manifest =
-            WorkspaceManifest::parse(&fs::read_to_string(&manifest_path).map_err(io_error)?, id)?;
+        let manifest_bytes = revision::read_definition_file(&manifest_path)?;
+        let manifest_toml = std::str::from_utf8(&manifest_bytes)
+            .map_err(|_| Error::new(ErrorCode::InvalidConfig, "workspace.toml is not UTF-8"))?;
+        let manifest = WorkspaceManifest::parse(manifest_toml, id)?;
         let agents = path.join(AGENTS);
         validate_private_path(&agents, false)?;
         let projects = path.join(PROJECTS);
@@ -128,12 +141,15 @@ impl WorkspaceOwner {
         validate_private_path(&default, false)?;
         validate_private_path(&default.join(PROJECT_MANIFEST), true)?;
         validate_private_path(&default.join(FILES), false)?;
+        ProjectManifest::read(&default, ProjectId::Default, id)?;
         let database_path = path.join(DATABASE);
         validate_private_path(&database_path, true)?;
         let database = WorkspaceDatabase::open(&database_path, id)?;
         Ok(Self {
             manifest,
             database,
+            path,
+            mutation_lock: Mutex::new(()),
             _lock: lock,
         })
     }
@@ -141,6 +157,104 @@ impl WorkspaceOwner {
     /// Returns the verified, portable workspace metadata.
     pub fn manifest(&self) -> &WorkspaceManifest {
         &self.manifest
+    }
+
+    /// Reads the current workspace manifest, including human edits made since startup.
+    pub fn current_manifest(&self) -> Result<WorkspaceManifest, Error> {
+        let manifest_path = self.path.join(MANIFEST);
+        let bytes = revision::read_definition_file(&manifest_path)?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| Error::new(ErrorCode::InvalidConfig, "workspace.toml is not UTF-8"))?;
+        WorkspaceManifest::parse(text, self.manifest.id)
+    }
+
+    /// Renames this workspace if its manifest still has the expected revision.
+    pub fn rename_workspace(
+        &mut self,
+        expected_revision: FileRevision,
+        new_name: &str,
+    ) -> Result<WorkspaceManifest, Error> {
+        let _mutation = self.mutation_lock.lock().unwrap();
+        self.current_manifest()?;
+        let mut renamed = WorkspaceManifest::new(self.manifest.id, new_name)?;
+        let manifest_toml = renamed.to_toml()?;
+        renamed.revision = revision::replace_definition_file(
+            &self.path.join(MANIFEST),
+            expected_revision,
+            manifest_toml.as_bytes(),
+        )?;
+        self.manifest = renamed.clone();
+        Ok(renamed)
+    }
+
+    /// Creates a visible project inside this workspace.
+    pub fn create_project(&mut self, name: &str) -> Result<ProjectManifest, Error> {
+        let _mutation = self.mutation_lock.lock().unwrap();
+        ProjectManifest::create(&self.path.join(PROJECTS), self.manifest.id, name)
+    }
+
+    /// Reads a project by its validated ID, including the hidden default.
+    pub fn project(&self, id: ProjectId) -> Result<ProjectManifest, Error> {
+        ProjectManifest::read(
+            &self.path.join(PROJECTS).join(id.to_string()),
+            id,
+            self.manifest.id,
+        )
+    }
+
+    /// Lists valid visible projects in stable ID order and reports damaged entries.
+    pub fn projects(&self) -> Result<ProjectListing, Error> {
+        ProjectManifest::list(&self.path.join(PROJECTS), self.manifest.id)
+    }
+
+    /// Renames a visible project only when its file still has the expected revision.
+    pub fn rename_project(
+        &mut self,
+        id: ProjectId,
+        expected_revision: FileRevision,
+        new_name: &str,
+    ) -> Result<ProjectManifest, Error> {
+        let _mutation = self.mutation_lock.lock().unwrap();
+        ProjectManifest::rename(
+            &self.path.join(PROJECTS),
+            self.manifest.id,
+            id,
+            expected_revision,
+            new_name,
+        )
+    }
+
+    /// Creates an agent definition owned by this workspace.
+    pub fn create_agent(&mut self, input: AgentInput) -> Result<AgentDefinition, Error> {
+        let _mutation = self.mutation_lock.lock().unwrap();
+        AgentDefinition::create(&self.path.join(AGENTS), self.manifest.id, input)
+    }
+
+    /// Reads one saved agent from this workspace.
+    pub fn agent(&self, id: AgentId) -> Result<AgentDefinition, Error> {
+        AgentDefinition::read(&self.path.join(AGENTS), self.manifest.id, id)
+    }
+
+    /// Lists valid agents and identifies invalid files without hiding valid ones.
+    pub fn agents(&self) -> Result<AgentListing, Error> {
+        AgentDefinition::list(&self.path.join(AGENTS), self.manifest.id)
+    }
+
+    /// Replaces an agent definition when its file revision still matches.
+    pub fn replace_agent(
+        &mut self,
+        id: AgentId,
+        expected_revision: FileRevision,
+        input: AgentInput,
+    ) -> Result<AgentDefinition, Error> {
+        let _mutation = self.mutation_lock.lock().unwrap();
+        AgentDefinition::replace(
+            &self.path.join(AGENTS),
+            self.manifest.id,
+            id,
+            expected_revision,
+            input,
+        )
     }
 
     /// Closes the database before releasing physical ownership.
@@ -156,14 +270,14 @@ fn io_error(error: std::io::Error) -> Error {
     Error::new(ErrorCode::InvalidConfig, format!("workspace: {error}"))
 }
 
-fn create_directory(path: &Path) -> Result<(), Error> {
+pub(super) fn create_directory(path: &Path) -> Result<(), Error> {
     fs::DirBuilder::new()
         .mode(0o700)
         .create(path)
         .map_err(io_error)
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<File, Error> {
+pub(super) fn write_private(path: &Path, bytes: &[u8]) -> Result<File, Error> {
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -182,7 +296,7 @@ pub(super) fn sync_directory(path: &Path) -> Result<(), Error> {
         .map_err(io_error)
 }
 
-fn rename_no_replace(from: &Path, to: &Path) -> Result<(), Error> {
+pub(super) fn rename_no_replace(from: &Path, to: &Path) -> Result<(), Error> {
     let from = std::ffi::CString::new(from.as_os_str().as_bytes()).map_err(|_| {
         Error::new(
             ErrorCode::InvalidRequest,

@@ -1,10 +1,14 @@
 //! Workspace identity, independent of its current instance home.
 
+pub mod agent;
 pub mod database;
 pub mod owner;
+pub mod project;
 pub mod registry;
+pub mod revision;
 
 use ethos_core::{Error, ErrorCode};
+use revision::FileRevision;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use uuid::Uuid;
@@ -55,6 +59,7 @@ impl std::error::Error for InvalidWorkspaceId {}
 pub struct WorkspaceManifest {
     pub id: WorkspaceId,
     pub name: String,
+    pub revision: FileRevision,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -74,20 +79,17 @@ impl WorkspaceManifest {
                 "workspace name must not be empty",
             ));
         }
+        let revision = FileRevision::of(encode_manifest(id, name)?.as_bytes());
         Ok(Self {
             id,
             name: name.to_owned(),
+            revision,
         })
     }
 
     /// Encodes the strict on-disk form.
     pub fn to_toml(&self) -> Result<String, Error> {
-        toml::to_string(&RawWorkspaceManifest {
-            schema_version: 1,
-            id: self.id.to_string(),
-            name: self.name.clone(),
-        })
-        .map_err(|error| Error::new(ErrorCode::CriticalFailure, error.to_string()))
+        encode_manifest(self.id, &self.name)
     }
 
     /// Reads a strict manifest and verifies its ID matches the directory name.
@@ -115,8 +117,21 @@ impl WorkspaceManifest {
                 "workspace.toml name must not be empty",
             ));
         }
-        Ok(Self { id, name: raw.name })
+        Ok(Self {
+            id,
+            name: raw.name,
+            revision: FileRevision::of(text.as_bytes()),
+        })
     }
+}
+
+fn encode_manifest(id: WorkspaceId, name: &str) -> Result<String, Error> {
+    toml::to_string(&RawWorkspaceManifest {
+        schema_version: 1,
+        id: id.to_string(),
+        name: name.to_owned(),
+    })
+    .map_err(|error| Error::new(ErrorCode::CriticalFailure, error.to_string()))
 }
 
 #[cfg(test)]
@@ -146,7 +161,8 @@ mod tests {
             WorkspaceManifest::parse(&text, id).unwrap(),
             WorkspaceManifest {
                 id,
-                name: "Research".into()
+                name: "Research".into(),
+                revision: FileRevision::of(text.as_bytes()),
             }
         );
         for invalid in [
