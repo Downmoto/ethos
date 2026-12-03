@@ -1,3 +1,4 @@
+use ethos_core::ErrorCode;
 use ethos_domain::workspace::{WorkspaceId, owner::WorkspaceOwner, project::ProjectId};
 use std::{
     fs,
@@ -85,5 +86,58 @@ fn rejects_a_modified_default_project_on_discovery() {
     )
     .unwrap();
     assert!(WorkspaceOwner::open(&root, id).is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn rename_checks_revisions_and_preserves_a_complete_manifest() {
+    let root = root();
+    let mut owner = WorkspaceOwner::create(&root, "First").unwrap();
+    let project = owner.create_project("Original").unwrap();
+    let first_reader = owner.project(project.id).unwrap();
+    let second_reader = owner.project(project.id).unwrap();
+    let renamed = owner
+        .rename_project(project.id, first_reader.revision, "Updated")
+        .unwrap();
+    assert_ne!(renamed.revision, first_reader.revision);
+    assert_eq!(
+        owner
+            .rename_project(project.id, second_reader.revision, "Stale")
+            .unwrap_err()
+            .code,
+        ErrorCode::StaleRevision
+    );
+    assert_eq!(owner.project(project.id).unwrap().name, "Updated");
+    assert_eq!(
+        owner
+            .rename_project(
+                ProjectId::Default,
+                owner.project(ProjectId::Default).unwrap().revision,
+                "Changed"
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidRequest
+    );
+
+    let directory = root
+        .join(owner.manifest().id.to_string())
+        .join("projects")
+        .join(project.id.to_string());
+    let manifest = directory.join("project.toml");
+    let human_edit = fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("Updated", "Human edit");
+    fs::write(&manifest, human_edit).unwrap();
+    assert_eq!(
+        owner
+            .rename_project(project.id, renamed.revision, "Overwrite")
+            .unwrap_err()
+            .code,
+        ErrorCode::StaleRevision
+    );
+    fs::write(directory.join(".replacing-interrupted"), b"incomplete").unwrap();
+    assert_eq!(owner.project(project.id).unwrap().name, "Human edit");
+    owner.close().unwrap();
     fs::remove_dir_all(root).unwrap();
 }

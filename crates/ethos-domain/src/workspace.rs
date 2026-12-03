@@ -4,6 +4,7 @@ pub mod database;
 pub mod owner;
 pub mod project;
 pub mod registry;
+pub mod revision;
 
 use ethos_core::{Error, ErrorCode};
 use serde::{Deserialize, Serialize};

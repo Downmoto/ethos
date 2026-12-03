@@ -233,6 +233,7 @@ dependencies = [
  "libc",
  "rusqlite",
  "serde",
+ "sha2",
  "toml",
  "tracing",
  "uuid",

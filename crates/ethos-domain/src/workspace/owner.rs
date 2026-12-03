@@ -4,6 +4,7 @@ use super::{
     WorkspaceId, WorkspaceManifest,
     database::WorkspaceDatabase,
     project::{ProjectId, ProjectManifest},
+    revision::FileRevision,
 };
 use ethos_core::{Error, ErrorCode, home::validate_private_path};
 use std::fs::{self, File, OpenOptions};
@@ -168,6 +169,22 @@ impl WorkspaceOwner {
     /// Lists visible projects in stable ID order.
     pub fn projects(&self) -> Result<Vec<ProjectManifest>, Error> {
         ProjectManifest::list(&self.path.join(PROJECTS), self.manifest.id)
+    }
+
+    /// Renames a visible project only when its file still has the expected revision.
+    pub fn rename_project(
+        &mut self,
+        id: ProjectId,
+        expected_revision: FileRevision,
+        new_name: &str,
+    ) -> Result<ProjectManifest, Error> {
+        ProjectManifest::rename(
+            &self.path.join(PROJECTS),
+            self.manifest.id,
+            id,
+            expected_revision,
+            new_name,
+        )
     }
 
     /// Closes the database before releasing physical ownership.

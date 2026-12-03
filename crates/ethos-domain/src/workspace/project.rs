@@ -3,6 +3,7 @@
 use super::{
     WorkspaceId,
     owner::{create_directory, rename_no_replace, sync_directory, write_private},
+    revision::{self, FileRevision},
 };
 use ethos_core::{Error, ErrorCode, home::validate_private_path};
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,7 @@ pub struct ProjectManifest {
     pub workspace_id: WorkspaceId,
     pub id: ProjectId,
     pub name: String,
+    pub revision: FileRevision,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -79,29 +81,32 @@ impl ProjectManifest {
             workspace_id,
             id,
             name: raw.name,
+            revision: FileRevision::of(text.as_bytes()),
         })
     }
 
     /// Reads an existing project without following a symlink or creating files.
     pub(super) fn read(
-        path: &Path,
+        project_directory: &Path,
         id: ProjectId,
         workspace_id: WorkspaceId,
     ) -> Result<Self, Error> {
-        validate_private_path(path, false)?;
-        let manifest = path.join(MANIFEST);
-        validate_private_path(&manifest, true)?;
-        validate_private_path(&path.join(FILES), false)?;
-        let text = fs::read_to_string(manifest).map_err(io_error)?;
-        Self::parse(&text, workspace_id, id)
+        validate_private_path(project_directory, false)?;
+        let manifest_path = project_directory.join(MANIFEST);
+        validate_private_path(&manifest_path, true)?;
+        validate_private_path(&project_directory.join(FILES), false)?;
+        let manifest_bytes = revision::read_definition_file(&manifest_path)?;
+        let manifest_toml = String::from_utf8(manifest_bytes)
+            .map_err(|_| Error::new(ErrorCode::InvalidConfig, "project.toml is not UTF-8"))?;
+        Self::parse(&manifest_toml, workspace_id, id)
     }
 
     pub(super) fn create(
-        root: &Path,
+        projects_directory: &Path,
         workspace_id: WorkspaceId,
         name: &str,
     ) -> Result<Self, Error> {
-        validate_private_path(root, false)?;
+        validate_private_path(projects_directory, false)?;
         if name.trim().is_empty() {
             return Err(Error::new(
                 ErrorCode::InvalidRequest,
@@ -109,32 +114,82 @@ impl ProjectManifest {
             ));
         }
         let id = ProjectId::Visible(Uuid::new_v4());
+        let temporary_directory = projects_directory.join(format!(".creating-{id}"));
+        create_directory(&temporary_directory)?;
+        let manifest_toml = toml::to_string(&RawProjectManifest {
+            schema_version: 1,
+            id: id.to_string(),
+            name: name.to_owned(),
+        })
+        .map_err(|error| Error::new(ErrorCode::CriticalFailure, error.to_string()))?;
         let project = Self {
             workspace_id,
             id,
             name: name.to_owned(),
+            revision: FileRevision::of(manifest_toml.as_bytes()),
         };
-        let temporary = root.join(format!(".creating-{id}"));
-        create_directory(&temporary)?;
-        let text = toml::to_string(&RawProjectManifest {
-            schema_version: 1,
-            id: id.to_string(),
-            name: project.name.clone(),
-        })
-        .map_err(|error| Error::new(ErrorCode::CriticalFailure, error.to_string()))?;
-        write_private(&temporary.join(MANIFEST), text.as_bytes())?;
-        create_directory(&temporary.join(FILES))?;
-        sync_directory(&temporary.join(FILES))?;
-        sync_directory(&temporary)?;
-        rename_no_replace(&temporary, &root.join(id.to_string()))?;
-        sync_directory(root)?;
+        write_private(
+            &temporary_directory.join(MANIFEST),
+            manifest_toml.as_bytes(),
+        )?;
+        create_directory(&temporary_directory.join(FILES))?;
+        sync_directory(&temporary_directory.join(FILES))?;
+        sync_directory(&temporary_directory)?;
+        rename_no_replace(
+            &temporary_directory,
+            &projects_directory.join(id.to_string()),
+        )?;
+        sync_directory(projects_directory)?;
         Ok(project)
     }
 
-    pub(super) fn list(root: &Path, workspace_id: WorkspaceId) -> Result<Vec<Self>, Error> {
-        validate_private_path(root, false)?;
+    pub(super) fn rename(
+        projects_directory: &Path,
+        workspace_id: WorkspaceId,
+        id: ProjectId,
+        expected_revision: FileRevision,
+        new_name: &str,
+    ) -> Result<Self, Error> {
+        if id == ProjectId::Default {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "default project cannot be renamed",
+            ));
+        }
+        if new_name.trim().is_empty() {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "project name must not be empty",
+            ));
+        }
+        let project_directory = projects_directory.join(id.to_string());
+        Self::read(&project_directory, id, workspace_id)?;
+        let manifest_toml = toml::to_string(&RawProjectManifest {
+            schema_version: 1,
+            id: id.to_string(),
+            name: new_name.to_owned(),
+        })
+        .map_err(|error| Error::new(ErrorCode::CriticalFailure, error.to_string()))?;
+        let revision = revision::replace_definition_file(
+            &project_directory.join(MANIFEST),
+            expected_revision,
+            manifest_toml.as_bytes(),
+        )?;
+        Ok(Self {
+            workspace_id,
+            id,
+            name: new_name.to_owned(),
+            revision,
+        })
+    }
+
+    pub(super) fn list(
+        projects_directory: &Path,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<Self>, Error> {
+        validate_private_path(projects_directory, false)?;
         let mut projects = Vec::new();
-        for entry in fs::read_dir(root).map_err(io_error)? {
+        for entry in fs::read_dir(projects_directory).map_err(io_error)? {
             let entry = entry.map_err(io_error)?;
             let name = entry.file_name();
             let name = name.to_str().ok_or_else(|| {
