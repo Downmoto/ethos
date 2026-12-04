@@ -205,10 +205,8 @@ dependencies = [
  "clap",
  "ethos-core",
  "ethos-domain",
- "getrandom",
  "serde",
  "serde_json",
- "sha2",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -218,9 +216,11 @@ dependencies = [
 name = "ethos-core"
 version = "0.1.0"
 dependencies = [
+ "getrandom",
  "libc",
  "rusqlite",
  "serde",
+ "sha2",
  "toml",
  "uuid",
 ]
