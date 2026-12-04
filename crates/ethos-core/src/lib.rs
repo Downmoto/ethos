@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     InvalidRequest,
+    NotFound,
+    WorkspaceOverloaded,
     StaleRevision,
     InvalidConfig,
     RestartRequired,
@@ -28,6 +30,8 @@ impl ErrorCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::InvalidRequest => "invalid_request",
+            Self::NotFound => "not_found",
+            Self::WorkspaceOverloaded => "workspace_overloaded",
             Self::StaleRevision => "stale_revision",
             Self::InvalidConfig => "invalid_config",
             Self::RestartRequired => "restart_required",

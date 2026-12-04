@@ -3,11 +3,14 @@
 use super::{
     WorkspaceId,
     owner::{TEMP_MAGIC, TEMP_MARKER, TEMP_PREFIX, WorkspaceOwner, sync_directory},
+    worker::WorkspaceCell,
 };
 use ethos_core::{Error, ErrorCode, home::validate_private_path};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
 
 /// A workspace that could not be exposed, without a filesystem path in status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,7 +21,7 @@ pub struct WorkspaceIssue {
 
 /// Workspaces held by this instance and failures isolated during discovery.
 pub struct WorkspaceRegistry {
-    owners: BTreeMap<WorkspaceId, WorkspaceOwner>,
+    owners: BTreeMap<WorkspaceId, Arc<WorkspaceCell>>,
     issues: Vec<WorkspaceIssue>,
 }
 
@@ -67,7 +70,7 @@ impl WorkspaceRegistry {
                             tracing::warn!(workspace_id = %id, error = %error, "could not clear workspace marker");
                         }
                     }
-                    owners.insert(id, owner);
+                    owners.insert(id, Arc::new(WorkspaceCell::new(owner)));
                 }
                 Err(error) => {
                     tracing::warn!(workspace_id = %id, error = %error, "isolated workspace");
@@ -82,8 +85,8 @@ impl WorkspaceRegistry {
     }
 
     /// Returns one workspace only when it passed all startup checks.
-    pub fn get(&self, id: WorkspaceId) -> Option<&WorkspaceOwner> {
-        self.owners.get(&id)
+    pub fn get(&self, id: WorkspaceId) -> Option<Arc<WorkspaceCell>> {
+        self.owners.get(&id).cloned()
     }
 
     /// Lists owned workspace IDs in stable order.
@@ -96,11 +99,22 @@ impl WorkspaceRegistry {
         &self.issues
     }
 
+    /// Stops new operations and waits for every accepted workspace operation.
+    pub fn drain(&self, deadline: Instant) -> Result<(), Error> {
+        for cell in self.owners.values() {
+            cell.close_admission();
+        }
+        for cell in self.owners.values() {
+            cell.drain(deadline)?;
+        }
+        Ok(())
+    }
+
     /// Closes every workspace database before releasing its lock.
     pub fn close(self) -> Result<(), Error> {
         let mut first_error = None;
-        for (_, owner) in self.owners {
-            if let Err(error) = owner.close() {
+        for (_, cell) in self.owners {
+            if let Err(error) = cell.close() {
                 first_error.get_or_insert(error);
             }
         }
@@ -140,6 +154,8 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     fn root() -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -273,6 +289,55 @@ mod tests {
             code: ErrorCode::InvalidConfig,
         }));
         registry.close().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workspaces_lock_independently_and_close_retained_cells() {
+        let root = root();
+        let first = WorkspaceOwner::create(&root, "First").unwrap();
+        let first_id = first.manifest().id;
+        first.close().unwrap();
+        let second = WorkspaceOwner::create(&root, "Second").unwrap();
+        let second_id = second.manifest().id;
+        second.close().unwrap();
+        let registry = WorkspaceRegistry::discover(&root).unwrap();
+        let first = registry.get(first_id).unwrap();
+        let second = registry.get(second_id).unwrap();
+        let (held_sender, held_receiver) = tokio::sync::oneshot::channel();
+        let (release_sender, release_receiver) = mpsc::channel();
+        let first_thread = tokio::spawn(async move {
+            first
+                .run(move |_| {
+                    held_sender.send(()).unwrap();
+                    release_receiver.recv().unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        held_receiver.await.unwrap();
+        let (done_sender, done_receiver) = tokio::sync::oneshot::channel();
+        let second_for_thread = Arc::clone(&second);
+        let second_thread = tokio::spawn(async move {
+            second_for_thread
+                .run(move |owner| {
+                    done_sender.send(owner.manifest().id).unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        let completed = tokio::time::timeout(Duration::from_secs(1), done_receiver).await;
+        release_sender.send(()).unwrap();
+        first_thread.await.unwrap();
+        second_thread.await.unwrap();
+        assert_eq!(completed.unwrap().unwrap(), second_id);
+        registry.close().unwrap();
+        assert_eq!(
+            second.run(|_| Ok(())).await.unwrap_err().code,
+            ErrorCode::Unavailable
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -6,6 +6,7 @@ use super::{
     database::WorkspaceDatabase,
     project::{ProjectId, ProjectListing, ProjectManifest},
     revision::{self, FileRevision},
+    session::{Session, SessionId},
 };
 use ethos_core::{Error, ErrorCode, home::validate_private_path};
 use std::fs::{self, File, OpenOptions};
@@ -13,7 +14,6 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 const LOCK: &str = "workspace.lock";
 const MANIFEST: &str = "workspace.toml";
@@ -32,7 +32,6 @@ pub struct WorkspaceOwner {
     manifest: WorkspaceManifest,
     database: WorkspaceDatabase,
     path: PathBuf,
-    mutation_lock: Mutex<()>,
     _lock: File,
 }
 
@@ -99,7 +98,6 @@ impl WorkspaceOwner {
             manifest,
             database,
             path: published,
-            mutation_lock: Mutex::new(()),
             _lock: lock,
         })
     }
@@ -149,7 +147,6 @@ impl WorkspaceOwner {
             manifest,
             database,
             path,
-            mutation_lock: Mutex::new(()),
             _lock: lock,
         })
     }
@@ -174,7 +171,6 @@ impl WorkspaceOwner {
         expected_revision: FileRevision,
         new_name: &str,
     ) -> Result<WorkspaceManifest, Error> {
-        let _mutation = self.mutation_lock.lock().unwrap();
         self.current_manifest()?;
         let mut renamed = WorkspaceManifest::new(self.manifest.id, new_name)?;
         let manifest_toml = renamed.to_toml()?;
@@ -189,7 +185,6 @@ impl WorkspaceOwner {
 
     /// Creates a visible project inside this workspace.
     pub fn create_project(&mut self, name: &str) -> Result<ProjectManifest, Error> {
-        let _mutation = self.mutation_lock.lock().unwrap();
         ProjectManifest::create(&self.path.join(PROJECTS), self.manifest.id, name)
     }
 
@@ -214,7 +209,6 @@ impl WorkspaceOwner {
         expected_revision: FileRevision,
         new_name: &str,
     ) -> Result<ProjectManifest, Error> {
-        let _mutation = self.mutation_lock.lock().unwrap();
         ProjectManifest::rename(
             &self.path.join(PROJECTS),
             self.manifest.id,
@@ -226,7 +220,6 @@ impl WorkspaceOwner {
 
     /// Creates an agent definition owned by this workspace.
     pub fn create_agent(&mut self, input: AgentInput) -> Result<AgentDefinition, Error> {
-        let _mutation = self.mutation_lock.lock().unwrap();
         AgentDefinition::create(&self.path.join(AGENTS), self.manifest.id, input)
     }
 
@@ -247,7 +240,6 @@ impl WorkspaceOwner {
         expected_revision: FileRevision,
         input: AgentInput,
     ) -> Result<AgentDefinition, Error> {
-        let _mutation = self.mutation_lock.lock().unwrap();
         AgentDefinition::replace(
             &self.path.join(AGENTS),
             self.manifest.id,
@@ -255,6 +247,44 @@ impl WorkspaceOwner {
             expected_revision,
             input,
         )
+    }
+
+    /// Creates a session only after validating both file-backed references here.
+    pub fn create_session(
+        &mut self,
+        project_id: Option<ProjectId>,
+        agent_id: AgentId,
+    ) -> Result<Session, Error> {
+        let project_id = project_id.unwrap_or(ProjectId::Default);
+        self.project(project_id)?;
+        self.agent(agent_id)?;
+        self.database
+            .create_session(self.manifest.id, project_id, agent_id)
+    }
+
+    /// Lists sessions in this workspace, optionally for one existing project.
+    pub fn sessions(&self, project_id: Option<ProjectId>) -> Result<Vec<Session>, Error> {
+        if let Some(id) = project_id {
+            self.project(id)?;
+        }
+        self.database.list_sessions(self.manifest.id, project_id)
+    }
+
+    /// Reads session metadata from this workspace.
+    pub fn session(&self, id: SessionId) -> Result<Session, Error> {
+        self.database.get_session(self.manifest.id, id)
+    }
+
+    /// Adds an internal history row and advances the session revision together.
+    pub fn append_session_event(
+        &mut self,
+        id: SessionId,
+        expected_revision: i64,
+        kind: &str,
+        payload_json: &str,
+    ) -> Result<Session, Error> {
+        self.database
+            .append_event(self.manifest.id, id, expected_revision, kind, payload_json)
     }
 
     /// Closes the database before releasing physical ownership.

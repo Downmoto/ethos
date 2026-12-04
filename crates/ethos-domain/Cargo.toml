@@ -10,6 +10,7 @@ ethos-core = { path = "../ethos-core" }
 rusqlite = { version = "0.37", default-features = false, features = ["bundled"] }
 serde = { version = "1.0", default-features = false, features = ["derive", "std"] }
 sha2 = "0.11.2"
+tokio = { version = "1.47", default-features = false, features = ["rt-multi-thread", "sync", "macros", "time"] }
 toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
 libc = "0.2"
 tracing = "0.1"

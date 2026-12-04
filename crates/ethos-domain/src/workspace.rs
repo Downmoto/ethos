@@ -6,6 +6,8 @@ pub mod owner;
 pub mod project;
 pub mod registry;
 pub mod revision;
+pub mod session;
+pub mod worker;
 
 use ethos_core::{Error, ErrorCode};
 use revision::FileRevision;

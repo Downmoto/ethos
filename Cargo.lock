@@ -234,6 +234,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "sha2",
+ "tokio",
  "toml",
  "tracing",
  "uuid",
