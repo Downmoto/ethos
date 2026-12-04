@@ -111,6 +111,82 @@ pub fn inspect(path: &Path) -> Result<InstanceState, Error> {
     Ok(row)
 }
 
+/// Loads the optional active API credential hash after validating instance state.
+pub fn api_credential_hash(path: &Path) -> Result<Option<[u8; 32]>, Error> {
+    inspect(path)?;
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(db_error)?;
+    let stored: Option<Vec<u8>> = db
+        .query_row(
+            "SELECT token_hash FROM api_credential WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    stored
+        .map(|bytes| {
+            bytes.try_into().map_err(|_| {
+                Error::new(
+                    ErrorCode::InvalidConfig,
+                    "state.sqlite has an invalid API credential",
+                )
+            })
+        })
+        .transpose()
+}
+
+/// Inserts the first credential hash in one transaction, refusing a duplicate.
+pub fn create_api_credential(path: &Path, hash: &[u8; 32]) -> Result<(), Error> {
+    write_api_credential(path, hash, CredentialChange::Create)
+}
+
+/// Replaces the active credential hash in one transaction.
+pub fn rotate_api_credential(path: &Path, hash: &[u8; 32]) -> Result<(), Error> {
+    write_api_credential(path, hash, CredentialChange::Rotate)
+}
+
+enum CredentialChange {
+    Create,
+    Rotate,
+}
+
+fn write_api_credential(
+    path: &Path,
+    hash: &[u8; 32],
+    change: CredentialChange,
+) -> Result<(), Error> {
+    inspect(path)?;
+    let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(db_error)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db_error)?;
+    let changed = match change {
+        CredentialChange::Rotate => tx.execute(
+            "UPDATE api_credential SET token_hash = ?1 WHERE singleton = 1",
+            params![hash.as_slice()],
+        ),
+        CredentialChange::Create => tx.execute(
+            "INSERT OR IGNORE INTO api_credential (singleton, token_hash) VALUES (1, ?1)",
+            params![hash.as_slice()],
+        ),
+    }
+    .map_err(db_error)?;
+    if changed != 1 {
+        return Err(match change {
+            CredentialChange::Create => {
+                Error::new(ErrorCode::InvalidRequest, "API credential already exists")
+            }
+            CredentialChange::Rotate => Error::new(
+                ErrorCode::InvalidRequest,
+                "API credential has not been created",
+            ),
+        });
+    }
+    tx.commit().map_err(db_error)
+}
+
 fn schema_version(db: &Connection) -> Result<i64, Error> {
     db.pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(db_error)
