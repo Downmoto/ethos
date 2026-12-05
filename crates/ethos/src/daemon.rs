@@ -91,7 +91,11 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
     let credential = ActiveCredential::new(state::api_credential_hash(&owner.home.state_path())?);
     let mut control = Control::new(owner.home.control_path(), credential.clone());
     let (workspace, workspace_handle) = WorkspaceService::new(owner.home.workspaces_path());
-    let (api, api_handle) = ApiService::new(owner.config.config.api.listen, credential);
+    let (api, api_handle) = ApiService::new(
+        owner.config.config.api.listen,
+        credential,
+        workspace_handle.clone(),
+    );
     let services = Arc::new(Mutex::new(Registry::new(service_catalog::registered(
         control.clone(),
         workspace,

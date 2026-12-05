@@ -1,9 +1,13 @@
 //! Local HTTP listener and the authenticated health endpoint.
 
+use crate::workspace_service::WorkspaceHandle;
 use axum::{
     Json, Router,
-    extract::{Request, State},
-    http::{StatusCode, header::AUTHORIZATION},
+    extract::{Path, Request, State},
+    http::{
+        HeaderValue, StatusCode,
+        header::{AUTHORIZATION, ETAG},
+    },
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -14,6 +18,7 @@ use ethos_core::{
     lifecycle::{Service, ServiceSpec, StopOutcome},
     token::ActiveCredential,
 };
+use ethos_domain::workspace::WorkspaceId;
 use serde_json::json;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::sync::{Arc, Mutex, mpsc};
@@ -38,10 +43,21 @@ pub struct ApiHandle {
     shutdown: Arc<Notify>,
     finished: mpsc::Sender<bool>,
     credential: ActiveCredential,
+    workspaces: WorkspaceHandle,
+}
+
+#[derive(Clone)]
+struct ApiState {
+    health: Health,
+    workspaces: WorkspaceHandle,
 }
 
 impl ApiService {
-    pub fn new(address: SocketAddr, credential: ActiveCredential) -> (Self, ApiHandle) {
+    pub fn new(
+        address: SocketAddr,
+        credential: ActiveCredential,
+        workspaces: WorkspaceHandle,
+    ) -> (Self, ApiHandle) {
         let listener = Arc::new(Mutex::new(None));
         let started = Arc::new(Notify::new());
         let shutdown = Arc::new(Notify::new());
@@ -60,6 +76,7 @@ impl ApiService {
                 shutdown,
                 finished: sender,
                 credential,
+                workspaces,
             },
         )
     }
@@ -137,26 +154,75 @@ impl ApiHandle {
             .map_err(api_io)?;
         let listener = TcpListener::from_std(listener).map_err(api_io)?;
         let shutdown = Arc::clone(&self.shutdown);
-        axum::serve(listener, router(health, self.credential.clone()))
-            .with_graceful_shutdown(async move { shutdown.notified().await })
-            .await
-            .map_err(api_io)
+        axum::serve(
+            listener,
+            router(
+                ApiState {
+                    health,
+                    workspaces: self.workspaces.clone(),
+                },
+                self.credential.clone(),
+            ),
+        )
+        .with_graceful_shutdown(async move { shutdown.notified().await })
+        .await
+        .map_err(api_io)
     }
 }
 
-fn router(health: Health, credential: ActiveCredential) -> Router {
+fn router(state: ApiState, credential: ActiveCredential) -> Router {
     Router::new()
         .route("/v1/health", get(health_route))
+        .route("/v1/workspaces/{workspace_id}", get(workspace_route))
         .fallback(|| async { api_error(StatusCode::NOT_FOUND, "not_found") })
         .method_not_allowed_fallback(|| async {
             api_error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
         })
         .layer(middleware::from_fn_with_state(credential, authenticate))
-        .with_state(health)
+        .with_state(state)
 }
 
-async fn health_route(State(health): State<Health>) -> Json<serde_json::Value> {
-    Json(json!({"api_version": 1, "status": health.status()}))
+async fn health_route(State(state): State<ApiState>) -> Json<serde_json::Value> {
+    Json(json!({"api_version": 1, "status": state.health.status()}))
+}
+
+async fn workspace_route(
+    State(state): State<ApiState>,
+    Path(workspace_id): Path<String>,
+) -> Response {
+    let Ok(id) = workspace_id.parse::<WorkspaceId>() else {
+        return api_error(StatusCode::NOT_FOUND, "not_found");
+    };
+    let workspace = match state.workspaces.get(id) {
+        Ok(workspace) => workspace,
+        Err(error) => return workspace_error(error),
+    };
+    match workspace.run(|owner| owner.current_manifest()).await {
+        Ok(manifest) => {
+            let mut response =
+                Json(json!({"id": manifest.id.to_string(), "name": manifest.name})).into_response();
+            response.headers_mut().insert(
+                ETAG,
+                HeaderValue::from_str(&format!("\"{}\"", manifest.revision)).unwrap(),
+            );
+            response
+        }
+        Err(error) => workspace_error(error),
+    }
+}
+
+fn workspace_error(error: Error) -> Response {
+    match error.code {
+        ErrorCode::NotFound => api_error(StatusCode::NOT_FOUND, "not_found"),
+        ErrorCode::InvalidConfig | ErrorCode::DependencyUnavailable => {
+            api_error(StatusCode::SERVICE_UNAVAILABLE, "workspace_isolated")
+        }
+        ErrorCode::WorkspaceOverloaded => {
+            api_error(StatusCode::SERVICE_UNAVAILABLE, "workspace_overloaded")
+        }
+        ErrorCode::Unavailable => api_error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        _ => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
 }
 
 async fn authenticate(

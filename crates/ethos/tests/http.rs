@@ -1,3 +1,4 @@
+use ethos_domain::workspace::owner::WorkspaceOwner;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -13,11 +14,7 @@ fn home() -> std::path::PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!(
-        "eh-{}-{:06x}",
-        std::process::id(),
-        nonce % 0xffffff
-    ))
+    std::env::temp_dir().join(format!("eh-{}-{nonce:x}", std::process::id()))
 }
 
 fn invoke(home: &Path, args: &[&str]) -> Output {
@@ -56,12 +53,12 @@ fn wait_ready(home: &Path, owner: &mut Running) {
     }
 }
 
-fn request(
+fn response(
     port: u16,
     method: &str,
     path: &str,
     authorization: Option<&str>,
-) -> (u16, serde_json::Value) {
+) -> (u16, serde_json::Value, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -90,7 +87,96 @@ fn request(
         .unwrap()
         .parse()
         .unwrap();
-    (status, serde_json::from_str(body).unwrap())
+    (status, serde_json::from_str(body).unwrap(), head.to_owned())
+}
+
+fn request(
+    port: u16,
+    method: &str,
+    path: &str,
+    authorization: Option<&str>,
+) -> (u16, serde_json::Value) {
+    let (status, body, _) = response(port, method, path, authorization);
+    (status, body)
+}
+
+#[test]
+fn workspace_get_checks_identity_and_isolation() {
+    let path = home();
+    assert!(invoke(&path, &["init"]).status.success());
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let token = String::from_utf8(token.stdout).unwrap();
+    let authorization = format!("Bearer {}", token.trim());
+    let root = path.join("workspaces");
+    let good = WorkspaceOwner::create(&root, "Research").unwrap();
+    let good_id = good.manifest().id;
+    good.close().unwrap();
+    let bad = WorkspaceOwner::create(&root, "Damaged").unwrap();
+    let bad_id = bad.manifest().id;
+    bad.close().unwrap();
+    fs::write(
+        root.join(bad_id.to_string()).join("workspace.toml"),
+        "invalid",
+    )
+    .unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let (status, body, headers) = response(
+        port,
+        "GET",
+        &format!("/v1/workspaces/{good_id}"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(body["id"], good_id.to_string());
+    assert_eq!(body["name"], "Research");
+    let etag = headers
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("etag:"))
+        .unwrap()
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim();
+    assert_eq!(etag.len(), 66);
+    assert!(etag.starts_with('"') && etag.ends_with('"'));
+    assert!(etag[1..65].bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let (status, body) = get(
+        port,
+        &format!("/v1/workspaces/{bad_id}"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 503);
+    assert_eq!(body["error"]["code"], "workspace_isolated");
+    assert_eq!(
+        get(port, "/v1/workspaces/invalid", Some(&authorization)).0,
+        404
+    );
+    assert_eq!(
+        get(
+            port,
+            "/v1/workspaces/00000000-0000-0000-0000-000000000000",
+            Some(&authorization)
+        )
+        .0,
+        404
+    );
+    assert_eq!(get(port, &format!("/v1/workspaces/{good_id}"), None).0, 401);
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
 }
 
 fn get(port: u16, path: &str, authorization: Option<&str>) -> (u16, serde_json::Value) {

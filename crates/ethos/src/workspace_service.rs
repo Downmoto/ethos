@@ -5,6 +5,7 @@ use ethos_core::{
     lifecycle::{Service, ServiceCause, ServiceSpec, StopOutcome},
 };
 use ethos_domain::workspace::registry::WorkspaceRegistry;
+use ethos_domain::workspace::{WorkspaceId, worker::WorkspaceCell};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -16,6 +17,28 @@ pub const NAME: &str = "workspace_registry";
 pub struct WorkspaceHandle(Arc<Mutex<Option<WorkspaceRegistry>>>);
 
 impl WorkspaceHandle {
+    /// Resolves one owned workspace without exposing its filesystem path.
+    pub fn get(&self, id: WorkspaceId) -> Result<Arc<WorkspaceCell>, Error> {
+        let guard = self.0.lock().unwrap();
+        let registry = guard
+            .as_ref()
+            .ok_or_else(|| Error::new(ErrorCode::Unavailable, "workspace registry is closed"))?;
+        if let Some(workspace) = registry.get(id) {
+            return Ok(workspace);
+        }
+        if registry
+            .issues()
+            .iter()
+            .any(|issue| issue.resource_id == Some(id))
+        {
+            return Err(Error::new(
+                ErrorCode::DependencyUnavailable,
+                "workspace is isolated",
+            ));
+        }
+        Err(Error::new(ErrorCode::NotFound, "workspace was not found"))
+    }
+
     pub fn causes(&self) -> Vec<ServiceCause> {
         self.0
             .lock()
