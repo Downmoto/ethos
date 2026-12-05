@@ -19,7 +19,10 @@ use ethos_core::{
     token::ActiveCredential,
 };
 use ethos_domain::workspace::{
-    WorkspaceId, agent::AgentId, project::ProjectId, revision::FileRevision,
+    WorkspaceId,
+    agent::{AgentDefinition, AgentId},
+    project::ProjectId,
+    revision::FileRevision,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -192,6 +195,7 @@ fn router(state: ApiState, credential: ActiveCredential) -> Router {
             "/v1/workspaces/{workspace_id}/projects/{project_id}",
             get(project_route),
         )
+        .route("/v1/workspaces/{workspace_id}/agents", get(agents_route))
         .route(
             "/v1/workspaces/{workspace_id}/agents/{agent_id}",
             get(agent_route),
@@ -373,19 +377,62 @@ async fn agent_route(
         Err(error) => return workspace_error(error),
     };
     match workspace.run(move |owner| owner.agent(agent_id)).await {
-        Ok(agent) => file_response(
-            json!({
-                "id": agent.id.to_string(),
-                "workspace_id": agent.workspace_id.to_string(),
-                "name": agent.input.name,
-                "model": agent.input.model,
-                "options": agent.input.options,
-                "capabilities": agent.input.capabilities,
-            }),
-            agent.revision,
-        ),
+        Ok(agent) => file_response(agent_json(&agent), agent.revision),
         Err(error) => agent_error(error),
     }
+}
+
+async fn agents_route(
+    State(state): State<ApiState>,
+    Path(workspace_id): Path<String>,
+    query: Result<Query<PageQuery>, QueryRejection>,
+) -> Response {
+    let Ok(workspace_id) = workspace_id.parse::<WorkspaceId>() else {
+        return api_error(StatusCode::NOT_FOUND, "not_found");
+    };
+    let Ok(Query(query)) = query else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_query");
+    };
+    let cursor = match query.cursor {
+        Some(cursor) => match cursor.parse::<AgentId>() {
+            Ok(id) => Some(id),
+            Err(_) => return api_error(StatusCode::BAD_REQUEST, "invalid_cursor"),
+        },
+        None => None,
+    };
+    let workspace = match state.workspaces.get(workspace_id) {
+        Ok(workspace) => workspace,
+        Err(error) => return workspace_error(error),
+    };
+    let listing = match workspace.run(|owner| owner.agents()).await {
+        Ok(listing) => listing,
+        Err(error) => return agent_error(error),
+    };
+    let page: Vec<_> = listing
+        .items
+        .into_iter()
+        .filter(|agent| cursor.is_none_or(|cursor| agent.id > cursor))
+        .take(101)
+        .collect();
+    let has_more = page.len() > 100;
+    let items: Vec<_> = page.iter().take(100).map(agent_json).collect();
+    let next_cursor = if has_more {
+        items.last().and_then(|item| item["id"].as_str())
+    } else {
+        None
+    };
+    Json(json!({"items": items, "next_cursor": next_cursor})).into_response()
+}
+
+fn agent_json(agent: &AgentDefinition) -> serde_json::Value {
+    json!({
+        "id": agent.id.to_string(),
+        "workspace_id": agent.workspace_id.to_string(),
+        "name": agent.input.name,
+        "model": agent.input.model,
+        "options": agent.input.options,
+        "capabilities": agent.input.capabilities,
+    })
 }
 
 fn file_response(body: serde_json::Value, revision: FileRevision) -> Response {

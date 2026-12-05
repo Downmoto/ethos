@@ -1,4 +1,5 @@
 use ethos_domain::workspace::{
+    WorkspaceId,
     agent::{AgentInput, ModelReference},
     owner::WorkspaceOwner,
 };
@@ -7,17 +8,20 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[path = "support/network.rs"]
 mod network;
 
 fn home() -> std::path::PathBuf {
+    static NEXT_HOME: AtomicUsize = AtomicUsize::new(0);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!("eh-{}-{nonce:x}", std::process::id()))
+    let sequence = NEXT_HOME.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("eh-{}-{nonce:x}-{sequence:x}", std::process::id()))
 }
 
 fn invoke(home: &Path, args: &[&str]) -> Output {
@@ -516,6 +520,95 @@ fn agent_get_is_scoped_to_its_workspace() {
     let (status, body) = get(port, &route, Some(&authorization));
     assert_eq!(status, 503);
     assert_eq!(body["error"]["code"], "agent_unavailable");
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn agent_list_pages_valid_definitions() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let mut workspace = WorkspaceOwner::create(&path.join("workspaces"), "Research").unwrap();
+    let workspace_id = workspace.manifest().id;
+    for index in 0..101 {
+        workspace
+            .create_agent(AgentInput {
+                name: format!("Assistant {index}"),
+                model: ModelReference {
+                    provider: "example".into(),
+                    name: "model".into(),
+                },
+                options: Default::default(),
+                capabilities: Vec::new(),
+            })
+            .unwrap();
+    }
+    workspace.close().unwrap();
+    fs::write(
+        path.join("workspaces")
+            .join(workspace_id.to_string())
+            .join("agents")
+            .join(format!("{}.toml", WorkspaceId::generate())),
+        "invalid",
+    )
+    .unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let route = format!("/v1/workspaces/{workspace_id}/agents");
+    assert_eq!(get(port, &route, None).0, 401);
+    let (status, first) = get(port, &route, Some(&authorization));
+    assert_eq!(status, 200);
+    let items = first["items"].as_array().unwrap();
+    assert_eq!(items.len(), 100);
+    assert!(
+        items
+            .iter()
+            .all(|item| item["workspace_id"] == workspace_id.to_string())
+    );
+    assert!(
+        items
+            .iter()
+            .all(|item| item["model"]["provider"] == "example")
+    );
+    let cursor = first["next_cursor"].as_str().unwrap();
+    assert_eq!(cursor, items[99]["id"]);
+    let (status, second) = get(
+        port,
+        &format!("{route}?cursor={cursor}"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(second["items"].as_array().unwrap().len(), 1);
+    assert!(second["items"][0]["id"].as_str().unwrap() > cursor);
+    assert_eq!(second["next_cursor"], serde_json::Value::Null);
+    assert_eq!(
+        get(
+            port,
+            &format!("{route}?cursor=invalid"),
+            Some(&authorization)
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        get(port, &format!("{route}?extra=1"), Some(&authorization)).0,
+        400
+    );
     assert!(invoke(&path, &["stop"]).status.success());
     assert!(owner.0.wait().unwrap().success());
     fs::remove_dir_all(path).unwrap();
