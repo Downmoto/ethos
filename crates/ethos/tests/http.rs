@@ -66,6 +66,11 @@ fn wait_ready(home: &Path, owner: &mut Running) {
                 .unwrap();
             panic!("owner exited early: {status}: {stderr}");
         }
+        if !home.join("run/control.sock").exists() {
+            assert!(Instant::now() < deadline, "owner did not become ready");
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
         let status = invoke(home, &["status", "--json"]);
         if status.status.success() {
             let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
@@ -711,6 +716,144 @@ fn session_get_exposes_project_selection_and_revision() {
         .0,
         404
     );
+    let list_route = format!("/v1/workspaces/{workspace_id}/sessions");
+    let (status, all) = get(port, &list_route, Some(&authorization));
+    assert_eq!(status, 200);
+    assert_eq!(all["items"].as_array().unwrap().len(), 2);
+    let (status, defaults) = get(
+        port,
+        &format!("{list_route}?project_id=default"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(defaults["items"].as_array().unwrap().len(), 1);
+    assert_eq!(defaults["items"][0]["id"], default_session.id.to_string());
+    let (status, selected) = get(
+        port,
+        &format!("{list_route}?project_id={project_id}"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(selected["items"].as_array().unwrap().len(), 1);
+    assert_eq!(selected["items"][0]["id"], project_session.id.to_string());
+    assert_eq!(get(port, &list_route, None).0, 401);
+    assert_eq!(
+        get(
+            port,
+            &format!("{list_route}?cursor=invalid"),
+            Some(&authorization)
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        get(
+            port,
+            &format!("{list_route}?project_id=invalid"),
+            Some(&authorization)
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        get(port, &format!("{list_route}?extra=1"), Some(&authorization)).0,
+        400
+    );
+    assert_eq!(
+        get(
+            port,
+            &format!("/v1/workspaces/{second_id}/sessions?project_id={project_id}"),
+            Some(&authorization)
+        )
+        .0,
+        404
+    );
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn session_list_pages_over_one_hundred_rows() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let mut workspace = WorkspaceOwner::create(&path.join("workspaces"), "Research").unwrap();
+    let workspace_id = workspace.manifest().id;
+    let agent_id = workspace
+        .create_agent(AgentInput {
+            name: "Assistant".into(),
+            model: ModelReference {
+                provider: "example".into(),
+                name: "model".into(),
+            },
+            options: Default::default(),
+            capabilities: Vec::new(),
+        })
+        .unwrap()
+        .id;
+    let project_id = workspace.create_project("Specific").unwrap().id;
+    for _ in 0..101 {
+        workspace.create_session(None, agent_id).unwrap();
+    }
+    workspace
+        .create_session(Some(project_id), agent_id)
+        .unwrap();
+    workspace.close().unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let route = format!("/v1/workspaces/{workspace_id}/sessions");
+    let (status, first) = get(port, &route, Some(&authorization));
+    assert_eq!(status, 200);
+    let items = first["items"].as_array().unwrap();
+    assert_eq!(items.len(), 100);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    assert_eq!(cursor, items[99]["id"]);
+    let (status, second) = get(
+        port,
+        &format!("{route}?cursor={cursor}"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(second["items"].as_array().unwrap().len(), 2);
+    assert!(second["items"][0]["id"].as_str().unwrap() > cursor);
+    assert_eq!(second["next_cursor"], serde_json::Value::Null);
+    let (status, selected) = get(
+        port,
+        &format!("{route}?project_id={project_id}"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(selected["items"].as_array().unwrap().len(), 1);
+    let (status, defaults) = get(
+        port,
+        &format!("{route}?project_id=default"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(defaults["items"].as_array().unwrap().len(), 100);
+    let cursor = defaults["next_cursor"].as_str().unwrap();
+    let (status, remaining) = get(
+        port,
+        &format!("{route}?project_id=default&cursor={cursor}"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(remaining["items"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["next_cursor"], serde_json::Value::Null);
     assert!(invoke(&path, &["stop"]).status.success());
     assert!(owner.0.wait().unwrap().success());
     fs::remove_dir_all(path).unwrap();

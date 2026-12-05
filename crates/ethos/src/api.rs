@@ -65,6 +65,13 @@ struct PageQuery {
     cursor: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionQuery {
+    cursor: Option<String>,
+    project_id: Option<String>,
+}
+
 impl ApiService {
     pub fn new(
         address: SocketAddr,
@@ -200,6 +207,10 @@ fn router(state: ApiState, credential: ActiveCredential) -> Router {
         .route(
             "/v1/workspaces/{workspace_id}/agents/{agent_id}",
             get(agent_route),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/sessions",
+            get(sessions_route),
         )
         .route(
             "/v1/workspaces/{workspace_id}/sessions/{session_id}",
@@ -456,6 +467,48 @@ async fn session_route(
     };
     match workspace.run(move |owner| owner.session(session_id)).await {
         Ok(session) => Json(session_json(&session)).into_response(),
+        Err(error) => session_error(error),
+    }
+}
+
+async fn sessions_route(
+    State(state): State<ApiState>,
+    Path(workspace_id): Path<String>,
+    query: Result<Query<SessionQuery>, QueryRejection>,
+) -> Response {
+    let Ok(workspace_id) = workspace_id.parse::<WorkspaceId>() else {
+        return api_error(StatusCode::NOT_FOUND, "not_found");
+    };
+    let Ok(Query(query)) = query else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_query");
+    };
+    let cursor = match query.cursor {
+        Some(cursor) => match cursor.parse::<SessionId>() {
+            Ok(id) => Some(id),
+            Err(_) => return api_error(StatusCode::BAD_REQUEST, "invalid_cursor"),
+        },
+        None => None,
+    };
+    let project_id = match query.project_id {
+        Some(project_id) => match project_id.parse::<ProjectId>() {
+            Ok(id) => Some(id),
+            Err(_) => return api_error(StatusCode::BAD_REQUEST, "invalid_project_id"),
+        },
+        None => None,
+    };
+    let workspace = match state.workspaces.get(workspace_id) {
+        Ok(workspace) => workspace,
+        Err(error) => return workspace_error(error),
+    };
+    match workspace
+        .run(move |owner| owner.session_page(project_id, cursor))
+        .await
+    {
+        Ok(page) => Json(json!({
+            "items": page.items.iter().map(session_json).collect::<Vec<_>>(),
+            "next_cursor": page.next_cursor.map(|id| id.to_string()),
+        }))
+        .into_response(),
         Err(error) => session_error(error),
     }
 }
