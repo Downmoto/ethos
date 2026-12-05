@@ -56,16 +56,24 @@ fn wait_ready(home: &Path, owner: &mut Running) {
     }
 }
 
-fn get(port: u16, path: &str, authorization: Option<&str>) -> (u16, serde_json::Value) {
+fn request(
+    port: u16,
+    method: &str,
+    path: &str,
+    authorization: Option<&str>,
+) -> (u16, serde_json::Value) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
     )
     .unwrap();
+    if method == "POST" {
+        write!(stream, "Content-Length: 0\r\n").unwrap();
+    }
     if let Some(value) = authorization {
         write!(stream, "Authorization: {value}\r\n").unwrap();
     }
@@ -83,6 +91,10 @@ fn get(port: u16, path: &str, authorization: Option<&str>) -> (u16, serde_json::
         .parse()
         .unwrap();
     (status, serde_json::from_str(body).unwrap())
+}
+
+fn get(port: u16, path: &str, authorization: Option<&str>) -> (u16, serde_json::Value) {
+    request(port, "GET", path, authorization)
 }
 
 #[test]
@@ -116,10 +128,13 @@ fn health_requires_the_current_instance_token() {
     assert_eq!(body["api_version"], 1);
     assert_eq!(body["status"]["ready"], true);
     assert_eq!(get(port, "/v1/missing", None).0, 401);
-    assert_eq!(
-        get(port, "/v1/missing", Some(&format!("Bearer {first}"))).0,
-        404
-    );
+    let (status, body) = get(port, "/v1/missing", Some(&format!("Bearer {first}")));
+    assert_eq!(status, 404);
+    assert_eq!(body["error"]["code"], "not_found");
+    assert_eq!(request(port, "POST", "/v1/health", None).0, 401);
+    let (status, body) = request(port, "POST", "/v1/health", Some(&format!("Bearer {first}")));
+    assert_eq!(status, 405);
+    assert_eq!(body["error"]["code"], "method_not_allowed");
 
     let second = invoke(&path, &["api", "token", "rotate"]);
     assert!(second.status.success());

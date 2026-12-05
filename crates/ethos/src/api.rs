@@ -148,6 +148,9 @@ fn router(health: Health, credential: ActiveCredential) -> Router {
     Router::new()
         .route("/v1/health", get(health_route))
         .fallback(|| async { api_error(StatusCode::NOT_FOUND, "not_found") })
+        .method_not_allowed_fallback(|| async {
+            api_error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
+        })
         .layer(middleware::from_fn_with_state(credential, authenticate))
         .with_state(health)
 }
