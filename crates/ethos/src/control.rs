@@ -6,6 +6,8 @@ use ethos_core::{
     health::{Health, State},
     home::Home,
     lifecycle::{Registry, Service, ServiceSpec, StopOutcome},
+    state,
+    token::{ActiveCredential, ApiToken},
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -25,6 +27,8 @@ const MAX_REQUEST: u64 = 64 * 1024;
 pub enum Operation {
     Status,
     ConfigShow,
+    ApiTokenCreate,
+    ApiTokenRotate,
     Reload,
     MaintenanceEnter,
     MaintenanceLeave,
@@ -44,15 +48,54 @@ pub struct Control {
     path: PathBuf,
     listener: Arc<Mutex<Option<Arc<UnixListener>>>>,
     started: Arc<Notify>,
+    credential: ActiveCredential,
+    credential_work: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 impl Control {
     /// Creates the service without binding its socket.
-    pub fn new(path: PathBuf) -> Self {
+    pub fn new(path: PathBuf, credential: ActiveCredential) -> Self {
         Self {
             path,
             listener: Arc::new(Mutex::new(None)),
             started: Arc::new(Notify::new()),
+            credential,
+            credential_work: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    async fn issue_token(
+        &self,
+        path: PathBuf,
+        operation: Operation,
+    ) -> Result<serde_json::Value, Error> {
+        let credential = self.credential.clone();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let work = tokio::task::spawn_blocking(move || {
+            let result = issue_token(&path, &credential, operation);
+            let _ = sender.send(result);
+        });
+        *self.credential_work.lock().unwrap() = Some(work);
+        receiver
+            .await
+            .map_err(|_| Error::new(ErrorCode::CriticalFailure, "credential worker failed"))?
+    }
+
+    /// Called after the serving future is dropped, before releasing instance ownership.
+    pub async fn drain_credentials(&self, deadline: Instant) {
+        let work = self.credential_work.lock().unwrap().take();
+        if let Some(work) = work {
+            match tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), work)
+                .await
+            {
+                Ok(Ok(())) => {}
+                _ => {
+                    eprintln!(
+                        "critical_failure: credential work did not finish safely before shutdown"
+                    );
+                    std::process::exit(4);
+                }
+            }
         }
     }
 
@@ -96,7 +139,7 @@ impl Control {
             let (stream, _) = listener.accept().await.map_err(|e| {
                 Error::new(ErrorCode::CriticalFailure, format!("control accept: {e}"))
             })?;
-            match handle(stream, health, services, active, home).await {
+            match handle(stream, health, services, active, home, self).await {
                 Ok(Some(stream)) => return Ok(stream),
                 Ok(None) => {}
                 Err(error) => {
@@ -161,6 +204,7 @@ async fn handle(
     services: &Mutex<Registry>,
     active: &mut ResolvedConfig,
     home: &Home,
+    control: &Control,
 ) -> Result<Option<UnixStream>, Error> {
     // Read until the client closes its write half, with a size and time limit.
     let mut bytes = Vec::new();
@@ -184,6 +228,9 @@ async fn handle(
                         "instance startup is still in progress",
                     )),
                     Operation::Reload => reload(active, home, health),
+                    Operation::ApiTokenCreate | Operation::ApiTokenRotate => {
+                        control.issue_token(home.state_path(), op).await
+                    }
                     Operation::MaintenanceEnter => health
                         .enter_maintenance()
                         .map(|()| serde_json::json!(health.status())),
@@ -206,6 +253,22 @@ async fn handle(
     stream.write_all(&output).await.map_err(control_io)?;
     stream.shutdown().await.map_err(control_io)?;
     Ok(None)
+}
+
+fn issue_token(
+    path: &std::path::Path,
+    credential: &ActiveCredential,
+    operation: Operation,
+) -> Result<serde_json::Value, Error> {
+    // Shutdown tracks this worker through both commit and snapshot publication.
+    let token = ApiToken::generate()?;
+    match operation {
+        Operation::ApiTokenCreate => state::create_api_credential(path, token.hash())?,
+        Operation::ApiTokenRotate => state::rotate_api_credential(path, token.hash())?,
+        _ => unreachable!(),
+    }
+    credential.replace(*token.hash());
+    Ok(serde_json::json!({"token": token.reveal()}))
 }
 
 /// Replies to a host stop only after the daemon has released ownership.
@@ -273,7 +336,38 @@ pub async fn request(
     path: &std::path::Path,
     operation: Operation,
 ) -> Result<serde_json::Value, Error> {
-    let mut stream = UnixStream::connect(path).await.map_err(control_io)?;
+    let stream = UnixStream::connect(path).await.map_err(control_io)?;
+    request_connected(stream, operation).await
+}
+
+/// None means no connection was established and no mutation was submitted.
+pub async fn request_token(
+    path: &std::path::Path,
+    operation: Operation,
+) -> Result<Option<serde_json::Value>, Error> {
+    let stream = match UnixStream::connect(path).await {
+        Ok(stream) => stream,
+        Err(_) => return Ok(None),
+    };
+    request_connected(stream, operation)
+        .await
+        .map(Some)
+        .map_err(|error| {
+            if error.code == ErrorCode::Unavailable {
+                Error::new(
+                    ErrorCode::Unavailable,
+                    "credential outcome is uncertain; rotate explicitly to recover",
+                )
+            } else {
+                error
+            }
+        })
+}
+
+async fn request_connected(
+    mut stream: UnixStream,
+    operation: Operation,
+) -> Result<serde_json::Value, Error> {
     let request = serde_json::json!({"v":1,"op":operation}).to_string();
     stream
         .write_all(request.as_bytes())
@@ -379,7 +473,7 @@ mod tests {
             source: Source::Argument,
         };
         home.initialise().unwrap();
-        let control = Control::new(home.control_path());
+        let control = Control::new(home.control_path(), ActiveCredential::new(None));
         let mut registry = Registry::new(vec![Box::new(control.clone())]).unwrap();
         registry
             .start_all(false, Instant::now() + Duration::from_secs(5))
@@ -413,6 +507,19 @@ mod tests {
                     result = &mut serving => panic!("control server exited: {result:?}"),
                 };
                 assert_eq!(status["state"], "ready");
+                let first = tokio::select! {
+                    result = request(&path, Operation::ApiTokenCreate) => result.unwrap(),
+                    result = &mut serving => panic!("control server exited: {result:?}"),
+                };
+                let first = first["token"].as_str().unwrap();
+                assert!(control.credential.accepts(first));
+                let rotated = tokio::select! {
+                    result = request(&path, Operation::ApiTokenRotate) => result.unwrap(),
+                    result = &mut serving => panic!("control server exited: {result:?}"),
+                };
+                let rotated = rotated["token"].as_str().unwrap();
+                assert!(!control.credential.accepts(first));
+                assert!(control.credential.accepts(rotated));
             })
             .await
             .unwrap();
@@ -443,7 +550,7 @@ mod tests {
             source: Source::Argument,
         };
         home.initialise().unwrap();
-        let mut control = Control::new(home.control_path());
+        let mut control = Control::new(home.control_path(), ActiveCredential::new(None));
         let mut registry =
             Registry::new(vec![Box::new(control.clone()), Box::new(Uncertain)]).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);

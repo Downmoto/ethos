@@ -12,6 +12,7 @@ use ethos_core::{
     home::Home,
     lifecycle::{Registry, Service, StopOutcome},
     state::{self, InstanceState},
+    token::ActiveCredential,
 };
 use std::fs::File;
 use std::sync::{Arc, Mutex};
@@ -86,7 +87,8 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
         owner.prior.instance_id.clone(),
         owner.prior.run_generation + 1,
     );
-    let mut control = Control::new(owner.home.control_path());
+    let credential = ActiveCredential::new(state::api_credential_hash(&owner.home.state_path())?);
+    let mut control = Control::new(owner.home.control_path(), credential);
     let (workspace, workspace_handle) = WorkspaceService::new(owner.home.workspaces_path());
     let services = Arc::new(Mutex::new(Registry::new(service_catalog::registered(
         control.clone(),
@@ -141,6 +143,7 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
         Instant::now() + Duration::from_secs(u64::from(owner.config.config.shutdown.grace_seconds))
     });
     health.begin_stop()?;
+    control.drain_credentials(deadline).await;
     if startup_deadline.is_some() {
         match tokio::time::timeout(
             deadline.saturating_duration_since(Instant::now()),

@@ -5,6 +5,7 @@ pub mod health;
 pub mod home;
 pub mod lifecycle;
 pub mod state;
+pub mod token;
 
 use serde::{Deserialize, Serialize};
 

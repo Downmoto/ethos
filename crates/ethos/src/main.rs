@@ -14,7 +14,8 @@ use fixtures as service_catalog;
 use production_services as service_catalog;
 
 use clap::Parser;
-use ethos_core::{ErrorCode, config::LogLevel};
+use ethos_core::{ErrorCode, config::LogLevel, token::ApiToken};
+use std::io::Write;
 use tracing_subscriber::filter::LevelFilter;
 
 #[tokio::main]
@@ -64,7 +65,7 @@ fn logging_filter(level: LogLevel) -> LevelFilter {
 }
 
 async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
-    use cli::{Command, ConfigCommand, MaintenanceCommand};
+    use cli::{ApiCommand, Command, ConfigCommand, MaintenanceCommand};
     use control::Operation;
     let home = ethos_core::home::Home::resolve(cli.home.as_deref())?;
     match cli.command {
@@ -75,6 +76,9 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
             daemon::run(prepared).await
         }
         Command::Status { json } => show_status(&home, json).await,
+        Command::Api {
+            command: ApiCommand::Token { command },
+        } => issue_token(&home, command).await,
         Command::Maintenance { command } => {
             let operation = match command {
                 MaintenanceCommand::Enter => Operation::MaintenanceEnter,
@@ -106,6 +110,43 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
             Ok(())
         }
     }
+}
+
+async fn issue_token(
+    home: &ethos_core::home::Home,
+    command: cli::TokenCommand,
+) -> Result<(), ethos_core::Error> {
+    use cli::TokenCommand;
+    let operation = match command {
+        TokenCommand::Create => control::Operation::ApiTokenCreate,
+        TokenCommand::Rotate => control::Operation::ApiTokenRotate,
+    };
+    let token = match control::request_token(&home.control_path(), operation).await {
+        Ok(Some(data)) => data["token"].as_str().map(str::to_owned).ok_or_else(|| {
+            ethos_core::Error::new(ErrorCode::Unavailable, "control response is missing token")
+        })?,
+        Ok(None) => {
+            home.validate()?;
+            let _lock = home.lock().map_err(unreachable_owner)?;
+            let token = ApiToken::generate()?;
+            match command {
+                TokenCommand::Create => {
+                    ethos_core::state::create_api_credential(&home.state_path(), token.hash())?
+                }
+                TokenCommand::Rotate => {
+                    ethos_core::state::rotate_api_credential(&home.state_path(), token.hash())?
+                }
+            }
+            token.reveal().to_owned()
+        }
+        Err(error) => return Err(error),
+    };
+    writeln!(std::io::stdout().lock(), "{token}").map_err(|_| {
+        ethos_core::Error::new(
+            ErrorCode::Unavailable,
+            "API credential was committed but could not be printed; rotate to recover",
+        )
+    })
 }
 
 async fn show_config(home: &ethos_core::home::Home) -> Result<(), ethos_core::Error> {
