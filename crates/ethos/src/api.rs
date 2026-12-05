@@ -3,10 +3,13 @@
 use crate::workspace_service::WorkspaceHandle;
 use axum::{
     Json, Router,
-    extract::{Path, Query, Request, State, rejection::QueryRejection},
+    extract::{
+        DefaultBodyLimit, Path, Query, Request, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::{
         HeaderValue, StatusCode,
-        header::{AUTHORIZATION, ETAG},
+        header::{AUTHORIZATION, ETAG, LOCATION},
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -70,6 +73,12 @@ struct PageQuery {
 struct SessionQuery {
     cursor: Option<String>,
     project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NameInput {
+    name: String,
 }
 
 impl ApiService {
@@ -197,7 +206,7 @@ fn router(state: ApiState, credential: ActiveCredential) -> Router {
         .route("/v1/workspaces/{workspace_id}", get(workspace_route))
         .route(
             "/v1/workspaces/{workspace_id}/projects",
-            get(projects_route),
+            get(projects_route).post(create_project_route),
         )
         .route(
             "/v1/workspaces/{workspace_id}/projects/{project_id}",
@@ -220,6 +229,7 @@ fn router(state: ApiState, credential: ActiveCredential) -> Router {
         .method_not_allowed_fallback(|| async {
             api_error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
         })
+        .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(credential, authenticate))
         .with_state(state)
 }
@@ -376,6 +386,60 @@ async fn projects_route(
         None
     };
     Json(json!({"items": items, "next_cursor": next_cursor})).into_response()
+}
+
+async fn create_project_route(
+    State(state): State<ApiState>,
+    Path(workspace_id): Path<String>,
+    body: Result<Json<NameInput>, JsonRejection>,
+) -> Response {
+    let Ok(workspace_id) = workspace_id.parse::<WorkspaceId>() else {
+        return api_error(StatusCode::NOT_FOUND, "not_found");
+    };
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(error) => return json_error(error),
+    };
+    let admission = match state.health.admit() {
+        Ok(admission) => admission,
+        Err(_) if state.health.status().state == ethos_core::health::State::Maintenance => {
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "maintenance");
+        }
+        Err(error) => return workspace_error(error),
+    };
+    let workspace = match state.workspaces.get(workspace_id) {
+        Ok(workspace) => workspace,
+        Err(error) => return workspace_error(error),
+    };
+    match workspace
+        .run(move |owner| {
+            let _admission = admission;
+            owner.create_project(&body.name)
+        })
+        .await
+    {
+        Ok(project) => {
+            let mut response = file_response(
+                json!({
+                    "id": project.id.to_string(),
+                    "workspace_id": project.workspace_id.to_string(),
+                    "name": project.name,
+                }),
+                project.revision,
+            );
+            *response.status_mut() = StatusCode::CREATED;
+            response.headers_mut().insert(
+                LOCATION,
+                HeaderValue::from_str(&format!(
+                    "/v1/workspaces/{workspace_id}/projects/{}",
+                    project.id
+                ))
+                .unwrap(),
+            );
+            response
+        }
+        Err(error) => project_error(error),
+    }
 }
 
 async fn agent_route(
@@ -559,10 +623,22 @@ fn session_error(error: Error) -> Response {
 fn project_error(error: Error) -> Response {
     match error.code {
         ErrorCode::NotFound => api_error(StatusCode::NOT_FOUND, "not_found"),
+        ErrorCode::InvalidRequest => api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorCode::InvalidRequest.as_str(),
+        ),
         ErrorCode::InvalidConfig => {
             api_error(StatusCode::SERVICE_UNAVAILABLE, "project_unavailable")
         }
         _ => workspace_error(error),
+    }
+}
+
+fn json_error(error: JsonRejection) -> Response {
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        api_error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large")
+    } else {
+        api_error(StatusCode::BAD_REQUEST, "invalid_json")
     }
 }
 

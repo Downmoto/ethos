@@ -89,6 +89,16 @@ fn response(
     path: &str,
     authorization: Option<&str>,
 ) -> (u16, serde_json::Value, String) {
+    response_with_body(port, method, path, authorization, None)
+}
+
+fn response_with_body(
+    port: u16,
+    method: &str,
+    path: &str,
+    authorization: Option<&str>,
+    body: Option<&str>,
+) -> (u16, serde_json::Value, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -98,13 +108,19 @@ fn response(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
     )
     .unwrap();
-    if method == "POST" {
-        write!(stream, "Content-Length: 0\r\n").unwrap();
+    if method == "POST" || body.is_some() {
+        write!(stream, "Content-Length: {}\r\n", body.unwrap_or("").len()).unwrap();
+    }
+    if body.is_some() {
+        write!(stream, "Content-Type: application/json\r\n").unwrap();
     }
     if let Some(value) = authorization {
         write!(stream, "Authorization: {value}\r\n").unwrap();
     }
     write!(stream, "\r\n").unwrap();
+    if let Some(body) = body {
+        stream.write_all(body.as_bytes()).unwrap();
+    }
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     let (head, body) = response.split_once("\r\n\r\n").unwrap();
@@ -438,6 +454,99 @@ fn project_list_pages_visible_projects() {
         get(port, &format!("{route}?extra=1"), Some(&authorization)).0,
         400
     );
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn project_create_validates_json_and_admission() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let workspace = WorkspaceOwner::create(&path.join("workspaces"), "Research").unwrap();
+    let workspace_id = workspace.manifest().id;
+    workspace.close().unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let route = format!("/v1/workspaces/{workspace_id}/projects");
+    let (status, created, headers) = response_with_body(
+        port,
+        "POST",
+        &route,
+        Some(&authorization),
+        Some(r#"{"name":"Notes"}"#),
+    );
+    assert_eq!(status, 201);
+    assert_eq!(created["workspace_id"], workspace_id.to_string());
+    assert_eq!(created["name"], "Notes");
+    let project_id = created["id"].as_str().unwrap();
+    assert!(
+        headers
+            .lines()
+            .any(|line| line.to_ascii_lowercase().starts_with("etag: \""))
+    );
+    assert!(
+        headers
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case(&format!("location: {route}/{project_id}")))
+    );
+    assert_eq!(
+        get(port, &format!("{route}/{project_id}"), Some(&authorization)).0,
+        200
+    );
+    assert_eq!(
+        response_with_body(port, "POST", &route, None, Some(r#"{"name":"Nope"}"#)).0,
+        401
+    );
+    for body in [r#"{"name":"Notes","id":"client"}"#, r#"{"name":"#] {
+        let (status, result, _) =
+            response_with_body(port, "POST", &route, Some(&authorization), Some(body));
+        assert_eq!(status, 400);
+        assert_eq!(result["error"]["code"], "invalid_json");
+    }
+    let (status, result, _) = response_with_body(
+        port,
+        "POST",
+        &route,
+        Some(&authorization),
+        Some(r#"{"name":""}"#),
+    );
+    assert_eq!(status, 422);
+    assert_eq!(result["error"]["code"], "invalid_request");
+    let large = format!("{{\"name\":\"{}\"}}", "a".repeat(64 * 1024));
+    let (status, result, _) =
+        response_with_body(port, "POST", &route, Some(&authorization), Some(&large));
+    assert_eq!(status, 413);
+    assert_eq!(result["error"]["code"], "body_too_large");
+    assert!(invoke(&path, &["maintenance", "enter"]).status.success());
+    let (status, result, _) = response_with_body(
+        port,
+        "POST",
+        &route,
+        Some(&authorization),
+        Some(r#"{"name":"Later"}"#),
+    );
+    assert_eq!(status, 503);
+    assert_eq!(result["error"]["code"], "maintenance");
+    assert_eq!(
+        get(port, &format!("{route}/{project_id}"), Some(&authorization)).0,
+        200
+    );
+    assert!(invoke(&path, &["maintenance", "leave"]).status.success());
     assert!(invoke(&path, &["stop"]).status.success());
     assert!(owner.0.wait().unwrap().success());
     fs::remove_dir_all(path).unwrap();
