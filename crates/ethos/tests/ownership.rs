@@ -8,6 +8,9 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "support/network.rs"]
+mod network;
+
 struct Running(Child);
 
 impl Drop for Running {
@@ -21,6 +24,11 @@ fn command(home: &Path, action: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ethos"));
     command.arg("--home").arg(home).arg(action);
     command
+}
+
+fn init(home: &Path) -> u16 {
+    assert!(command(home, "init").status().unwrap().success());
+    network::assign_api_port(home)
 }
 
 fn start(home: &Path) -> Running {
@@ -77,7 +85,7 @@ fn request(home: &Path, bytes: &[u8]) -> serde_json::Value {
 #[test]
 fn damaged_workspace_is_isolated_and_healthy_workspace_stays_owned() {
     let home = std::env::temp_dir().join(format!("ethos-workspace-health-{}", std::process::id()));
-    assert!(command(&home, "init").status().unwrap().success());
+    init(&home);
     let root = home.join("workspaces");
     let good = WorkspaceOwner::create(&root, "Good").unwrap();
     let good_id = good.manifest().id;
@@ -121,9 +129,9 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
     fs::create_dir(&root).unwrap();
     let first = root.join("first");
     let second = root.join("second");
-    for home in [&first, &second] {
-        assert!(command(home, "init").status().unwrap().success());
-    }
+    let first_port = init(&first);
+    let second_port = init(&second);
+    assert_ne!(first_port, second_port);
     let mut first_owner = start(&first);
     let mut second_owner = start(&second);
     wait_owned(&first, &mut first_owner);
@@ -134,9 +142,10 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
     assert_eq!(cli_status["state"], "ready");
     assert_eq!(cli_status["admitting"], true);
     let config_path = first.join("config.toml");
+    let api_config = format!("[api]\nlisten = \"127.0.0.1:{first_port}\"\n");
     fs::write(
         &config_path,
-        "schema_version = 1\n[shutdown]\ngrace_seconds = 12\n",
+        format!("schema_version = 1\n[shutdown]\ngrace_seconds = 12\n{api_config}"),
     )
     .unwrap();
     let show = command(&first, "config").arg("show").output().unwrap();
@@ -149,7 +158,7 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
     let shown = String::from_utf8(show.stdout).unwrap();
     assert!(shown.contains("logging.level = info (default)"));
     assert!(shown.contains("shutdown.grace_seconds = 12 (file)"));
-    assert!(shown.contains("api.listen = 127.0.0.1:8765 (default)"));
+    assert!(shown.contains(&format!("api.listen = 127.0.0.1:{first_port} (file)")));
     fs::write(
         &config_path,
         "schema_version = 1\n[shutdown]\ngrace_seconds = 0\n",
@@ -158,9 +167,14 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
     let invalid = command(&first, "reload").output().unwrap();
     assert_eq!(invalid.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid_config"));
+    let other_port = if first_port == u16::MAX {
+        first_port - 1
+    } else {
+        first_port + 1
+    };
     fs::write(
         &config_path,
-        "schema_version = 1\n[shutdown]\ngrace_seconds = 10\n[api]\nlisten = \"127.0.0.1:8766\"\n",
+        format!("schema_version = 1\n[shutdown]\ngrace_seconds = 10\n[api]\nlisten = \"127.0.0.1:{other_port}\"\n"),
     )
     .unwrap();
     let restart = command(&first, "reload").output().unwrap();
@@ -170,7 +184,8 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
     let show = command(&first, "config").arg("show").output().unwrap();
     assert!(String::from_utf8_lossy(&show.stdout).contains("shutdown.grace_seconds = 12 (file)"));
     assert!(
-        String::from_utf8_lossy(&show.stdout).contains("api.listen = 127.0.0.1:8765 (default)")
+        String::from_utf8_lossy(&show.stdout)
+            .contains(&format!("api.listen = 127.0.0.1:{first_port} (file)"))
     );
     assert_eq!(
         request(&first, br#"{"v":1,"op":"status"}"#)["data"]["config_generation"],
@@ -178,7 +193,7 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
     );
     fs::write(
         &config_path,
-        "schema_version = 1\n[shutdown]\ngrace_seconds = 12\n",
+        format!("schema_version = 1\n[shutdown]\ngrace_seconds = 12\n{api_config}"),
     )
     .unwrap();
     assert!(
@@ -331,10 +346,10 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
 #[test]
 fn expired_stop_keeps_dirty_marker_for_next_run() {
     let home = std::env::temp_dir().join(format!("ed-{}", std::process::id()));
-    assert!(command(&home, "init").status().unwrap().success());
+    let port = init(&home);
     fs::write(
         home.join("config.toml"),
-        "schema_version = 1\n[shutdown]\ngrace_seconds = 1\n",
+        format!("schema_version = 1\n[shutdown]\ngrace_seconds = 1\n[api]\nlisten = \"127.0.0.1:{port}\"\n"),
     )
     .unwrap();
     let mut owner = start_with_fault(&home, "during_stop");
@@ -369,7 +384,7 @@ fn expired_stop_keeps_dirty_marker_for_next_run() {
 #[test]
 fn termination_after_control_bind_recovers_on_next_run() {
     let home = std::env::temp_dir().join(format!("eb-{}", std::process::id()));
-    assert!(command(&home, "init").status().unwrap().success());
+    init(&home);
     let mut owner = start_with_fault(&home, "after_control_bind");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -422,7 +437,7 @@ fn termination_after_control_bind_recovers_on_next_run() {
 #[test]
 fn optional_start_failure_reports_degraded_health() {
     let home = std::env::temp_dir().join(format!("eo-{}", std::process::id()));
-    assert!(command(&home, "init").status().unwrap().success());
+    init(&home);
     let mut owner = start_with_fault(&home, "optional_start_failure");
     wait_owned(&home, &mut owner);
     let status = request(&home, br#"{"v":1,"op":"status"}"#);
@@ -446,7 +461,7 @@ fn optional_start_failure_reports_degraded_health() {
 #[test]
 fn termination_during_recovery_keeps_admission_closed() {
     let home = std::env::temp_dir().join(format!("er-{}", std::process::id()));
-    assert!(command(&home, "init").status().unwrap().success());
+    init(&home);
     let mut first = start(&home);
     wait_owned(&home, &mut first);
     first.0.kill().unwrap();
@@ -499,7 +514,7 @@ fn termination_during_recovery_keeps_admission_closed() {
 #[test]
 fn termination_after_dirty_commit_recovers_on_next_run() {
     let home = std::env::temp_dir().join(format!("ec-{}", std::process::id()));
-    assert!(command(&home, "init").status().unwrap().success());
+    init(&home);
     let failed = command(&home, "run")
         .env("ETHOS_TEST_FAULT", "after_dirty_commit")
         .output()
@@ -537,7 +552,7 @@ fn termination_after_dirty_commit_recovers_on_next_run() {
 #[test]
 fn termination_after_lock_preserves_clean_marker() {
     let home = std::env::temp_dir().join(format!("el-{}", std::process::id()));
-    assert!(command(&home, "init").status().unwrap().success());
+    init(&home);
     let failed = command(&home, "run")
         .env("ETHOS_TEST_FAULT", "after_lock")
         .output()
@@ -570,7 +585,7 @@ fn termination_after_lock_preserves_clean_marker() {
 #[test]
 fn termination_before_clean_commit_leaves_dirty_marker() {
     let home = std::env::temp_dir().join(format!("ef-{}", std::process::id()));
-    assert!(command(&home, "init").status().unwrap().success());
+    init(&home);
     let mut owner = start_with_fault(&home, "before_clean_commit");
     wait_owned(&home, &mut owner);
     let stop = command(&home, "stop").output().unwrap();
@@ -603,7 +618,7 @@ fn termination_before_clean_commit_leaves_dirty_marker() {
 #[test]
 fn recovery_finishes_before_dependent_start_and_readiness() {
     let home = std::env::temp_dir().join(format!("eo2-{}", std::process::id()));
-    assert!(command(&home, "init").status().unwrap().success());
+    init(&home);
     let mut first = start(&home);
     wait_owned(&home, &mut first);
     first.0.kill().unwrap();
@@ -628,7 +643,7 @@ fn recovery_finishes_before_dependent_start_and_readiness() {
 #[test]
 fn critical_recovery_failure_stays_unready_and_dirty() {
     let home = std::env::temp_dir().join(format!("efr-{}", std::process::id()));
-    assert!(command(&home, "init").status().unwrap().success());
+    init(&home);
     let mut first = start(&home);
     wait_owned(&home, &mut first);
     first.0.kill().unwrap();
@@ -662,7 +677,7 @@ fn critical_recovery_failure_stays_unready_and_dirty() {
 #[test]
 fn unresolved_recovery_failure_removes_control_socket() {
     let home = std::env::temp_dir().join(format!("eur-{}", std::process::id()));
-    assert!(command(&home, "init").status().unwrap().success());
+    init(&home);
     let mut first = start(&home);
     wait_owned(&home, &mut first);
     first.0.kill().unwrap();
@@ -685,7 +700,7 @@ fn unresolved_recovery_failure_removes_control_socket() {
 #[test]
 fn sigint_stops_cleanly_and_releases_ownership() {
     let home = std::env::temp_dir().join(format!("ei-{}", std::process::id()));
-    assert!(command(&home, "init").status().unwrap().success());
+    init(&home);
     let mut owner = start(&home);
     wait_owned(&home, &mut owner);
 
@@ -715,10 +730,10 @@ fn sigint_stops_cleanly_and_releases_ownership() {
 #[test]
 fn signal_during_recovery_exits_at_shutdown_deadline() {
     let home = std::env::temp_dir().join(format!("es-{}", std::process::id()));
-    assert!(command(&home, "init").status().unwrap().success());
+    let port = init(&home);
     fs::write(
         home.join("config.toml"),
-        "schema_version = 1\n[shutdown]\ngrace_seconds = 1\n",
+        format!("schema_version = 1\n[shutdown]\ngrace_seconds = 1\n[api]\nlisten = \"127.0.0.1:{port}\"\n"),
     )
     .unwrap();
     let mut first = start(&home);
@@ -775,10 +790,10 @@ fn signal_during_recovery_exits_at_shutdown_deadline() {
 #[test]
 fn blocking_stop_hook_exits_at_shutdown_deadline() {
     let home = std::env::temp_dir().join(format!("ebs-{}", std::process::id()));
-    assert!(command(&home, "init").status().unwrap().success());
+    let port = init(&home);
     fs::write(
         home.join("config.toml"),
-        "schema_version = 1\n[shutdown]\ngrace_seconds = 1\n",
+        format!("schema_version = 1\n[shutdown]\ngrace_seconds = 1\n[api]\nlisten = \"127.0.0.1:{port}\"\n"),
     )
     .unwrap();
     let mut owner = start_with_fault(&home, "stop_ignores_deadline");

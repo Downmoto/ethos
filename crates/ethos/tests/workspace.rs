@@ -6,6 +6,9 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "support/network.rs"]
+mod network;
+
 struct Running(Child);
 
 impl Drop for Running {
@@ -83,6 +86,7 @@ async fn clean_workspace_copy_keeps_id_and_data_in_another_instance() {
     let destination = base.join("destination");
     for home in [&source, &destination] {
         assert!(invoke(home, &["init"]).status.success());
+        network::assign_api_port(home);
     }
     let source_root = source.join("workspaces");
     let first = WorkspaceOwner::create(&source_root, "Portable").unwrap();
@@ -175,6 +179,7 @@ fn startup_discards_creation_left_by_a_dead_process() {
     fs::create_dir(&base).unwrap();
     let home = base.join("home");
     assert!(invoke(&home, &["init"]).status.success());
+    network::assign_api_port(&home);
     let root = home.join("workspaces");
     let id = WorkspaceId::generate();
     let child = Command::new(std::env::current_exe().unwrap())

@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[path = "support/network.rs"]
+mod network;
+
 fn home(name: &str) -> PathBuf {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -107,6 +110,7 @@ fn stopped_homes_issue_independent_credentials() {
 fn running_home_publishes_rotations_without_leaking_tokens() {
     let path = home("token-live");
     assert!(invoke(&path, &["init"]).status.success());
+    network::assign_api_port(&path);
     let log_path = path.with_extension("stderr");
     let log = fs::File::create(&log_path).unwrap();
     let mut owner = Running(
@@ -209,6 +213,7 @@ fn stalled_credential_write_obeys_shutdown_deadline() {
     use std::io::Write;
     let path = home("token-stall");
     assert!(invoke(&path, &["init"]).status.success());
+    network::assign_api_port(&path);
     let config_path = path.join("config.toml");
     let config = fs::read_to_string(&config_path).unwrap();
     fs::write(
