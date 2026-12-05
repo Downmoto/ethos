@@ -26,6 +26,10 @@ pub enum Command {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    Api {
+        #[command(subcommand)]
+        command: ApiCommand,
+    },
     Reload,
     Maintenance {
         #[command(subcommand)]
@@ -39,6 +43,22 @@ pub enum Command {
 pub enum ConfigCommand {
     Check,
     Show,
+}
+
+/// Host-only API administration commands.
+#[derive(Subcommand)]
+pub enum ApiCommand {
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
+}
+
+/// Changes to the one active instance API credential.
+#[derive(Clone, Copy, Subcommand)]
+pub enum TokenCommand {
+    Create,
+    Rotate,
 }
 
 /// Admission-gate transitions for a running instance.

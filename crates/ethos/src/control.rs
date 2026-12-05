@@ -6,12 +6,14 @@ use ethos_core::{
     health::{Health, State},
     home::Home,
     lifecycle::{Registry, Service, ServiceSpec, StopOutcome},
+    state,
+    token::ApiToken,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -25,6 +27,8 @@ const MAX_REQUEST: u64 = 64 * 1024;
 pub enum Operation {
     Status,
     ConfigShow,
+    ApiTokenCreate,
+    ApiTokenRotate,
     Reload,
     MaintenanceEnter,
     MaintenanceLeave,
@@ -44,15 +48,17 @@ pub struct Control {
     path: PathBuf,
     listener: Arc<Mutex<Option<Arc<UnixListener>>>>,
     started: Arc<Notify>,
+    credential: Arc<RwLock<Option<[u8; 32]>>>,
 }
 
 impl Control {
     /// Creates the service without binding its socket.
-    pub fn new(path: PathBuf) -> Self {
+    pub fn new(path: PathBuf, credential: Option<[u8; 32]>) -> Self {
         Self {
             path,
             listener: Arc::new(Mutex::new(None)),
             started: Arc::new(Notify::new()),
+            credential: Arc::new(RwLock::new(credential)),
         }
     }
 
@@ -96,7 +102,7 @@ impl Control {
             let (stream, _) = listener.accept().await.map_err(|e| {
                 Error::new(ErrorCode::CriticalFailure, format!("control accept: {e}"))
             })?;
-            match handle(stream, health, services, active, home).await {
+            match handle(stream, health, services, active, home, &self.credential).await {
                 Ok(Some(stream)) => return Ok(stream),
                 Ok(None) => {}
                 Err(error) => {
@@ -161,6 +167,7 @@ async fn handle(
     services: &Mutex<Registry>,
     active: &mut ResolvedConfig,
     home: &Home,
+    credential: &RwLock<Option<[u8; 32]>>,
 ) -> Result<Option<UnixStream>, Error> {
     // Read until the client closes its write half, with a size and time limit.
     let mut bytes = Vec::new();
@@ -184,6 +191,9 @@ async fn handle(
                         "instance startup is still in progress",
                     )),
                     Operation::Reload => reload(active, home, health),
+                    Operation::ApiTokenCreate | Operation::ApiTokenRotate => {
+                        issue_token(home, credential, op)
+                    }
                     Operation::MaintenanceEnter => health
                         .enter_maintenance()
                         .map(|()| serde_json::json!(health.status())),
@@ -206,6 +216,27 @@ async fn handle(
     stream.write_all(&output).await.map_err(control_io)?;
     stream.shutdown().await.map_err(control_io)?;
     Ok(None)
+}
+
+fn issue_token(
+    home: &Home,
+    credential: &RwLock<Option<[u8; 32]>>,
+    operation: Operation,
+) -> Result<serde_json::Value, Error> {
+    // The serial control handler holds instance ownership until this commit and
+    // snapshot update finish. It has no cancellation point between them.
+    let token = ApiToken::generate()?;
+    match operation {
+        Operation::ApiTokenCreate => {
+            state::create_api_credential(&home.state_path(), token.hash())?
+        }
+        Operation::ApiTokenRotate => {
+            state::rotate_api_credential(&home.state_path(), token.hash())?
+        }
+        _ => unreachable!(),
+    }
+    *credential.write().unwrap() = Some(*token.hash());
+    Ok(serde_json::json!({"token": token.reveal()}))
 }
 
 /// Replies to a host stop only after the daemon has released ownership.
@@ -334,6 +365,7 @@ fn control_io(error: std::io::Error) -> Error {
 mod tests {
     use super::*;
     use ethos_core::home::Source;
+    use ethos_core::token::verifies;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct Uncertain;
@@ -379,7 +411,7 @@ mod tests {
             source: Source::Argument,
         };
         home.initialise().unwrap();
-        let control = Control::new(home.control_path());
+        let control = Control::new(home.control_path(), None);
         let mut registry = Registry::new(vec![Box::new(control.clone())]).unwrap();
         registry
             .start_all(false, Instant::now() + Duration::from_secs(5))
@@ -413,6 +445,23 @@ mod tests {
                     result = &mut serving => panic!("control server exited: {result:?}"),
                 };
                 assert_eq!(status["state"], "ready");
+                let first = tokio::select! {
+                    result = request(&path, Operation::ApiTokenCreate) => result.unwrap(),
+                    result = &mut serving => panic!("control server exited: {result:?}"),
+                };
+                let first = first["token"].as_str().unwrap();
+                assert!(verifies(
+                    first,
+                    &control.credential.read().unwrap().unwrap()
+                ));
+                let rotated = tokio::select! {
+                    result = request(&path, Operation::ApiTokenRotate) => result.unwrap(),
+                    result = &mut serving => panic!("control server exited: {result:?}"),
+                };
+                let rotated = rotated["token"].as_str().unwrap();
+                let active = control.credential.read().unwrap().unwrap();
+                assert!(!verifies(first, &active));
+                assert!(verifies(rotated, &active));
             })
             .await
             .unwrap();
@@ -443,7 +492,7 @@ mod tests {
             source: Source::Argument,
         };
         home.initialise().unwrap();
-        let mut control = Control::new(home.control_path());
+        let mut control = Control::new(home.control_path(), None);
         let mut registry =
             Registry::new(vec![Box::new(control.clone()), Box::new(Uncertain)]).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
