@@ -23,6 +23,7 @@ use ethos_domain::workspace::{
     agent::{AgentDefinition, AgentId},
     project::ProjectId,
     revision::FileRevision,
+    session::{Session, SessionId},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -199,6 +200,10 @@ fn router(state: ApiState, credential: ActiveCredential) -> Router {
         .route(
             "/v1/workspaces/{workspace_id}/agents/{agent_id}",
             get(agent_route),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/sessions/{session_id}",
+            get(session_route),
         )
         .fallback(|| async { api_error(StatusCode::NOT_FOUND, "not_found") })
         .method_not_allowed_fallback(|| async {
@@ -435,6 +440,42 @@ fn agent_json(agent: &AgentDefinition) -> serde_json::Value {
     })
 }
 
+async fn session_route(
+    State(state): State<ApiState>,
+    Path((workspace_id, session_id)): Path<(String, String)>,
+) -> Response {
+    let (Ok(workspace_id), Ok(session_id)) = (
+        workspace_id.parse::<WorkspaceId>(),
+        session_id.parse::<SessionId>(),
+    ) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found");
+    };
+    let workspace = match state.workspaces.get(workspace_id) {
+        Ok(workspace) => workspace,
+        Err(error) => return workspace_error(error),
+    };
+    match workspace.run(move |owner| owner.session(session_id)).await {
+        Ok(session) => Json(session_json(&session)).into_response(),
+        Err(error) => session_error(error),
+    }
+}
+
+fn session_json(session: &Session) -> serde_json::Value {
+    let project_id = match session.project_id {
+        ProjectId::Default => None,
+        id => Some(id.to_string()),
+    };
+    json!({
+        "id": session.id.to_string(),
+        "workspace_id": session.workspace_id.to_string(),
+        "project_id": project_id,
+        "agent_id": session.agent_id.to_string(),
+        "created_at": session.created_at,
+        "updated_at": session.updated_at,
+        "revision": session.revision,
+    })
+}
+
 fn file_response(body: serde_json::Value, revision: FileRevision) -> Response {
     let mut response = Json(body).into_response();
     response.headers_mut().insert(
@@ -448,6 +489,16 @@ fn agent_error(error: Error) -> Response {
     match error.code {
         ErrorCode::NotFound => api_error(StatusCode::NOT_FOUND, "not_found"),
         ErrorCode::InvalidConfig => api_error(StatusCode::SERVICE_UNAVAILABLE, "agent_unavailable"),
+        _ => workspace_error(error),
+    }
+}
+
+fn session_error(error: Error) -> Response {
+    match error.code {
+        ErrorCode::NotFound => api_error(StatusCode::NOT_FOUND, "not_found"),
+        ErrorCode::InvalidConfig => {
+            api_error(StatusCode::SERVICE_UNAVAILABLE, "session_unavailable")
+        }
         _ => workspace_error(error),
     }
 }

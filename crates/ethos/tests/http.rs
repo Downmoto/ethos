@@ -2,6 +2,7 @@ use ethos_domain::workspace::{
     WorkspaceId,
     agent::{AgentInput, ModelReference},
     owner::WorkspaceOwner,
+    session::SessionId,
 };
 use std::fs;
 use std::io::{Read, Write};
@@ -608,6 +609,107 @@ fn agent_list_pages_valid_definitions() {
     assert_eq!(
         get(port, &format!("{route}?extra=1"), Some(&authorization)).0,
         400
+    );
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn session_get_exposes_project_selection_and_revision() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let root = path.join("workspaces");
+    let mut workspace = WorkspaceOwner::create(&root, "Research").unwrap();
+    let workspace_id = workspace.manifest().id;
+    let agent_id = workspace
+        .create_agent(AgentInput {
+            name: "Assistant".into(),
+            model: ModelReference {
+                provider: "example".into(),
+                name: "model".into(),
+            },
+            options: Default::default(),
+            capabilities: Vec::new(),
+        })
+        .unwrap()
+        .id;
+    let project_id = workspace.create_project("Specific").unwrap().id;
+    let default_session = workspace.create_session(None, agent_id).unwrap();
+    let project_session = workspace
+        .create_session(Some(project_id), agent_id)
+        .unwrap();
+    workspace.close().unwrap();
+    let second = WorkspaceOwner::create(&root, "Other").unwrap();
+    let second_id = second.manifest().id;
+    second.close().unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let route = format!(
+        "/v1/workspaces/{workspace_id}/sessions/{}",
+        default_session.id
+    );
+    assert_eq!(get(port, &route, None).0, 401);
+    let (status, body) = get(port, &route, Some(&authorization));
+    assert_eq!(status, 200);
+    assert_eq!(body["id"], default_session.id.to_string());
+    assert_eq!(body["workspace_id"], workspace_id.to_string());
+    assert_eq!(body["agent_id"], agent_id.to_string());
+    assert_eq!(body["project_id"], serde_json::Value::Null);
+    assert_eq!(body["revision"], 0);
+    assert!(body["created_at"].as_str().unwrap().ends_with('Z'));
+    assert!(body["updated_at"].as_str().unwrap().ends_with('Z'));
+    let project_route = format!(
+        "/v1/workspaces/{workspace_id}/sessions/{}",
+        project_session.id
+    );
+    assert_eq!(
+        get(port, &project_route, Some(&authorization)).1["project_id"],
+        project_id.to_string()
+    );
+    assert_eq!(
+        get(
+            port,
+            &format!("/v1/workspaces/{second_id}/sessions/{}", default_session.id),
+            Some(&authorization)
+        )
+        .0,
+        404
+    );
+    assert_eq!(
+        get(
+            port,
+            &format!(
+                "/v1/workspaces/{workspace_id}/sessions/{}",
+                SessionId::generate()
+            ),
+            Some(&authorization)
+        )
+        .0,
+        404
+    );
+    assert_eq!(
+        get(
+            port,
+            &format!("/v1/workspaces/{workspace_id}/sessions/invalid"),
+            Some(&authorization)
+        )
+        .0,
+        404
     );
     assert!(invoke(&path, &["stop"]).status.success());
     assert!(owner.0.wait().unwrap().success());
