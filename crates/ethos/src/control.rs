@@ -7,13 +7,13 @@ use ethos_core::{
     home::Home,
     lifecycle::{Registry, Service, ServiceSpec, StopOutcome},
     state,
-    token::ApiToken,
+    token::{ActiveCredential, ApiToken},
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -48,17 +48,17 @@ pub struct Control {
     path: PathBuf,
     listener: Arc<Mutex<Option<Arc<UnixListener>>>>,
     started: Arc<Notify>,
-    credential: Arc<RwLock<Option<[u8; 32]>>>,
+    credential: ActiveCredential,
 }
 
 impl Control {
     /// Creates the service without binding its socket.
-    pub fn new(path: PathBuf, credential: Option<[u8; 32]>) -> Self {
+    pub fn new(path: PathBuf, credential: ActiveCredential) -> Self {
         Self {
             path,
             listener: Arc::new(Mutex::new(None)),
             started: Arc::new(Notify::new()),
-            credential: Arc::new(RwLock::new(credential)),
+            credential,
         }
     }
 
@@ -167,7 +167,7 @@ async fn handle(
     services: &Mutex<Registry>,
     active: &mut ResolvedConfig,
     home: &Home,
-    credential: &RwLock<Option<[u8; 32]>>,
+    credential: &ActiveCredential,
 ) -> Result<Option<UnixStream>, Error> {
     // Read until the client closes its write half, with a size and time limit.
     let mut bytes = Vec::new();
@@ -220,7 +220,7 @@ async fn handle(
 
 fn issue_token(
     home: &Home,
-    credential: &RwLock<Option<[u8; 32]>>,
+    credential: &ActiveCredential,
     operation: Operation,
 ) -> Result<serde_json::Value, Error> {
     // The serial control handler holds instance ownership until this commit and
@@ -235,7 +235,7 @@ fn issue_token(
         }
         _ => unreachable!(),
     }
-    *credential.write().unwrap() = Some(*token.hash());
+    credential.replace(*token.hash());
     Ok(serde_json::json!({"token": token.reveal()}))
 }
 
@@ -365,7 +365,6 @@ fn control_io(error: std::io::Error) -> Error {
 mod tests {
     use super::*;
     use ethos_core::home::Source;
-    use ethos_core::token::verifies;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct Uncertain;
@@ -411,7 +410,7 @@ mod tests {
             source: Source::Argument,
         };
         home.initialise().unwrap();
-        let control = Control::new(home.control_path(), None);
+        let control = Control::new(home.control_path(), ActiveCredential::new(None));
         let mut registry = Registry::new(vec![Box::new(control.clone())]).unwrap();
         registry
             .start_all(false, Instant::now() + Duration::from_secs(5))
@@ -450,18 +449,14 @@ mod tests {
                     result = &mut serving => panic!("control server exited: {result:?}"),
                 };
                 let first = first["token"].as_str().unwrap();
-                assert!(verifies(
-                    first,
-                    &control.credential.read().unwrap().unwrap()
-                ));
+                assert!(control.credential.accepts(first));
                 let rotated = tokio::select! {
                     result = request(&path, Operation::ApiTokenRotate) => result.unwrap(),
                     result = &mut serving => panic!("control server exited: {result:?}"),
                 };
                 let rotated = rotated["token"].as_str().unwrap();
-                let active = control.credential.read().unwrap().unwrap();
-                assert!(!verifies(first, &active));
-                assert!(verifies(rotated, &active));
+                assert!(!control.credential.accepts(first));
+                assert!(control.credential.accepts(rotated));
             })
             .await
             .unwrap();
@@ -492,7 +487,7 @@ mod tests {
             source: Source::Argument,
         };
         home.initialise().unwrap();
-        let mut control = Control::new(home.control_path(), None);
+        let mut control = Control::new(home.control_path(), ActiveCredential::new(None));
         let mut registry =
             Registry::new(vec![Box::new(control.clone()), Box::new(Uncertain)]).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);

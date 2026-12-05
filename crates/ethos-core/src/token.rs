@@ -3,6 +3,7 @@
 use crate::{Error, ErrorCode};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
+use std::sync::{Arc, RwLock};
 
 const PREFIX: &str = "e1_";
 const RANDOM_BYTES: usize = 32;
@@ -12,6 +13,28 @@ const TOKEN_LENGTH: usize = PREFIX.len() + RANDOM_BYTES * 2;
 pub struct ApiToken {
     value: String,
     hash: [u8; 32],
+}
+
+/// The hash used by new authentication attempts in one running instance.
+#[derive(Clone)]
+pub struct ActiveCredential(Arc<RwLock<Option<[u8; 32]>>>);
+
+impl ActiveCredential {
+    /// Starts with the hash loaded from instance state before serving requests.
+    pub fn new(hash: Option<[u8; 32]>) -> Self {
+        Self(Arc::new(RwLock::new(hash)))
+    }
+
+    /// Publishes a hash only after its database transaction commits.
+    pub fn replace(&self, hash: [u8; 32]) {
+        *self.0.write().unwrap() = Some(hash);
+    }
+
+    /// Checks one request against a snapshot, releasing the lock immediately.
+    pub fn accepts(&self, candidate: &str) -> bool {
+        let hash = *self.0.read().unwrap();
+        hash.is_some_and(|hash| verifies(candidate, &hash))
+    }
 }
 
 impl ApiToken {

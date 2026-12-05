@@ -1,6 +1,6 @@
 use ethos_core::{
     state,
-    token::{ApiToken, verifies},
+    token::{ActiveCredential, ApiToken, verifies},
 };
 use std::fs;
 
@@ -24,6 +24,22 @@ fn generated_tokens_have_canonical_shape_and_distinct_hashes() {
     }
     let upper = first.reveal().to_uppercase();
     assert!(!verifies(&upper, first.hash()));
+}
+
+#[test]
+fn active_credential_shares_committed_replacements() {
+    let first = ApiToken::generate().unwrap();
+    let second = ApiToken::generate().unwrap();
+    let active = ActiveCredential::new(None);
+    let reader = active.clone();
+    assert!(!reader.accepts(first.reveal()));
+    active.replace(*first.hash());
+    assert!(reader.accepts(first.reveal()));
+    assert!(!reader.accepts(second.reveal()));
+    active.replace(*second.hash());
+    assert!(!reader.accepts(first.reveal()));
+    assert!(reader.accepts(second.reveal()));
+    assert!(!reader.accepts("e1_invalid"));
 }
 
 #[test]
