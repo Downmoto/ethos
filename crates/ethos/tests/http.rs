@@ -1,0 +1,1800 @@
+use ethos_domain::workspace::{
+    WorkspaceId,
+    agent::{AgentInput, ModelReference},
+    owner::WorkspaceOwner,
+    session::SessionId,
+};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[path = "support/network.rs"]
+mod network;
+
+fn home() -> std::path::PathBuf {
+    static NEXT_HOME: AtomicUsize = AtomicUsize::new(0);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let sequence = NEXT_HOME.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("eh-{}-{nonce:x}-{sequence:x}", std::process::id()))
+}
+
+fn invoke(home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ethos"))
+        .arg("--home")
+        .arg(home)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn init(home: &Path) {
+    let output = invoke(home, &["init"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn wait_ready(home: &Path, owner: &mut Running) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = owner.0.try_wait().unwrap() {
+            let mut stderr = String::new();
+            owner
+                .0
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            panic!("owner exited early: {status}: {stderr}");
+        }
+        if !home.join("run/control.sock").exists() {
+            assert!(Instant::now() < deadline, "owner did not become ready");
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        let status = invoke(home, &["status", "--json"]);
+        if status.status.success() {
+            let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+            if status["ready"] == true {
+                return;
+            }
+        }
+        assert!(Instant::now() < deadline, "owner did not become ready");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn response(
+    port: u16,
+    method: &str,
+    path: &str,
+    authorization: Option<&str>,
+) -> (u16, serde_json::Value, String) {
+    response_with_body(port, method, path, authorization, None)
+}
+
+fn response_with_body(
+    port: u16,
+    method: &str,
+    path: &str,
+    authorization: Option<&str>,
+    body: Option<&str>,
+) -> (u16, serde_json::Value, String) {
+    response_with_precondition(port, method, path, authorization, body, None)
+}
+
+fn response_with_precondition(
+    port: u16,
+    method: &str,
+    path: &str,
+    authorization: Option<&str>,
+    body: Option<&str>,
+    if_match: Option<&str>,
+) -> (u16, serde_json::Value, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+    )
+    .unwrap();
+    if method == "POST" || body.is_some() {
+        write!(stream, "Content-Length: {}\r\n", body.unwrap_or("").len()).unwrap();
+    }
+    if body.is_some() {
+        write!(stream, "Content-Type: application/json\r\n").unwrap();
+    }
+    if let Some(value) = authorization {
+        write!(stream, "Authorization: {value}\r\n").unwrap();
+    }
+    if let Some(value) = if_match {
+        write!(stream, "If-Match: {value}\r\n").unwrap();
+    }
+    write!(stream, "\r\n").unwrap();
+    if let Some(body) = body {
+        stream.write_all(body.as_bytes()).unwrap();
+    }
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let status = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status, serde_json::from_str(body).unwrap(), head.to_owned())
+}
+
+fn header<'a>(headers: &'a str, name: &str) -> &'a str {
+    headers
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then_some(value.trim())
+        })
+        .unwrap()
+}
+
+fn request(
+    port: u16,
+    method: &str,
+    path: &str,
+    authorization: Option<&str>,
+) -> (u16, serde_json::Value) {
+    let (status, body, _) = response(port, method, path, authorization);
+    (status, body)
+}
+
+#[test]
+fn workspace_get_checks_identity_and_isolation() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let token = String::from_utf8(token.stdout).unwrap();
+    let authorization = format!("Bearer {}", token.trim());
+    let root = path.join("workspaces");
+    let good = WorkspaceOwner::create(&root, "Research").unwrap();
+    let good_id = good.manifest().id;
+    good.close().unwrap();
+    let bad = WorkspaceOwner::create(&root, "Damaged").unwrap();
+    let bad_id = bad.manifest().id;
+    bad.close().unwrap();
+    fs::write(
+        root.join(bad_id.to_string()).join("workspace.toml"),
+        "invalid",
+    )
+    .unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let (status, body, headers) = response(
+        port,
+        "GET",
+        &format!("/v1/workspaces/{good_id}"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(body["id"], good_id.to_string());
+    assert_eq!(body["name"], "Research");
+    let etag = headers
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("etag:"))
+        .unwrap()
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim();
+    assert_eq!(etag.len(), 66);
+    assert!(etag.starts_with('"') && etag.ends_with('"'));
+    assert!(etag[1..65].bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let (status, listed) = get(port, "/v1/workspaces", Some(&authorization));
+    assert_eq!(status, 200);
+    assert_eq!(listed["next_cursor"], serde_json::Value::Null);
+    let items = listed["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let mut ids = [good_id.to_string(), bad_id.to_string()];
+    ids.sort();
+    assert_eq!(items[0]["id"], ids[0]);
+    assert_eq!(items[1]["id"], ids[1]);
+    let available = items
+        .iter()
+        .find(|item| item["id"] == good_id.to_string())
+        .unwrap();
+    assert_eq!(available["name"], "Research");
+    assert_eq!(available["status"], "available");
+    let isolated = items
+        .iter()
+        .find(|item| item["id"] == bad_id.to_string())
+        .unwrap();
+    assert_eq!(isolated["name"], serde_json::Value::Null);
+    assert_eq!(isolated["status"], "isolated");
+    let (status, page) = get(
+        port,
+        &format!("/v1/workspaces?cursor={}", ids[0]),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["id"], ids[1]);
+    assert_eq!(
+        get(port, "/v1/workspaces?cursor=invalid", Some(&authorization)).0,
+        400
+    );
+    assert_eq!(
+        get(port, "/v1/workspaces?extra=1", Some(&authorization)).0,
+        400
+    );
+    let (status, body) = get(
+        port,
+        &format!("/v1/workspaces/{bad_id}"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 503);
+    assert_eq!(body["error"]["code"], "workspace_isolated");
+    assert_eq!(
+        get(port, "/v1/workspaces/invalid", Some(&authorization)).0,
+        404
+    );
+    assert_eq!(
+        get(
+            port,
+            "/v1/workspaces/00000000-0000-0000-0000-000000000000",
+            Some(&authorization)
+        )
+        .0,
+        404
+    );
+    assert_eq!(get(port, &format!("/v1/workspaces/{good_id}"), None).0, 401);
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn workspace_list_pages_after_one_hundred_items() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    for index in 0..101 {
+        WorkspaceOwner::create(&path.join("workspaces"), &format!("Workspace {index}"))
+            .unwrap()
+            .close()
+            .unwrap();
+    }
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+    let (status, first) = get(port, "/v1/workspaces", Some(&authorization));
+    assert_eq!(status, 200);
+    assert_eq!(first["items"].as_array().unwrap().len(), 100);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    assert_eq!(cursor, first["items"][99]["id"]);
+    let (status, second) = get(
+        port,
+        &format!("/v1/workspaces?cursor={cursor}"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(second["items"].as_array().unwrap().len(), 1);
+    assert!(second["items"][0]["id"].as_str().unwrap() > cursor);
+    assert_eq!(second["next_cursor"], serde_json::Value::Null);
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn workspace_create_and_rename_survive_restart() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let (status, created, headers) = response_with_body(
+        port,
+        "POST",
+        "/v1/workspaces",
+        Some(&authorization),
+        Some(r#"{"name":"Research"}"#),
+    );
+    assert_eq!(status, 201);
+    let workspace_id = created["id"].as_str().unwrap();
+    let route = format!("/v1/workspaces/{workspace_id}");
+    assert_eq!(header(&headers, "location"), route);
+    let initial_revision = header(&headers, "etag").to_owned();
+    assert_eq!(created["name"], "Research");
+    assert_eq!(get(port, &route, Some(&authorization)).1, created);
+    assert_eq!(
+        response_with_body(
+            port,
+            "POST",
+            "/v1/workspaces",
+            None,
+            Some(r#"{"name":"Nope"}"#)
+        )
+        .0,
+        401
+    );
+    assert_eq!(
+        response_with_body(
+            port,
+            "POST",
+            "/v1/workspaces",
+            Some(&authorization),
+            Some(r#"{"name":"","id":"client"}"#)
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        response_with_body(
+            port,
+            "POST",
+            "/v1/workspaces",
+            Some(&authorization),
+            Some(r#"{"name":""}"#)
+        )
+        .0,
+        422
+    );
+    let rename = r#"{"name":"Updated"}"#;
+    assert_eq!(
+        response_with_body(port, "PATCH", &route, Some(&authorization), Some(rename)).0,
+        428
+    );
+    assert_eq!(
+        response_with_precondition(
+            port,
+            "PATCH",
+            &route,
+            Some(&authorization),
+            Some(rename),
+            Some("wrong")
+        )
+        .0,
+        400
+    );
+    let (status, updated, headers) = response_with_precondition(
+        port,
+        "PATCH",
+        &route,
+        Some(&authorization),
+        Some(rename),
+        Some(&initial_revision),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(updated["id"], workspace_id);
+    assert_eq!(updated["name"], "Updated");
+    assert_ne!(header(&headers, "etag"), initial_revision);
+    let (status, error, _) = response_with_precondition(
+        port,
+        "PATCH",
+        &route,
+        Some(&authorization),
+        Some(rename),
+        Some(&initial_revision),
+    );
+    assert_eq!(status, 412);
+    assert_eq!(error["error"]["code"], "stale_revision");
+    assert_eq!(get(port, &route, Some(&authorization)).1["name"], "Updated");
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+
+    let mut restarted = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut restarted);
+    assert_eq!(get(port, &route, Some(&authorization)).1["name"], "Updated");
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(restarted.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn project_get_is_scoped_to_its_workspace() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let root = path.join("workspaces");
+    let mut first = WorkspaceOwner::create(&root, "First").unwrap();
+    let first_id = first.manifest().id;
+    let project = first.create_project("Research").unwrap();
+    let project_id = project.id;
+    first.close().unwrap();
+    let second = WorkspaceOwner::create(&root, "Second").unwrap();
+    let second_id = second.manifest().id;
+    second.close().unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let route = format!("/v1/workspaces/{first_id}/projects/{project_id}");
+    let (status, body, headers) = response(port, "GET", &route, Some(&authorization));
+    assert_eq!(status, 200);
+    assert_eq!(body["id"], project_id.to_string());
+    assert_eq!(body["workspace_id"], first_id.to_string());
+    assert_eq!(body["name"], "Research");
+    assert!(
+        headers
+            .lines()
+            .any(|line| line.to_ascii_lowercase().starts_with("etag: \""))
+    );
+    assert_eq!(get(port, &route, None).0, 401);
+    assert_eq!(
+        get(
+            port,
+            &format!("/v1/workspaces/{second_id}/projects/{project_id}"),
+            Some(&authorization)
+        )
+        .0,
+        404
+    );
+    assert_eq!(
+        get(
+            port,
+            &format!("/v1/workspaces/{first_id}/projects/default"),
+            Some(&authorization)
+        )
+        .0,
+        404
+    );
+    assert_eq!(
+        get(
+            port,
+            &format!("/v1/workspaces/{first_id}/projects/invalid"),
+            Some(&authorization)
+        )
+        .0,
+        404
+    );
+    fs::write(
+        root.join(first_id.to_string())
+            .join("projects")
+            .join(project_id.to_string())
+            .join("project.toml"),
+        "invalid",
+    )
+    .unwrap();
+    let (status, body) = get(port, &route, Some(&authorization));
+    assert_eq!(status, 503);
+    assert_eq!(body["error"]["code"], "project_unavailable");
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn project_list_pages_visible_projects() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let mut workspace = WorkspaceOwner::create(&path.join("workspaces"), "Research").unwrap();
+    let workspace_id = workspace.manifest().id;
+    for index in 0..101 {
+        workspace
+            .create_project(&format!("Project {index}"))
+            .unwrap();
+    }
+    workspace.close().unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let route = format!("/v1/workspaces/{workspace_id}/projects");
+    assert_eq!(get(port, &route, None).0, 401);
+    let (status, first) = get(port, &route, Some(&authorization));
+    assert_eq!(status, 200);
+    let items = first["items"].as_array().unwrap();
+    assert_eq!(items.len(), 100);
+    assert!(
+        items
+            .iter()
+            .all(|item| item["workspace_id"] == workspace_id.to_string())
+    );
+    assert!(items.iter().all(|item| item["id"] != "default"));
+    let cursor = first["next_cursor"].as_str().unwrap();
+    assert_eq!(cursor, items[99]["id"]);
+    let (status, second) = get(
+        port,
+        &format!("{route}?cursor={cursor}"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(second["items"].as_array().unwrap().len(), 1);
+    assert!(second["items"][0]["id"].as_str().unwrap() > cursor);
+    assert_eq!(second["next_cursor"], serde_json::Value::Null);
+    assert_eq!(
+        get(
+            port,
+            &format!("{route}?cursor=default"),
+            Some(&authorization)
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        get(port, &format!("{route}?extra=1"), Some(&authorization)).0,
+        400
+    );
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn project_create_validates_json_and_admission() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let workspace = WorkspaceOwner::create(&path.join("workspaces"), "Research").unwrap();
+    let workspace_id = workspace.manifest().id;
+    workspace.close().unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let route = format!("/v1/workspaces/{workspace_id}/projects");
+    let (status, created, headers) = response_with_body(
+        port,
+        "POST",
+        &route,
+        Some(&authorization),
+        Some(r#"{"name":"Notes"}"#),
+    );
+    assert_eq!(status, 201);
+    assert_eq!(created["workspace_id"], workspace_id.to_string());
+    assert_eq!(created["name"], "Notes");
+    let project_id = created["id"].as_str().unwrap();
+    assert!(
+        headers
+            .lines()
+            .any(|line| line.to_ascii_lowercase().starts_with("etag: \""))
+    );
+    assert!(
+        headers
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case(&format!("location: {route}/{project_id}")))
+    );
+    assert_eq!(
+        get(port, &format!("{route}/{project_id}"), Some(&authorization)).0,
+        200
+    );
+    let project_route = format!("{route}/{project_id}");
+    let revision = header(&headers, "etag").to_owned();
+    let rename = r#"{"name":"Renamed"}"#;
+    assert_eq!(
+        response_with_body(
+            port,
+            "PATCH",
+            &project_route,
+            Some(&authorization),
+            Some(rename)
+        )
+        .0,
+        428
+    );
+    let (status, renamed, next_headers) = response_with_precondition(
+        port,
+        "PATCH",
+        &project_route,
+        Some(&authorization),
+        Some(rename),
+        Some(&revision),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(renamed["name"], "Renamed");
+    assert_ne!(header(&next_headers, "etag"), revision);
+    let (status, error, _) = response_with_precondition(
+        port,
+        "PATCH",
+        &project_route,
+        Some(&authorization),
+        Some(rename),
+        Some(&revision),
+    );
+    assert_eq!(status, 412);
+    assert_eq!(error["error"]["code"], "stale_revision");
+    assert_eq!(
+        response_with_body(port, "POST", &route, None, Some(r#"{"name":"Nope"}"#)).0,
+        401
+    );
+    for body in [r#"{"name":"Notes","id":"client"}"#, r#"{"name":"#] {
+        let (status, result, _) =
+            response_with_body(port, "POST", &route, Some(&authorization), Some(body));
+        assert_eq!(status, 400);
+        assert_eq!(result["error"]["code"], "invalid_json");
+    }
+    let (status, result, _) = response_with_body(
+        port,
+        "POST",
+        &route,
+        Some(&authorization),
+        Some(r#"{"name":""}"#),
+    );
+    assert_eq!(status, 422);
+    assert_eq!(result["error"]["code"], "invalid_request");
+    let large = format!("{{\"name\":\"{}\"}}", "a".repeat(64 * 1024));
+    let (status, result, _) =
+        response_with_body(port, "POST", &route, Some(&authorization), Some(&large));
+    assert_eq!(status, 413);
+    assert_eq!(result["error"]["code"], "body_too_large");
+    assert!(invoke(&path, &["maintenance", "enter"]).status.success());
+    let (status, result, _) = response_with_body(
+        port,
+        "POST",
+        &route,
+        Some(&authorization),
+        Some(r#"{"name":"Later"}"#),
+    );
+    assert_eq!(status, 503);
+    assert_eq!(result["error"]["code"], "maintenance");
+    assert_eq!(
+        get(port, &format!("{route}/{project_id}"), Some(&authorization)).0,
+        200
+    );
+    assert!(invoke(&path, &["maintenance", "leave"]).status.success());
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn agent_create_and_replace_require_valid_inputs_and_revision() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let workspace = WorkspaceOwner::create(&path.join("workspaces"), "Research").unwrap();
+    let workspace_id = workspace.manifest().id;
+    workspace.close().unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let route = format!("/v1/workspaces/{workspace_id}/agents");
+    let input = r#"{"name":"Assistant","model":{"provider":"example","name":"model"},"options":{},"capabilities":[]}"#;
+    let (status, created, headers) =
+        response_with_body(port, "POST", &route, Some(&authorization), Some(input));
+    assert_eq!(status, 201);
+    let agent_id = created["id"].as_str().unwrap();
+    let agent_route = format!("{route}/{agent_id}");
+    assert_eq!(header(&headers, "location"), agent_route);
+    let revision = header(&headers, "etag").to_owned();
+    assert_eq!(get(port, &agent_route, Some(&authorization)).1, created);
+    let replacement = r#"{"name":"Updated","model":{"provider":"example","name":"next"},"options":{},"capabilities":[]}"#;
+    assert_eq!(
+        response_with_body(
+            port,
+            "PUT",
+            &agent_route,
+            Some(&authorization),
+            Some(replacement)
+        )
+        .0,
+        428
+    );
+    let (status, updated, next_headers) = response_with_precondition(
+        port,
+        "PUT",
+        &agent_route,
+        Some(&authorization),
+        Some(replacement),
+        Some(&revision),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(updated["id"], agent_id);
+    assert_eq!(updated["name"], "Updated");
+    assert_eq!(updated["model"]["name"], "next");
+    assert_ne!(header(&next_headers, "etag"), revision);
+    let (status, error, _) = response_with_precondition(
+        port,
+        "PUT",
+        &agent_route,
+        Some(&authorization),
+        Some(replacement),
+        Some(&revision),
+    );
+    assert_eq!(status, 412);
+    assert_eq!(error["error"]["code"], "stale_revision");
+    for invalid in [
+        r#"{"name":"A","model":{"provider":"p","name":"m"},"options":{},"capabilities":[],"id":"client"}"#,
+        r#"{"name":"A","model":{"provider":"p","name":"m","extra":1},"options":{},"capabilities":[]}"#,
+    ] {
+        assert_eq!(
+            response_with_body(port, "POST", &route, Some(&authorization), Some(invalid)).0,
+            400
+        );
+    }
+    for invalid in [
+        r#"{"name":"A","model":{"provider":"p","name":"m"},"options":{"temperature":1},"capabilities":[]}"#,
+        r#"{"name":"A","model":{"provider":"p","name":"m"},"options":{},"capabilities":["file"]}"#,
+    ] {
+        assert_eq!(
+            response_with_body(port, "POST", &route, Some(&authorization), Some(invalid)).0,
+            422
+        );
+    }
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn agent_get_is_scoped_to_its_workspace() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let root = path.join("workspaces");
+    let mut first = WorkspaceOwner::create(&root, "First").unwrap();
+    let first_id = first.manifest().id;
+    let agent = first
+        .create_agent(AgentInput {
+            name: "Assistant".into(),
+            model: ModelReference {
+                provider: "example".into(),
+                name: "model".into(),
+            },
+            options: Default::default(),
+            capabilities: Vec::new(),
+        })
+        .unwrap();
+    let agent_id = agent.id;
+    first.close().unwrap();
+    let second = WorkspaceOwner::create(&root, "Second").unwrap();
+    let second_id = second.manifest().id;
+    second.close().unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let route = format!("/v1/workspaces/{first_id}/agents/{agent_id}");
+    let (status, body, headers) = response(port, "GET", &route, Some(&authorization));
+    assert_eq!(status, 200);
+    assert_eq!(body["id"], agent_id.to_string());
+    assert_eq!(body["workspace_id"], first_id.to_string());
+    assert_eq!(body["name"], "Assistant");
+    assert_eq!(body["model"]["provider"], "example");
+    assert_eq!(body["model"]["name"], "model");
+    assert_eq!(body["options"], serde_json::json!({}));
+    assert_eq!(body["capabilities"], serde_json::json!([]));
+    assert!(
+        headers
+            .lines()
+            .any(|line| line.to_ascii_lowercase().starts_with("etag: \""))
+    );
+    assert_eq!(get(port, &route, None).0, 401);
+    assert_eq!(
+        get(
+            port,
+            &format!("/v1/workspaces/{second_id}/agents/{agent_id}"),
+            Some(&authorization)
+        )
+        .0,
+        404
+    );
+    assert_eq!(
+        get(
+            port,
+            &format!("/v1/workspaces/{first_id}/agents/invalid"),
+            Some(&authorization)
+        )
+        .0,
+        404
+    );
+    fs::write(
+        root.join(first_id.to_string())
+            .join("agents")
+            .join(format!("{agent_id}.toml")),
+        "invalid",
+    )
+    .unwrap();
+    let (status, body) = get(port, &route, Some(&authorization));
+    assert_eq!(status, 503);
+    assert_eq!(body["error"]["code"], "agent_unavailable");
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn agent_list_pages_valid_definitions() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let mut workspace = WorkspaceOwner::create(&path.join("workspaces"), "Research").unwrap();
+    let workspace_id = workspace.manifest().id;
+    for index in 0..101 {
+        workspace
+            .create_agent(AgentInput {
+                name: format!("Assistant {index}"),
+                model: ModelReference {
+                    provider: "example".into(),
+                    name: "model".into(),
+                },
+                options: Default::default(),
+                capabilities: Vec::new(),
+            })
+            .unwrap();
+    }
+    workspace.close().unwrap();
+    fs::write(
+        path.join("workspaces")
+            .join(workspace_id.to_string())
+            .join("agents")
+            .join(format!("{}.toml", WorkspaceId::generate())),
+        "invalid",
+    )
+    .unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let route = format!("/v1/workspaces/{workspace_id}/agents");
+    assert_eq!(get(port, &route, None).0, 401);
+    let (status, first) = get(port, &route, Some(&authorization));
+    assert_eq!(status, 200);
+    let items = first["items"].as_array().unwrap();
+    assert_eq!(items.len(), 100);
+    assert!(
+        items
+            .iter()
+            .all(|item| item["workspace_id"] == workspace_id.to_string())
+    );
+    assert!(
+        items
+            .iter()
+            .all(|item| item["model"]["provider"] == "example")
+    );
+    let cursor = first["next_cursor"].as_str().unwrap();
+    assert_eq!(cursor, items[99]["id"]);
+    let (status, second) = get(
+        port,
+        &format!("{route}?cursor={cursor}"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(second["items"].as_array().unwrap().len(), 1);
+    assert!(second["items"][0]["id"].as_str().unwrap() > cursor);
+    assert_eq!(second["next_cursor"], serde_json::Value::Null);
+    assert_eq!(
+        get(
+            port,
+            &format!("{route}?cursor=invalid"),
+            Some(&authorization)
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        get(port, &format!("{route}?extra=1"), Some(&authorization)).0,
+        400
+    );
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn session_create_checks_parent_references_and_default_project() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let root = path.join("workspaces");
+    let mut workspace = WorkspaceOwner::create(&root, "Research").unwrap();
+    let workspace_id = workspace.manifest().id;
+    let agent_id = workspace
+        .create_agent(AgentInput {
+            name: "Assistant".into(),
+            model: ModelReference {
+                provider: "example".into(),
+                name: "model".into(),
+            },
+            options: Default::default(),
+            capabilities: Vec::new(),
+        })
+        .unwrap()
+        .id;
+    let project_id = workspace.create_project("Specific").unwrap().id;
+    workspace.close().unwrap();
+    let other = WorkspaceOwner::create(&root, "Other").unwrap();
+    let other_id = other.manifest().id;
+    other.close().unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let route = format!("/v1/workspaces/{workspace_id}/sessions");
+    for input in [
+        format!(r#"{{"agent_id":"{agent_id}"}}"#),
+        format!(r#"{{"agent_id":"{agent_id}","project_id":null}}"#),
+    ] {
+        let (status, created, headers) =
+            response_with_body(port, "POST", &route, Some(&authorization), Some(&input));
+        assert_eq!(status, 201);
+        assert_eq!(created["project_id"], serde_json::Value::Null);
+        assert_eq!(created["agent_id"], agent_id.to_string());
+        assert_eq!(created["revision"], 0);
+        assert_eq!(header(&headers, "etag"), "\"0\"");
+        let session_route = format!("{route}/{}", created["id"].as_str().unwrap());
+        assert_eq!(header(&headers, "location"), session_route);
+        assert_eq!(get(port, &session_route, Some(&authorization)).1, created);
+    }
+    let input = format!(r#"{{"agent_id":"{agent_id}","project_id":"{project_id}"}}"#);
+    let (status, selected, _) =
+        response_with_body(port, "POST", &route, Some(&authorization), Some(&input));
+    assert_eq!(status, 201);
+    assert_eq!(selected["project_id"], project_id.to_string());
+    assert_eq!(
+        get(port, &route, Some(&authorization)).1["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let other_route = format!("/v1/workspaces/{other_id}/sessions");
+    assert_eq!(
+        response_with_body(
+            port,
+            "POST",
+            &other_route,
+            Some(&authorization),
+            Some(&input)
+        )
+        .0,
+        404
+    );
+    for invalid in [
+        r#"{"agent_id":"invalid"}"#,
+        &format!(r#"{{"agent_id":"{agent_id}","project_id":"default"}}"#),
+    ] {
+        assert_eq!(
+            response_with_body(port, "POST", &route, Some(&authorization), Some(invalid)).0,
+            422
+        );
+    }
+    assert_eq!(
+        response_with_body(
+            port,
+            "POST",
+            &route,
+            Some(&authorization),
+            Some(&format!(r#"{{"agent_id":"{agent_id}","id":"client"}}"#))
+        )
+        .0,
+        400
+    );
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn session_get_exposes_project_selection_and_revision() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let root = path.join("workspaces");
+    let mut workspace = WorkspaceOwner::create(&root, "Research").unwrap();
+    let workspace_id = workspace.manifest().id;
+    let agent_id = workspace
+        .create_agent(AgentInput {
+            name: "Assistant".into(),
+            model: ModelReference {
+                provider: "example".into(),
+                name: "model".into(),
+            },
+            options: Default::default(),
+            capabilities: Vec::new(),
+        })
+        .unwrap()
+        .id;
+    let project_id = workspace.create_project("Specific").unwrap().id;
+    let default_session = workspace.create_session(None, agent_id).unwrap();
+    let project_session = workspace
+        .create_session(Some(project_id), agent_id)
+        .unwrap();
+    workspace.close().unwrap();
+    let second = WorkspaceOwner::create(&root, "Other").unwrap();
+    let second_id = second.manifest().id;
+    second.close().unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let route = format!(
+        "/v1/workspaces/{workspace_id}/sessions/{}",
+        default_session.id
+    );
+    assert_eq!(get(port, &route, None).0, 401);
+    let (status, body) = get(port, &route, Some(&authorization));
+    assert_eq!(status, 200);
+    assert_eq!(body["id"], default_session.id.to_string());
+    assert_eq!(body["workspace_id"], workspace_id.to_string());
+    assert_eq!(body["agent_id"], agent_id.to_string());
+    assert_eq!(body["project_id"], serde_json::Value::Null);
+    assert_eq!(body["revision"], 0);
+    assert!(body["created_at"].as_str().unwrap().ends_with('Z'));
+    assert!(body["updated_at"].as_str().unwrap().ends_with('Z'));
+    let project_route = format!(
+        "/v1/workspaces/{workspace_id}/sessions/{}",
+        project_session.id
+    );
+    assert_eq!(
+        get(port, &project_route, Some(&authorization)).1["project_id"],
+        project_id.to_string()
+    );
+    assert_eq!(
+        get(
+            port,
+            &format!("/v1/workspaces/{second_id}/sessions/{}", default_session.id),
+            Some(&authorization)
+        )
+        .0,
+        404
+    );
+    assert_eq!(
+        get(
+            port,
+            &format!(
+                "/v1/workspaces/{workspace_id}/sessions/{}",
+                SessionId::generate()
+            ),
+            Some(&authorization)
+        )
+        .0,
+        404
+    );
+    assert_eq!(
+        get(
+            port,
+            &format!("/v1/workspaces/{workspace_id}/sessions/invalid"),
+            Some(&authorization)
+        )
+        .0,
+        404
+    );
+    let list_route = format!("/v1/workspaces/{workspace_id}/sessions");
+    let (status, all) = get(port, &list_route, Some(&authorization));
+    assert_eq!(status, 200);
+    assert_eq!(all["items"].as_array().unwrap().len(), 2);
+    let (status, defaults) = get(
+        port,
+        &format!("{list_route}?project_id=default"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(defaults["items"].as_array().unwrap().len(), 1);
+    assert_eq!(defaults["items"][0]["id"], default_session.id.to_string());
+    let (status, selected) = get(
+        port,
+        &format!("{list_route}?project_id={project_id}"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(selected["items"].as_array().unwrap().len(), 1);
+    assert_eq!(selected["items"][0]["id"], project_session.id.to_string());
+    assert_eq!(get(port, &list_route, None).0, 401);
+    assert_eq!(
+        get(
+            port,
+            &format!("{list_route}?cursor=invalid"),
+            Some(&authorization)
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        get(
+            port,
+            &format!("{list_route}?project_id=invalid"),
+            Some(&authorization)
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        get(port, &format!("{list_route}?extra=1"), Some(&authorization)).0,
+        400
+    );
+    assert_eq!(
+        get(
+            port,
+            &format!("/v1/workspaces/{second_id}/sessions?project_id={project_id}"),
+            Some(&authorization)
+        )
+        .0,
+        404
+    );
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn session_list_pages_over_one_hundred_rows() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let mut workspace = WorkspaceOwner::create(&path.join("workspaces"), "Research").unwrap();
+    let workspace_id = workspace.manifest().id;
+    let agent_id = workspace
+        .create_agent(AgentInput {
+            name: "Assistant".into(),
+            model: ModelReference {
+                provider: "example".into(),
+                name: "model".into(),
+            },
+            options: Default::default(),
+            capabilities: Vec::new(),
+        })
+        .unwrap()
+        .id;
+    let project_id = workspace.create_project("Specific").unwrap().id;
+    for _ in 0..101 {
+        workspace.create_session(None, agent_id).unwrap();
+    }
+    workspace
+        .create_session(Some(project_id), agent_id)
+        .unwrap();
+    workspace.close().unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let route = format!("/v1/workspaces/{workspace_id}/sessions");
+    let (status, first) = get(port, &route, Some(&authorization));
+    assert_eq!(status, 200);
+    let items = first["items"].as_array().unwrap();
+    assert_eq!(items.len(), 100);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    assert_eq!(cursor, items[99]["id"]);
+    let (status, second) = get(
+        port,
+        &format!("{route}?cursor={cursor}"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(second["items"].as_array().unwrap().len(), 2);
+    assert!(second["items"][0]["id"].as_str().unwrap() > cursor);
+    assert_eq!(second["next_cursor"], serde_json::Value::Null);
+    let (status, selected) = get(
+        port,
+        &format!("{route}?project_id={project_id}"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(selected["items"].as_array().unwrap().len(), 1);
+    let (status, defaults) = get(
+        port,
+        &format!("{route}?project_id=default"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(defaults["items"].as_array().unwrap().len(), 100);
+    let cursor = defaults["next_cursor"].as_str().unwrap();
+    let (status, remaining) = get(
+        port,
+        &format!("{route}?project_id=default&cursor={cursor}"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(remaining["items"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["next_cursor"], serde_json::Value::Null);
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+fn get(port: u16, path: &str, authorization: Option<&str>) -> (u16, serde_json::Value) {
+    request(port, "GET", path, authorization)
+}
+
+#[test]
+fn health_requires_the_current_instance_token() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let first = invoke(&path, &["api", "token", "create"]);
+    assert!(first.status.success());
+    let first = String::from_utf8(first.stdout).unwrap();
+    let first = first.trim();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    for authorization in [None, Some("Bearer malformed"), Some("Basic wrong")] {
+        let (status, body) = get(port, "/v1/health", authorization);
+        assert_eq!(status, 401);
+        assert_eq!(body["error"]["code"], "unauthorized");
+    }
+    let (status, body) = get(port, "/v1/health", Some(&format!("Bearer {first}")));
+    assert_eq!(status, 200);
+    assert_eq!(body["api_version"], 1);
+    assert_eq!(body["status"]["ready"], true);
+    assert_eq!(get(port, "/v1/missing", None).0, 401);
+    let (status, body) = get(port, "/v1/missing", Some(&format!("Bearer {first}")));
+    assert_eq!(status, 404);
+    assert_eq!(body["error"]["code"], "not_found");
+    for path in [
+        "/v1/status",
+        "/v1/config",
+        "/v1/maintenance",
+        "/v1/api/token",
+    ] {
+        assert_eq!(get(port, path, Some(&format!("Bearer {first}"))).0, 404);
+    }
+    assert_eq!(
+        request(port, "POST", "/v1/stop", Some(&format!("Bearer {first}"))).0,
+        404
+    );
+    assert_eq!(request(port, "POST", "/v1/health", None).0, 401);
+    let (status, body) = request(port, "POST", "/v1/health", Some(&format!("Bearer {first}")));
+    assert_eq!(status, 405);
+    assert_eq!(body["error"]["code"], "method_not_allowed");
+
+    let second = invoke(&path, &["api", "token", "rotate"]);
+    assert!(second.status.success());
+    let second = String::from_utf8(second.stdout).unwrap();
+    assert_eq!(
+        get(port, "/v1/health", Some(&format!("Bearer {first}"))).0,
+        401
+    );
+    assert_eq!(
+        get(
+            port,
+            "/v1/health",
+            Some(&format!("Bearer {}", second.trim()))
+        )
+        .0,
+        200
+    );
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn occupied_port_prevents_readiness() {
+    let path = home();
+    init(&path);
+    let _occupied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = _occupied.local_addr().unwrap().port();
+    let config_path = path.join("config.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    fs::write(
+        config_path,
+        config.replace("127.0.0.1:8765", &format!("127.0.0.1:{port}")),
+    )
+    .unwrap();
+    let owner = invoke(&path, &["run"]);
+    assert_eq!(owner.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&owner.stderr).contains("API bind"));
+    assert!(
+        !ethos_core::state::inspect(&path.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn two_instances_serve_distinct_ports_and_credentials() {
+    let first_home = home();
+    let second_home = home();
+    init(&first_home);
+    init(&second_home);
+    let first_port = network::assign_api_port(&first_home);
+    let second_port = network::assign_api_port(&second_home);
+    assert_ne!(first_port, second_port);
+    let first_token =
+        String::from_utf8(invoke(&first_home, &["api", "token", "create"]).stdout).unwrap();
+    let second_token =
+        String::from_utf8(invoke(&second_home, &["api", "token", "create"]).stdout).unwrap();
+    let first_auth = format!("Bearer {}", first_token.trim());
+    let second_auth = format!("Bearer {}", second_token.trim());
+    let start = |path: &Path| {
+        Running(
+            Command::new(env!("CARGO_BIN_EXE_ethos"))
+                .arg("--home")
+                .arg(path)
+                .arg("run")
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut first = start(&first_home);
+    let mut second = start(&second_home);
+    wait_ready(&first_home, &mut first);
+    wait_ready(&second_home, &mut second);
+    assert_eq!(get(first_port, "/v1/health", Some(&first_auth)).0, 200);
+    assert_eq!(get(second_port, "/v1/health", Some(&second_auth)).0, 200);
+    assert_eq!(get(first_port, "/v1/health", Some(&second_auth)).0, 401);
+    assert_eq!(get(second_port, "/v1/health", Some(&first_auth)).0, 401);
+    assert_eq!(
+        response_with_body(
+            first_port,
+            "POST",
+            "/v1/workspaces",
+            Some(&first_auth),
+            Some(r#"{"name":"First"}"#)
+        )
+        .0,
+        201
+    );
+    assert_eq!(
+        get(first_port, "/v1/workspaces", Some(&first_auth)).1["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        get(second_port, "/v1/workspaces", Some(&second_auth)).1["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(invoke(&first_home, &["stop"]).status.success());
+    assert!(invoke(&second_home, &["stop"]).status.success());
+    assert!(first.0.wait().unwrap().success());
+    assert!(second.0.wait().unwrap().success());
+    fs::remove_dir_all(first_home).unwrap();
+    fs::remove_dir_all(second_home).unwrap();
+}
+
+#[test]
+fn concurrent_clients_create_distinct_projects() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = String::from_utf8(invoke(&path, &["api", "token", "create"]).stdout).unwrap();
+    let authorization = format!("Bearer {}", token.trim());
+    let workspace = WorkspaceOwner::create(&path.join("workspaces"), "Research").unwrap();
+    let workspace_id = workspace.manifest().id;
+    workspace.close().unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+    let route = format!("/v1/workspaces/{workspace_id}/projects");
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            response_with_body(
+                port,
+                "POST",
+                &route,
+                Some(&authorization),
+                Some(r#"{"name":"First"}"#),
+            )
+        });
+        let second = scope.spawn(|| {
+            response_with_body(
+                port,
+                "POST",
+                &route,
+                Some(&authorization),
+                Some(r#"{"name":"Second"}"#),
+            )
+        });
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert_eq!(first.0, 201);
+    assert_eq!(second.0, 201);
+    assert_ne!(first.1["id"], second.1["id"]);
+    let listed = get(port, &route, Some(&authorization)).1;
+    assert_eq!(listed["items"].as_array().unwrap().len(), 2);
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(feature = "test-fixtures")]
+fn session_fault_home(
+    fault: &str,
+    grace_seconds: u16,
+) -> (
+    std::path::PathBuf,
+    u16,
+    String,
+    WorkspaceId,
+    ethos_domain::workspace::agent::AgentId,
+    std::path::PathBuf,
+    Running,
+) {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let config_path = path.join("config.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    fs::write(
+        config_path,
+        config.replace(
+            "grace_seconds = 30",
+            &format!("grace_seconds = {grace_seconds}"),
+        ),
+    )
+    .unwrap();
+    let token = String::from_utf8(invoke(&path, &["api", "token", "create"]).stdout).unwrap();
+    let authorization = format!("Bearer {}", token.trim());
+    let mut workspace = WorkspaceOwner::create(&path.join("workspaces"), "Research").unwrap();
+    let workspace_id = workspace.manifest().id;
+    let agent_id = workspace
+        .create_agent(AgentInput {
+            name: "Assistant".into(),
+            model: ModelReference {
+                provider: "example".into(),
+                name: "model".into(),
+            },
+            options: Default::default(),
+            capabilities: Vec::new(),
+        })
+        .unwrap()
+        .id;
+    workspace.close().unwrap();
+    let signal = path.join("session-entered");
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .env("ETHOS_TEST_FAULT", fault)
+            .env("ETHOS_TEST_SIGNAL", &signal)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+    (
+        path,
+        port,
+        authorization,
+        workspace_id,
+        agent_id,
+        signal,
+        owner,
+    )
+}
+
+#[cfg(feature = "test-fixtures")]
+fn wait_signal(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "fixture did not enter session work"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(feature = "test-fixtures")]
+fn terminate(owner: &Running) {
+    assert!(
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(owner.0.id().to_string())
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn admitted_session_finishes_during_orderly_shutdown() {
+    let (path, port, authorization, workspace_id, agent_id, signal, mut owner) =
+        session_fault_home("delay_session_create", 3);
+    let route = format!("/v1/workspaces/{workspace_id}/sessions");
+    let body = format!(r#"{{"agent_id":"{agent_id}"}}"#);
+    let request = std::thread::spawn(move || {
+        response_with_body(port, "POST", &route, Some(&authorization), Some(&body))
+    });
+    wait_signal(&signal);
+    terminate(&owner);
+    let (status, created, _) = request.join().unwrap();
+    assert_eq!(status, 201);
+    assert!(owner.0.wait().unwrap().success());
+    assert!(
+        ethos_core::state::inspect(&path.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+    let workspace = WorkspaceOwner::open(&path.join("workspaces"), workspace_id).unwrap();
+    let session_id: SessionId = created["id"].as_str().unwrap().parse().unwrap();
+    assert!(workspace.session(session_id).is_ok());
+    workspace.close().unwrap();
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn maintenance_rejects_new_session_while_admitted_one_finishes() {
+    let (path, port, authorization, workspace_id, agent_id, signal, mut owner) =
+        session_fault_home("delay_session_create", 3);
+    let route = format!("/v1/workspaces/{workspace_id}/sessions");
+    let body = format!(r#"{{"agent_id":"{agent_id}"}}"#);
+    let first_route = route.clone();
+    let first_body = body.clone();
+    let first_auth = authorization.clone();
+    let first = std::thread::spawn(move || {
+        response_with_body(
+            port,
+            "POST",
+            &first_route,
+            Some(&first_auth),
+            Some(&first_body),
+        )
+    });
+    wait_signal(&signal);
+    assert!(invoke(&path, &["maintenance", "enter"]).status.success());
+    let (status, rejected, _) =
+        response_with_body(port, "POST", &route, Some(&authorization), Some(&body));
+    assert_eq!(status, 503);
+    assert_eq!(rejected["error"]["code"], "maintenance");
+    assert_eq!(get(port, "/v1/health", Some(&authorization)).0, 200);
+    assert_eq!(first.join().unwrap().0, 201);
+    assert_eq!(
+        get(port, &route, Some(&authorization)).1["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(invoke(&path, &["maintenance", "leave"]).status.success());
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn blocked_database_work_expires_dirty_and_releases_locks_on_exit() {
+    let (path, port, authorization, workspace_id, agent_id, signal, mut owner) =
+        session_fault_home("block_session_create", 1);
+    let route = format!("/v1/workspaces/{workspace_id}/sessions");
+    let body = format!(r#"{{"agent_id":"{agent_id}"}}"#);
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(stream, "POST {route} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {authorization}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    wait_signal(&signal);
+    assert!(WorkspaceOwner::open(&path.join("workspaces"), workspace_id).is_err());
+    terminate(&owner);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        if let Some(status) = owner.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "blocked work exceeded the shutdown deadline"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(4));
+    assert!(
+        !ethos_core::state::inspect(&path.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+    let workspace = WorkspaceOwner::open(&path.join("workspaces"), workspace_id).unwrap();
+    assert!(workspace.sessions(None).unwrap().is_empty());
+    workspace.close().unwrap();
+    drop(stream);
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn unexpected_api_exit_fails_the_owner_closed() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = String::from_utf8(invoke(&path, &["api", "token", "create"]).stdout).unwrap();
+    let authorization = format!("Bearer {}", token.trim());
+    let trigger = path.join("api-exit");
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .env("ETHOS_TEST_FAULT", "api_exit")
+            .env("ETHOS_TEST_TRIGGER", &trigger)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+    assert_eq!(get(port, "/v1/health", Some(&authorization)).0, 200);
+    fs::write(trigger, b"exit").unwrap();
+    assert_eq!(owner.0.wait().unwrap().code(), Some(4));
+    assert!(
+        !ethos_core::state::inspect(&path.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+    fs::remove_dir_all(path).unwrap();
+}

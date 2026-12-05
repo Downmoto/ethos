@@ -3,6 +3,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "support/network.rs"]
+mod network;
+
 fn invoke(home: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_ethos"))
         .arg("--home")
@@ -63,6 +66,7 @@ fn configured_log_level_filters_daemon_events() {
         "schema_version = 1\n[logging]\nlevel = \"off\"\n",
     )
     .unwrap();
+    network::assign_api_port(&home);
     let log_path = home.with_extension("stderr");
     let log = fs::File::create(&log_path).unwrap();
     let mut owner = Running(

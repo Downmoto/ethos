@@ -1,6 +1,7 @@
 //! Foreground instance ownership, service startup, and signal-driven shutdown.
 
 use crate::{
+    api::ApiService,
     control::{self, Control},
     service_catalog,
     workspace_service::WorkspaceService,
@@ -10,7 +11,7 @@ use ethos_core::{
     config::{self, LogLevel, ResolvedConfig},
     health::Health,
     home::Home,
-    lifecycle::{Registry, Service, StopOutcome},
+    lifecycle::{Registry, Service, ServiceCause, StopOutcome},
     state::{self, InstanceState},
     token::ActiveCredential,
 };
@@ -88,11 +89,17 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
         owner.prior.run_generation + 1,
     );
     let credential = ActiveCredential::new(state::api_credential_hash(&owner.home.state_path())?);
-    let mut control = Control::new(owner.home.control_path(), credential);
+    let mut control = Control::new(owner.home.control_path(), credential.clone());
     let (workspace, workspace_handle) = WorkspaceService::new(owner.home.workspaces_path());
+    let (api, api_handle) = ApiService::new(
+        owner.config.config.api.listen,
+        credential,
+        workspace_handle.clone(),
+    );
     let services = Arc::new(Mutex::new(Registry::new(service_catalog::registered(
         control.clone(),
         workspace,
+        api,
     )?)?));
     let startup_grace = Duration::from_secs(u64::from(owner.config.config.shutdown.grace_seconds));
     let startup_services = Arc::clone(&services);
@@ -104,6 +111,8 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
             .start_all(interrupted, Instant::now() + startup_grace)
     });
     let mut serving = Box::pin(control.serve(&health, &services, &mut owner.config, &owner.home));
+    let mut api_task = tokio::spawn(api_handle.serve(health.clone()));
+    let mut api_failed = false;
     let startup_event = tokio::select! {
         result = &mut startup => {
             match result
@@ -119,6 +128,10 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
             }
         }
         result = &mut serving => StartupEvent::Shutdown(result.map(Some)),
+        result = &mut api_task => {
+            api_failed = true;
+            StartupEvent::Shutdown(Err(api_exit(result)))
+        }
         _ = interrupt.recv() => StartupEvent::Shutdown(Ok(None)),
         _ = terminate.recv() => StartupEvent::Shutdown(Ok(None)),
     };
@@ -132,6 +145,10 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
                 _ = interrupt.recv() => Ok(None),
                 _ = terminate.recv() => Ok(None),
                 result = &mut serving => result.map(Some),
+                result = &mut api_task => {
+                    api_failed = true;
+                    Err(api_exit(result))
+                },
             };
             (request, None)
         }
@@ -142,7 +159,15 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
     let deadline = startup_deadline.unwrap_or_else(|| {
         Instant::now() + Duration::from_secs(u64::from(owner.config.config.shutdown.grace_seconds))
     });
-    health.begin_stop()?;
+    if api_failed {
+        health.fail_closed(ServiceCause {
+            service: crate::api::NAME,
+            code: ErrorCode::CriticalFailure,
+            resource_id: None,
+        })?;
+    } else {
+        health.begin_stop()?;
+    }
     control.drain_credentials(deadline).await;
     if startup_deadline.is_some() {
         match tokio::time::timeout(
@@ -196,6 +221,11 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
     };
     // An unknown dependent may have stopped registry teardown before control.
     let control_cleanup = control.stop(deadline);
+    if outcome == StopOutcome::Unknown || health.active_count() != 0 {
+        // Unresolved work may still own SQLite or an admission permit.
+        eprintln!("critical_failure: service outcome or admitted work is unresolved");
+        std::process::exit(4);
+    }
     // The prior dirty marker remains until every authoritative outcome is known.
     let result = if let Some(error) = serving_error {
         Err(error)
@@ -205,11 +235,6 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
         Err(Error::new(
             ErrorCode::DeadlineExpired,
             "shutdown deadline expired",
-        ))
-    } else if outcome == StopOutcome::Unknown || health.active_count() != 0 {
-        Err(Error::new(
-            ErrorCode::CriticalFailure,
-            "service outcome or admitted work is unresolved",
         ))
     } else {
         #[cfg(feature = "test-fixtures")]
@@ -225,4 +250,15 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
         tracing::warn!(code = %error.code, message = %error.message, "stop response failed");
     }
     result
+}
+
+fn api_exit(result: Result<Result<(), Error>, tokio::task::JoinError>) -> Error {
+    match result {
+        Ok(Ok(())) => Error::new(
+            ErrorCode::CriticalFailure,
+            "API listener exited unexpectedly",
+        ),
+        Ok(Err(error)) => error,
+        Err(error) => Error::new(ErrorCode::CriticalFailure, format!("API task: {error}")),
+    }
 }

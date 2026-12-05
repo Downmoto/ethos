@@ -137,9 +137,21 @@ impl Health {
 
     /// Publishes stopping and closes admission before service shutdown.
     pub fn begin_stop(&self) -> Result<(), Error> {
+        self.transition_to_stopping(None)
+    }
+
+    /// Closes admission after a critical runtime failure and records its cause.
+    pub fn fail_closed(&self, cause: ServiceCause) -> Result<(), Error> {
+        self.transition_to_stopping(Some(cause))
+    }
+
+    fn transition_to_stopping(&self, cause: Option<ServiceCause>) -> Result<(), Error> {
         let mut inner = self.0.lock().unwrap();
         if matches!(inner.state, State::Stopped | State::Failed) {
             return Err(invalid_transition(inner.state));
+        }
+        if let Some(cause) = cause {
+            inner.degraded.push(cause);
         }
         inner.state = State::Stopping;
         Ok(())
@@ -241,5 +253,29 @@ mod tests {
             status.degraded[0].resource_id.as_deref(),
             Some("11111111-1111-1111-1111-111111111111")
         );
+    }
+
+    #[test]
+    fn critical_runtime_failure_closes_admission_and_records_cause() {
+        let health = Health::new("instance".into(), 1);
+        health.publish_ready(Vec::new()).unwrap();
+        let admitted = health.admit().unwrap();
+        health
+            .fail_closed(ServiceCause {
+                service: "api",
+                code: ErrorCode::CriticalFailure,
+                resource_id: None,
+            })
+            .unwrap();
+        let status = health.status();
+        assert_eq!(status.state, State::Stopping);
+        assert!(status.live);
+        assert!(!status.ready && !status.admitting);
+        assert_eq!(status.degraded[0].service, "api");
+        assert!(health.admit().is_err());
+        assert_eq!(health.active_count(), 1);
+        drop(admitted);
+        health.finish_stop(false).unwrap();
+        assert_eq!(health.status().state, State::Failed);
     }
 }

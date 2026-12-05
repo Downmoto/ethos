@@ -6,7 +6,7 @@ use super::{
     database::WorkspaceDatabase,
     project::{ProjectId, ProjectListing, ProjectManifest},
     revision::{self, FileRevision},
-    session::{Session, SessionId},
+    session::{Session, SessionId, SessionPage},
 };
 use ethos_core::{Error, ErrorCode, home::validate_private_path};
 use std::fs::{self, File, OpenOptions};
@@ -268,6 +268,19 @@ impl WorkspaceOwner {
             self.project(id)?;
         }
         self.database.list_sessions(self.manifest.id, project_id)
+    }
+
+    /// Reads one SQL-backed page, after validating an optional project filter.
+    pub fn session_page(
+        &self,
+        project_id: Option<ProjectId>,
+        cursor: Option<SessionId>,
+    ) -> Result<SessionPage, Error> {
+        if let Some(id) = project_id {
+            self.project(id)?;
+        }
+        self.database
+            .page_sessions(self.manifest.id, project_id, cursor)
     }
 
     /// Reads session metadata from this workspace.
