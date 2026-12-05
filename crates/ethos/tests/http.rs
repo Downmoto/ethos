@@ -1,0 +1,160 @@
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[path = "support/network.rs"]
+mod network;
+
+fn home() -> std::path::PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "eh-{}-{:06x}",
+        std::process::id(),
+        nonce % 0xffffff
+    ))
+}
+
+fn invoke(home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ethos"))
+        .arg("--home")
+        .arg(home)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn wait_ready(home: &Path, owner: &mut Running) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = owner.0.try_wait().unwrap() {
+            panic!("owner exited early: {status}");
+        }
+        let status = invoke(home, &["status", "--json"]);
+        if status.status.success() {
+            let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+            if status["ready"] == true {
+                return;
+            }
+        }
+        assert!(Instant::now() < deadline, "owner did not become ready");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn get(port: u16, path: &str, authorization: Option<&str>) -> (u16, serde_json::Value) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+    )
+    .unwrap();
+    if let Some(value) = authorization {
+        write!(stream, "Authorization: {value}\r\n").unwrap();
+    }
+    write!(stream, "\r\n").unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let status = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status, serde_json::from_str(body).unwrap())
+}
+
+#[test]
+fn health_requires_the_current_instance_token() {
+    let path = home();
+    assert!(invoke(&path, &["init"]).status.success());
+    let port = network::assign_api_port(&path);
+    let first = invoke(&path, &["api", "token", "create"]);
+    assert!(first.status.success());
+    let first = String::from_utf8(first.stdout).unwrap();
+    let first = first.trim();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    for authorization in [None, Some("Bearer malformed"), Some("Basic wrong")] {
+        let (status, body) = get(port, "/v1/health", authorization);
+        assert_eq!(status, 401);
+        assert_eq!(body["error"]["code"], "unauthorized");
+    }
+    let (status, body) = get(port, "/v1/health", Some(&format!("Bearer {first}")));
+    assert_eq!(status, 200);
+    assert_eq!(body["api_version"], 1);
+    assert_eq!(body["status"]["ready"], true);
+    assert_eq!(get(port, "/v1/missing", None).0, 401);
+    assert_eq!(
+        get(port, "/v1/missing", Some(&format!("Bearer {first}"))).0,
+        404
+    );
+
+    let second = invoke(&path, &["api", "token", "rotate"]);
+    assert!(second.status.success());
+    let second = String::from_utf8(second.stdout).unwrap();
+    assert_eq!(
+        get(port, "/v1/health", Some(&format!("Bearer {first}"))).0,
+        401
+    );
+    assert_eq!(
+        get(
+            port,
+            "/v1/health",
+            Some(&format!("Bearer {}", second.trim()))
+        )
+        .0,
+        200
+    );
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn occupied_port_prevents_readiness() {
+    let path = home();
+    assert!(invoke(&path, &["init"]).status.success());
+    let port = network::assign_api_port(&path);
+    let _occupied = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let owner = invoke(&path, &["run"]);
+    assert_eq!(owner.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&owner.stderr).contains("API bind"));
+    assert!(
+        !ethos_core::state::inspect(&path.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+    fs::remove_dir_all(path).unwrap();
+}
