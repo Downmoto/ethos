@@ -1,4 +1,7 @@
-use ethos_domain::workspace::owner::WorkspaceOwner;
+use ethos_domain::workspace::{
+    agent::{AgentInput, ModelReference},
+    owner::WorkspaceOwner,
+};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -425,6 +428,94 @@ fn project_list_pages_visible_projects() {
         get(port, &format!("{route}?extra=1"), Some(&authorization)).0,
         400
     );
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn agent_get_is_scoped_to_its_workspace() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let root = path.join("workspaces");
+    let mut first = WorkspaceOwner::create(&root, "First").unwrap();
+    let first_id = first.manifest().id;
+    let agent = first
+        .create_agent(AgentInput {
+            name: "Assistant".into(),
+            model: ModelReference {
+                provider: "example".into(),
+                name: "model".into(),
+            },
+            options: Default::default(),
+            capabilities: Vec::new(),
+        })
+        .unwrap();
+    let agent_id = agent.id;
+    first.close().unwrap();
+    let second = WorkspaceOwner::create(&root, "Second").unwrap();
+    let second_id = second.manifest().id;
+    second.close().unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let route = format!("/v1/workspaces/{first_id}/agents/{agent_id}");
+    let (status, body, headers) = response(port, "GET", &route, Some(&authorization));
+    assert_eq!(status, 200);
+    assert_eq!(body["id"], agent_id.to_string());
+    assert_eq!(body["workspace_id"], first_id.to_string());
+    assert_eq!(body["name"], "Assistant");
+    assert_eq!(body["model"]["provider"], "example");
+    assert_eq!(body["model"]["name"], "model");
+    assert_eq!(body["options"], serde_json::json!({}));
+    assert_eq!(body["capabilities"], serde_json::json!([]));
+    assert!(
+        headers
+            .lines()
+            .any(|line| line.to_ascii_lowercase().starts_with("etag: \""))
+    );
+    assert_eq!(get(port, &route, None).0, 401);
+    assert_eq!(
+        get(
+            port,
+            &format!("/v1/workspaces/{second_id}/agents/{agent_id}"),
+            Some(&authorization)
+        )
+        .0,
+        404
+    );
+    assert_eq!(
+        get(
+            port,
+            &format!("/v1/workspaces/{first_id}/agents/invalid"),
+            Some(&authorization)
+        )
+        .0,
+        404
+    );
+    fs::write(
+        root.join(first_id.to_string())
+            .join("agents")
+            .join(format!("{agent_id}.toml")),
+        "invalid",
+    )
+    .unwrap();
+    let (status, body) = get(port, &route, Some(&authorization));
+    assert_eq!(status, 503);
+    assert_eq!(body["error"]["code"], "agent_unavailable");
     assert!(invoke(&path, &["stop"]).status.success());
     assert!(owner.0.wait().unwrap().success());
     fs::remove_dir_all(path).unwrap();

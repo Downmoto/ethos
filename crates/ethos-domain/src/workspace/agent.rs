@@ -122,6 +122,11 @@ impl AgentDefinition {
     ) -> Result<Self, Error> {
         validate_private_path(agents_directory, false)?;
         let agent_path = agents_directory.join(format!("{id}.toml"));
+        if fs::symlink_metadata(&agent_path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(Error::new(ErrorCode::NotFound, "agent was not found"));
+        }
         let bytes = revision::read_definition_file(&agent_path)?;
         Self::parse(&bytes, workspace_id, id)
     }
