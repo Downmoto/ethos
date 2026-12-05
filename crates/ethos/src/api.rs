@@ -18,7 +18,7 @@ use ethos_core::{
     lifecycle::{Service, ServiceSpec, StopOutcome},
     token::ActiveCredential,
 };
-use ethos_domain::workspace::WorkspaceId;
+use ethos_domain::workspace::{WorkspaceId, project::ProjectId, revision::FileRevision};
 use serde::Deserialize;
 use serde_json::json;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
@@ -182,6 +182,10 @@ fn router(state: ApiState, credential: ActiveCredential) -> Router {
         .route("/v1/health", get(health_route))
         .route("/v1/workspaces", get(workspaces_route))
         .route("/v1/workspaces/{workspace_id}", get(workspace_route))
+        .route(
+            "/v1/workspaces/{workspace_id}/projects/{project_id}",
+            get(project_route),
+        )
         .fallback(|| async { api_error(StatusCode::NOT_FOUND, "not_found") })
         .method_not_allowed_fallback(|| async {
             api_error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
@@ -254,16 +258,60 @@ async fn workspace_route(
         Err(error) => return workspace_error(error),
     };
     match workspace.run(|owner| owner.current_manifest()).await {
-        Ok(manifest) => {
-            let mut response =
-                Json(json!({"id": manifest.id.to_string(), "name": manifest.name})).into_response();
-            response.headers_mut().insert(
-                ETAG,
-                HeaderValue::from_str(&format!("\"{}\"", manifest.revision)).unwrap(),
-            );
-            response
-        }
+        Ok(manifest) => file_response(
+            json!({"id": manifest.id.to_string(), "name": manifest.name}),
+            manifest.revision,
+        ),
         Err(error) => workspace_error(error),
+    }
+}
+
+async fn project_route(
+    State(state): State<ApiState>,
+    Path((workspace_id, project_id)): Path<(String, String)>,
+) -> Response {
+    let (Ok(workspace_id), Ok(ProjectId::Visible(project_id))) = (
+        workspace_id.parse::<WorkspaceId>(),
+        project_id.parse::<ProjectId>(),
+    ) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found");
+    };
+    let workspace = match state.workspaces.get(workspace_id) {
+        Ok(workspace) => workspace,
+        Err(error) => return workspace_error(error),
+    };
+    match workspace
+        .run(move |owner| owner.project(ProjectId::Visible(project_id)))
+        .await
+    {
+        Ok(project) => file_response(
+            json!({
+                "id": project.id.to_string(),
+                "workspace_id": project.workspace_id.to_string(),
+                "name": project.name,
+            }),
+            project.revision,
+        ),
+        Err(error) => project_error(error),
+    }
+}
+
+fn file_response(body: serde_json::Value, revision: FileRevision) -> Response {
+    let mut response = Json(body).into_response();
+    response.headers_mut().insert(
+        ETAG,
+        HeaderValue::from_str(&format!("\"{revision}\"")).unwrap(),
+    );
+    response
+}
+
+fn project_error(error: Error) -> Response {
+    match error.code {
+        ErrorCode::NotFound => api_error(StatusCode::NOT_FOUND, "not_found"),
+        ErrorCode::InvalidConfig => {
+            api_error(StatusCode::SERVICE_UNAVAILABLE, "project_unavailable")
+        }
+        _ => workspace_error(error),
     }
 }
 

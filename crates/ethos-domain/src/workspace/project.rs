@@ -110,6 +110,11 @@ impl ProjectManifest {
         id: ProjectId,
         workspace_id: WorkspaceId,
     ) -> Result<Self, Error> {
+        if fs::symlink_metadata(project_directory)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(Error::new(ErrorCode::NotFound, "project was not found"));
+        }
         validate_private_path(project_directory, false)?;
         let manifest_path = project_directory.join(MANIFEST);
         validate_private_path(&manifest_path, true)?;

@@ -260,6 +260,90 @@ fn workspace_list_pages_after_one_hundred_items() {
     fs::remove_dir_all(path).unwrap();
 }
 
+#[test]
+fn project_get_is_scoped_to_its_workspace() {
+    let path = home();
+    assert!(invoke(&path, &["init"]).status.success());
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let root = path.join("workspaces");
+    let mut first = WorkspaceOwner::create(&root, "First").unwrap();
+    let first_id = first.manifest().id;
+    let project = first.create_project("Research").unwrap();
+    let project_id = project.id;
+    first.close().unwrap();
+    let second = WorkspaceOwner::create(&root, "Second").unwrap();
+    let second_id = second.manifest().id;
+    second.close().unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let route = format!("/v1/workspaces/{first_id}/projects/{project_id}");
+    let (status, body, headers) = response(port, "GET", &route, Some(&authorization));
+    assert_eq!(status, 200);
+    assert_eq!(body["id"], project_id.to_string());
+    assert_eq!(body["workspace_id"], first_id.to_string());
+    assert_eq!(body["name"], "Research");
+    assert!(
+        headers
+            .lines()
+            .any(|line| line.to_ascii_lowercase().starts_with("etag: \""))
+    );
+    assert_eq!(get(port, &route, None).0, 401);
+    assert_eq!(
+        get(
+            port,
+            &format!("/v1/workspaces/{second_id}/projects/{project_id}"),
+            Some(&authorization)
+        )
+        .0,
+        404
+    );
+    assert_eq!(
+        get(
+            port,
+            &format!("/v1/workspaces/{first_id}/projects/default"),
+            Some(&authorization)
+        )
+        .0,
+        404
+    );
+    assert_eq!(
+        get(
+            port,
+            &format!("/v1/workspaces/{first_id}/projects/invalid"),
+            Some(&authorization)
+        )
+        .0,
+        404
+    );
+    fs::write(
+        root.join(first_id.to_string())
+            .join("projects")
+            .join(project_id.to_string())
+            .join("project.toml"),
+        "invalid",
+    )
+    .unwrap();
+    let (status, body) = get(port, &route, Some(&authorization));
+    assert_eq!(status, 503);
+    assert_eq!(body["error"]["code"], "project_unavailable");
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
 fn get(port: u16, path: &str, authorization: Option<&str>) -> (u16, serde_json::Value) {
     request(port, "GET", path, authorization)
 }
