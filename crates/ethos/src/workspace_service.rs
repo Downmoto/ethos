@@ -12,11 +12,41 @@ use std::time::Instant;
 
 pub const NAME: &str = "workspace_registry";
 
+/// One available or isolated workspace in a registry snapshot.
+pub struct WorkspaceEntry {
+    pub id: WorkspaceId,
+    pub cell: Option<Arc<WorkspaceCell>>,
+}
+
 /// Shared read access to child causes after the lifecycle service starts.
 #[derive(Clone)]
 pub struct WorkspaceHandle(Arc<Mutex<Option<WorkspaceRegistry>>>);
 
 impl WorkspaceHandle {
+    /// Snapshots available and isolated workspace IDs for API listing.
+    pub fn list(&self) -> Result<Vec<WorkspaceEntry>, Error> {
+        let guard = self.0.lock().unwrap();
+        let registry = guard
+            .as_ref()
+            .ok_or_else(|| Error::new(ErrorCode::Unavailable, "workspace registry is closed"))?;
+        let mut entries: Vec<_> = registry
+            .ids()
+            .map(|id| WorkspaceEntry {
+                id,
+                cell: registry.get(id),
+            })
+            .collect();
+        entries.extend(
+            registry
+                .issues()
+                .iter()
+                .filter_map(|issue| issue.resource_id)
+                .map(|id| WorkspaceEntry { id, cell: None }),
+        );
+        entries.sort_by_key(|entry| entry.id);
+        Ok(entries)
+    }
+
     /// Resolves one owned workspace without exposing its filesystem path.
     pub fn get(&self, id: WorkspaceId) -> Result<Arc<WorkspaceCell>, Error> {
         let guard = self.0.lock().unwrap();

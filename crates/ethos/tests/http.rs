@@ -153,6 +153,43 @@ fn workspace_get_checks_identity_and_isolation() {
     assert_eq!(etag.len(), 66);
     assert!(etag.starts_with('"') && etag.ends_with('"'));
     assert!(etag[1..65].bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let (status, listed) = get(port, "/v1/workspaces", Some(&authorization));
+    assert_eq!(status, 200);
+    assert_eq!(listed["next_cursor"], serde_json::Value::Null);
+    let items = listed["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let mut ids = [good_id.to_string(), bad_id.to_string()];
+    ids.sort();
+    assert_eq!(items[0]["id"], ids[0]);
+    assert_eq!(items[1]["id"], ids[1]);
+    let available = items
+        .iter()
+        .find(|item| item["id"] == good_id.to_string())
+        .unwrap();
+    assert_eq!(available["name"], "Research");
+    assert_eq!(available["status"], "available");
+    let isolated = items
+        .iter()
+        .find(|item| item["id"] == bad_id.to_string())
+        .unwrap();
+    assert_eq!(isolated["name"], serde_json::Value::Null);
+    assert_eq!(isolated["status"], "isolated");
+    let (status, page) = get(
+        port,
+        &format!("/v1/workspaces?cursor={}", ids[0]),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["id"], ids[1]);
+    assert_eq!(
+        get(port, "/v1/workspaces?cursor=invalid", Some(&authorization)).0,
+        400
+    );
+    assert_eq!(
+        get(port, "/v1/workspaces?extra=1", Some(&authorization)).0,
+        400
+    );
     let (status, body) = get(
         port,
         &format!("/v1/workspaces/{bad_id}"),
@@ -174,6 +211,50 @@ fn workspace_get_checks_identity_and_isolation() {
         404
     );
     assert_eq!(get(port, &format!("/v1/workspaces/{good_id}"), None).0, 401);
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn workspace_list_pages_after_one_hundred_items() {
+    let path = home();
+    assert!(invoke(&path, &["init"]).status.success());
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    for index in 0..101 {
+        WorkspaceOwner::create(&path.join("workspaces"), &format!("Workspace {index}"))
+            .unwrap()
+            .close()
+            .unwrap();
+    }
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+    let (status, first) = get(port, "/v1/workspaces", Some(&authorization));
+    assert_eq!(status, 200);
+    assert_eq!(first["items"].as_array().unwrap().len(), 100);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    assert_eq!(cursor, first["items"][99]["id"]);
+    let (status, second) = get(
+        port,
+        &format!("/v1/workspaces?cursor={cursor}"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(second["items"].as_array().unwrap().len(), 1);
+    assert!(second["items"][0]["id"].as_str().unwrap() > cursor);
+    assert_eq!(second["next_cursor"], serde_json::Value::Null);
     assert!(invoke(&path, &["stop"]).status.success());
     assert!(owner.0.wait().unwrap().success());
     fs::remove_dir_all(path).unwrap();

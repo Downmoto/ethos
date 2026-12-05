@@ -1,9 +1,9 @@
-//! Local HTTP listener and the authenticated health endpoint.
+//! Local HTTP listener and authenticated resource endpoints.
 
 use crate::workspace_service::WorkspaceHandle;
 use axum::{
     Json, Router,
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State, rejection::QueryRejection},
     http::{
         HeaderValue, StatusCode,
         header::{AUTHORIZATION, ETAG},
@@ -19,6 +19,7 @@ use ethos_core::{
     token::ActiveCredential,
 };
 use ethos_domain::workspace::WorkspaceId;
+use serde::Deserialize;
 use serde_json::json;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::sync::{Arc, Mutex, mpsc};
@@ -50,6 +51,12 @@ pub struct ApiHandle {
 struct ApiState {
     health: Health,
     workspaces: WorkspaceHandle,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PageQuery {
+    cursor: Option<String>,
 }
 
 impl ApiService {
@@ -173,6 +180,7 @@ impl ApiHandle {
 fn router(state: ApiState, credential: ActiveCredential) -> Router {
     Router::new()
         .route("/v1/health", get(health_route))
+        .route("/v1/workspaces", get(workspaces_route))
         .route("/v1/workspaces/{workspace_id}", get(workspace_route))
         .fallback(|| async { api_error(StatusCode::NOT_FOUND, "not_found") })
         .method_not_allowed_fallback(|| async {
@@ -184,6 +192,54 @@ fn router(state: ApiState, credential: ActiveCredential) -> Router {
 
 async fn health_route(State(state): State<ApiState>) -> Json<serde_json::Value> {
     Json(json!({"api_version": 1, "status": state.health.status()}))
+}
+
+async fn workspaces_route(
+    State(state): State<ApiState>,
+    query: Result<Query<PageQuery>, QueryRejection>,
+) -> Response {
+    let Ok(Query(query)) = query else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_query");
+    };
+    let cursor = match query.cursor {
+        Some(cursor) => match cursor.parse::<WorkspaceId>() {
+            Ok(id) => Some(id),
+            Err(_) => return api_error(StatusCode::BAD_REQUEST, "invalid_cursor"),
+        },
+        None => None,
+    };
+    let entries = match state.workspaces.list() {
+        Ok(entries) => entries,
+        Err(error) => return workspace_error(error),
+    };
+    let page: Vec<_> = entries
+        .into_iter()
+        .filter(|entry| cursor.is_none_or(|cursor| entry.id > cursor))
+        .take(101)
+        .collect();
+    let has_more = page.len() > 100;
+    let mut items = Vec::with_capacity(page.len().min(100));
+    for entry in page.into_iter().take(100) {
+        let id = entry.id;
+        let Some(workspace) = entry.cell else {
+            items.push(json!({"id": id.to_string(), "name": null, "status": "isolated"}));
+            continue;
+        };
+        match workspace.run(|owner| owner.current_manifest()).await {
+            Ok(manifest) => items
+                .push(json!({"id": id.to_string(), "name": manifest.name, "status": "available"})),
+            Err(error) if error.code == ErrorCode::InvalidConfig => {
+                items.push(json!({"id": id.to_string(), "name": null, "status": "isolated"}));
+            }
+            Err(error) => return workspace_error(error),
+        }
+    }
+    let next_cursor = if has_more {
+        items.last().and_then(|item| item["id"].as_str())
+    } else {
+        None
+    };
+    Json(json!({"items": items, "next_cursor": next_cursor})).into_response()
 }
 
 async fn workspace_route(
