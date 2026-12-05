@@ -99,6 +99,17 @@ fn response_with_body(
     authorization: Option<&str>,
     body: Option<&str>,
 ) -> (u16, serde_json::Value, String) {
+    response_with_precondition(port, method, path, authorization, body, None)
+}
+
+fn response_with_precondition(
+    port: u16,
+    method: &str,
+    path: &str,
+    authorization: Option<&str>,
+    body: Option<&str>,
+    if_match: Option<&str>,
+) -> (u16, serde_json::Value, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -117,6 +128,9 @@ fn response_with_body(
     if let Some(value) = authorization {
         write!(stream, "Authorization: {value}\r\n").unwrap();
     }
+    if let Some(value) = if_match {
+        write!(stream, "If-Match: {value}\r\n").unwrap();
+    }
     write!(stream, "\r\n").unwrap();
     if let Some(body) = body {
         stream.write_all(body.as_bytes()).unwrap();
@@ -134,6 +148,16 @@ fn response_with_body(
         .parse()
         .unwrap();
     (status, serde_json::from_str(body).unwrap(), head.to_owned())
+}
+
+fn header<'a>(headers: &'a str, name: &str) -> &'a str {
+    headers
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then_some(value.trim())
+        })
+        .unwrap()
 }
 
 fn request(
@@ -303,6 +327,133 @@ fn workspace_list_pages_after_one_hundred_items() {
     assert_eq!(second["next_cursor"], serde_json::Value::Null);
     assert!(invoke(&path, &["stop"]).status.success());
     assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn workspace_create_and_rename_survive_restart() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let (status, created, headers) = response_with_body(
+        port,
+        "POST",
+        "/v1/workspaces",
+        Some(&authorization),
+        Some(r#"{"name":"Research"}"#),
+    );
+    assert_eq!(status, 201);
+    let workspace_id = created["id"].as_str().unwrap();
+    let route = format!("/v1/workspaces/{workspace_id}");
+    assert_eq!(header(&headers, "location"), route);
+    let initial_revision = header(&headers, "etag").to_owned();
+    assert_eq!(created["name"], "Research");
+    assert_eq!(get(port, &route, Some(&authorization)).1, created);
+    assert_eq!(
+        response_with_body(
+            port,
+            "POST",
+            "/v1/workspaces",
+            None,
+            Some(r#"{"name":"Nope"}"#)
+        )
+        .0,
+        401
+    );
+    assert_eq!(
+        response_with_body(
+            port,
+            "POST",
+            "/v1/workspaces",
+            Some(&authorization),
+            Some(r#"{"name":"","id":"client"}"#)
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        response_with_body(
+            port,
+            "POST",
+            "/v1/workspaces",
+            Some(&authorization),
+            Some(r#"{"name":""}"#)
+        )
+        .0,
+        422
+    );
+    let rename = r#"{"name":"Updated"}"#;
+    assert_eq!(
+        response_with_body(port, "PATCH", &route, Some(&authorization), Some(rename)).0,
+        428
+    );
+    assert_eq!(
+        response_with_precondition(
+            port,
+            "PATCH",
+            &route,
+            Some(&authorization),
+            Some(rename),
+            Some("wrong")
+        )
+        .0,
+        400
+    );
+    let (status, updated, headers) = response_with_precondition(
+        port,
+        "PATCH",
+        &route,
+        Some(&authorization),
+        Some(rename),
+        Some(&initial_revision),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(updated["id"], workspace_id);
+    assert_eq!(updated["name"], "Updated");
+    assert_ne!(header(&headers, "etag"), initial_revision);
+    let (status, error, _) = response_with_precondition(
+        port,
+        "PATCH",
+        &route,
+        Some(&authorization),
+        Some(rename),
+        Some(&initial_revision),
+    );
+    assert_eq!(status, 412);
+    assert_eq!(error["error"]["code"], "stale_revision");
+    assert_eq!(get(port, &route, Some(&authorization)).1["name"], "Updated");
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+
+    let mut restarted = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut restarted);
+    assert_eq!(get(port, &route, Some(&authorization)).1["name"], "Updated");
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(restarted.0.wait().unwrap().success());
     fs::remove_dir_all(path).unwrap();
 }
 
@@ -508,6 +659,41 @@ fn project_create_validates_json_and_admission() {
         get(port, &format!("{route}/{project_id}"), Some(&authorization)).0,
         200
     );
+    let project_route = format!("{route}/{project_id}");
+    let revision = header(&headers, "etag").to_owned();
+    let rename = r#"{"name":"Renamed"}"#;
+    assert_eq!(
+        response_with_body(
+            port,
+            "PATCH",
+            &project_route,
+            Some(&authorization),
+            Some(rename)
+        )
+        .0,
+        428
+    );
+    let (status, renamed, next_headers) = response_with_precondition(
+        port,
+        "PATCH",
+        &project_route,
+        Some(&authorization),
+        Some(rename),
+        Some(&revision),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(renamed["name"], "Renamed");
+    assert_ne!(header(&next_headers, "etag"), revision);
+    let (status, error, _) = response_with_precondition(
+        port,
+        "PATCH",
+        &project_route,
+        Some(&authorization),
+        Some(rename),
+        Some(&revision),
+    );
+    assert_eq!(status, 412);
+    assert_eq!(error["error"]["code"], "stale_revision");
     assert_eq!(
         response_with_body(port, "POST", &route, None, Some(r#"{"name":"Nope"}"#)).0,
         401
@@ -547,6 +733,97 @@ fn project_create_validates_json_and_admission() {
         200
     );
     assert!(invoke(&path, &["maintenance", "leave"]).status.success());
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn agent_create_and_replace_require_valid_inputs_and_revision() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let workspace = WorkspaceOwner::create(&path.join("workspaces"), "Research").unwrap();
+    let workspace_id = workspace.manifest().id;
+    workspace.close().unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let route = format!("/v1/workspaces/{workspace_id}/agents");
+    let input = r#"{"name":"Assistant","model":{"provider":"example","name":"model"},"options":{},"capabilities":[]}"#;
+    let (status, created, headers) =
+        response_with_body(port, "POST", &route, Some(&authorization), Some(input));
+    assert_eq!(status, 201);
+    let agent_id = created["id"].as_str().unwrap();
+    let agent_route = format!("{route}/{agent_id}");
+    assert_eq!(header(&headers, "location"), agent_route);
+    let revision = header(&headers, "etag").to_owned();
+    assert_eq!(get(port, &agent_route, Some(&authorization)).1, created);
+    let replacement = r#"{"name":"Updated","model":{"provider":"example","name":"next"},"options":{},"capabilities":[]}"#;
+    assert_eq!(
+        response_with_body(
+            port,
+            "PUT",
+            &agent_route,
+            Some(&authorization),
+            Some(replacement)
+        )
+        .0,
+        428
+    );
+    let (status, updated, next_headers) = response_with_precondition(
+        port,
+        "PUT",
+        &agent_route,
+        Some(&authorization),
+        Some(replacement),
+        Some(&revision),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(updated["id"], agent_id);
+    assert_eq!(updated["name"], "Updated");
+    assert_eq!(updated["model"]["name"], "next");
+    assert_ne!(header(&next_headers, "etag"), revision);
+    let (status, error, _) = response_with_precondition(
+        port,
+        "PUT",
+        &agent_route,
+        Some(&authorization),
+        Some(replacement),
+        Some(&revision),
+    );
+    assert_eq!(status, 412);
+    assert_eq!(error["error"]["code"], "stale_revision");
+    for invalid in [
+        r#"{"name":"A","model":{"provider":"p","name":"m"},"options":{},"capabilities":[],"id":"client"}"#,
+        r#"{"name":"A","model":{"provider":"p","name":"m","extra":1},"options":{},"capabilities":[]}"#,
+    ] {
+        assert_eq!(
+            response_with_body(port, "POST", &route, Some(&authorization), Some(invalid)).0,
+            400
+        );
+    }
+    for invalid in [
+        r#"{"name":"A","model":{"provider":"p","name":"m"},"options":{"temperature":1},"capabilities":[]}"#,
+        r#"{"name":"A","model":{"provider":"p","name":"m"},"options":{},"capabilities":["file"]}"#,
+    ] {
+        assert_eq!(
+            response_with_body(port, "POST", &route, Some(&authorization), Some(invalid)).0,
+            422
+        );
+    }
     assert!(invoke(&path, &["stop"]).status.success());
     assert!(owner.0.wait().unwrap().success());
     fs::remove_dir_all(path).unwrap();
@@ -722,6 +999,111 @@ fn agent_list_pages_valid_definitions() {
     );
     assert_eq!(
         get(port, &format!("{route}?extra=1"), Some(&authorization)).0,
+        400
+    );
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn session_create_checks_parent_references_and_default_project() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let root = path.join("workspaces");
+    let mut workspace = WorkspaceOwner::create(&root, "Research").unwrap();
+    let workspace_id = workspace.manifest().id;
+    let agent_id = workspace
+        .create_agent(AgentInput {
+            name: "Assistant".into(),
+            model: ModelReference {
+                provider: "example".into(),
+                name: "model".into(),
+            },
+            options: Default::default(),
+            capabilities: Vec::new(),
+        })
+        .unwrap()
+        .id;
+    let project_id = workspace.create_project("Specific").unwrap().id;
+    workspace.close().unwrap();
+    let other = WorkspaceOwner::create(&root, "Other").unwrap();
+    let other_id = other.manifest().id;
+    other.close().unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let route = format!("/v1/workspaces/{workspace_id}/sessions");
+    for input in [
+        format!(r#"{{"agent_id":"{agent_id}"}}"#),
+        format!(r#"{{"agent_id":"{agent_id}","project_id":null}}"#),
+    ] {
+        let (status, created, headers) =
+            response_with_body(port, "POST", &route, Some(&authorization), Some(&input));
+        assert_eq!(status, 201);
+        assert_eq!(created["project_id"], serde_json::Value::Null);
+        assert_eq!(created["agent_id"], agent_id.to_string());
+        assert_eq!(created["revision"], 0);
+        assert_eq!(header(&headers, "etag"), "\"0\"");
+        let session_route = format!("{route}/{}", created["id"].as_str().unwrap());
+        assert_eq!(header(&headers, "location"), session_route);
+        assert_eq!(get(port, &session_route, Some(&authorization)).1, created);
+    }
+    let input = format!(r#"{{"agent_id":"{agent_id}","project_id":"{project_id}"}}"#);
+    let (status, selected, _) =
+        response_with_body(port, "POST", &route, Some(&authorization), Some(&input));
+    assert_eq!(status, 201);
+    assert_eq!(selected["project_id"], project_id.to_string());
+    assert_eq!(
+        get(port, &route, Some(&authorization)).1["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let other_route = format!("/v1/workspaces/{other_id}/sessions");
+    assert_eq!(
+        response_with_body(
+            port,
+            "POST",
+            &other_route,
+            Some(&authorization),
+            Some(&input)
+        )
+        .0,
+        404
+    );
+    for invalid in [
+        r#"{"agent_id":"invalid"}"#,
+        &format!(r#"{{"agent_id":"{agent_id}","project_id":"default"}}"#),
+    ] {
+        assert_eq!(
+            response_with_body(port, "POST", &route, Some(&authorization), Some(invalid)).0,
+            422
+        );
+    }
+    assert_eq!(
+        response_with_body(
+            port,
+            "POST",
+            &route,
+            Some(&authorization),
+            Some(&format!(r#"{{"agent_id":"{agent_id}","id":"client"}}"#))
+        )
+        .0,
         400
     );
     assert!(invoke(&path, &["stop"]).status.success());

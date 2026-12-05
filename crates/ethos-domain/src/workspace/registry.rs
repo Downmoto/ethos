@@ -89,6 +89,19 @@ impl WorkspaceRegistry {
         self.owners.get(&id).cloned()
     }
 
+    /// Adds a newly published workspace to the live registry.
+    pub fn insert(&mut self, owner: WorkspaceOwner) -> Result<(), Error> {
+        let id = owner.manifest().id;
+        if self.owners.contains_key(&id) {
+            return Err(Error::new(
+                ErrorCode::InvalidConfig,
+                "workspace ID already exists",
+            ));
+        }
+        self.owners.insert(id, Arc::new(WorkspaceCell::new(owner)));
+        Ok(())
+    }
+
     /// Lists owned workspace IDs in stable order.
     pub fn ids(&self) -> impl Iterator<Item = WorkspaceId> + '_ {
         self.owners.keys().copied()

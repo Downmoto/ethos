@@ -3,6 +3,7 @@
 use super::owner::sync_directory;
 use ethos_core::{Error, ErrorCode, home::validate_private_path};
 use sha2::{Digest, Sha256};
+use std::str::FromStr;
 use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
 use uuid::Uuid;
 
@@ -23,6 +24,29 @@ impl std::fmt::Display for FileRevision {
             write!(f, "{byte:02x}")?;
         }
         Ok(())
+    }
+}
+
+impl FromStr for FileRevision {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text.len() != 64
+            || !text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "invalid file revision",
+            ));
+        }
+        let mut bytes = [0; 32];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)
+                .map_err(|_| Error::new(ErrorCode::InvalidRequest, "invalid file revision"))?;
+        }
+        Ok(Self(bytes))
     }
 }
 

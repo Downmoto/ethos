@@ -8,8 +8,8 @@ use axum::{
         rejection::{JsonRejection, QueryRejection},
     },
     http::{
-        HeaderValue, StatusCode,
-        header::{AUTHORIZATION, ETAG, LOCATION},
+        HeaderMap, HeaderValue, StatusCode,
+        header::{AUTHORIZATION, ETAG, IF_MATCH, LOCATION},
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -17,13 +17,13 @@ use axum::{
 };
 use ethos_core::{
     Error, ErrorCode,
-    health::Health,
+    health::{Admission, Health, State as HealthState},
     lifecycle::{Service, ServiceSpec, StopOutcome},
     token::ActiveCredential,
 };
 use ethos_domain::workspace::{
     WorkspaceId,
-    agent::{AgentDefinition, AgentId},
+    agent::{AgentDefinition, AgentId, AgentInput},
     project::ProjectId,
     revision::FileRevision,
     session::{Session, SessionId},
@@ -79,6 +79,24 @@ struct SessionQuery {
 #[serde(deny_unknown_fields)]
 struct NameInput {
     name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionInput {
+    agent_id: String,
+    project_id: Option<String>,
+}
+
+struct ApiFailure {
+    status: StatusCode,
+    code: &'static str,
+}
+
+impl IntoResponse for ApiFailure {
+    fn into_response(self) -> Response {
+        api_error(self.status, self.code)
+    }
 }
 
 impl ApiService {
@@ -202,24 +220,33 @@ impl ApiHandle {
 fn router(state: ApiState, credential: ActiveCredential) -> Router {
     Router::new()
         .route("/v1/health", get(health_route))
-        .route("/v1/workspaces", get(workspaces_route))
-        .route("/v1/workspaces/{workspace_id}", get(workspace_route))
+        .route(
+            "/v1/workspaces",
+            get(workspaces_route).post(create_workspace_route),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}",
+            get(workspace_route).patch(rename_workspace_route),
+        )
         .route(
             "/v1/workspaces/{workspace_id}/projects",
             get(projects_route).post(create_project_route),
         )
         .route(
             "/v1/workspaces/{workspace_id}/projects/{project_id}",
-            get(project_route),
+            get(project_route).patch(rename_project_route),
         )
-        .route("/v1/workspaces/{workspace_id}/agents", get(agents_route))
+        .route(
+            "/v1/workspaces/{workspace_id}/agents",
+            get(agents_route).post(create_agent_route),
+        )
         .route(
             "/v1/workspaces/{workspace_id}/agents/{agent_id}",
-            get(agent_route),
+            get(agent_route).put(replace_agent_route),
         )
         .route(
             "/v1/workspaces/{workspace_id}/sessions",
-            get(sessions_route),
+            get(sessions_route).post(create_session_route),
         )
         .route(
             "/v1/workspaces/{workspace_id}/sessions/{session_id}",
@@ -298,6 +325,70 @@ async fn workspace_route(
         Err(error) => return workspace_error(error),
     };
     match workspace.run(|owner| owner.current_manifest()).await {
+        Ok(manifest) => file_response(
+            json!({"id": manifest.id.to_string(), "name": manifest.name}),
+            manifest.revision,
+        ),
+        Err(error) => workspace_error(error),
+    }
+}
+
+async fn create_workspace_route(
+    State(state): State<ApiState>,
+    body: Result<Json<NameInput>, JsonRejection>,
+) -> Response {
+    let body = match json_body(body) {
+        Ok(body) => body,
+        Err(failure) => return failure.into_response(),
+    };
+    let admission = match admit(&state.health) {
+        Ok(admission) => admission,
+        Err(failure) => return failure.into_response(),
+    };
+    match state.workspaces.create(body.name, admission).await {
+        Ok(manifest) => created_response(
+            file_response(
+                json!({"id": manifest.id.to_string(), "name": manifest.name}),
+                manifest.revision,
+            ),
+            format!("/v1/workspaces/{}", manifest.id),
+        ),
+        Err(error) => workspace_error(error),
+    }
+}
+
+async fn rename_workspace_route(
+    State(state): State<ApiState>,
+    Path(workspace_id): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<NameInput>, JsonRejection>,
+) -> Response {
+    let Ok(workspace_id) = workspace_id.parse::<WorkspaceId>() else {
+        return api_error(StatusCode::NOT_FOUND, "not_found");
+    };
+    let revision = match required_revision(&headers) {
+        Ok(revision) => revision,
+        Err(failure) => return failure.into_response(),
+    };
+    let body = match json_body(body) {
+        Ok(body) => body,
+        Err(failure) => return failure.into_response(),
+    };
+    let admission = match admit(&state.health) {
+        Ok(admission) => admission,
+        Err(failure) => return failure.into_response(),
+    };
+    let workspace = match state.workspaces.get(workspace_id) {
+        Ok(workspace) => workspace,
+        Err(error) => return workspace_error(error),
+    };
+    match workspace
+        .run(move |owner| {
+            let _admission = admission;
+            owner.rename_workspace(revision, &body.name)
+        })
+        .await
+    {
         Ok(manifest) => file_response(
             json!({"id": manifest.id.to_string(), "name": manifest.name}),
             manifest.revision,
@@ -396,16 +487,13 @@ async fn create_project_route(
     let Ok(workspace_id) = workspace_id.parse::<WorkspaceId>() else {
         return api_error(StatusCode::NOT_FOUND, "not_found");
     };
-    let body = match body {
-        Ok(Json(body)) => body,
-        Err(error) => return json_error(error),
+    let body = match json_body(body) {
+        Ok(body) => body,
+        Err(failure) => return failure.into_response(),
     };
-    let admission = match state.health.admit() {
+    let admission = match admit(&state.health) {
         Ok(admission) => admission,
-        Err(_) if state.health.status().state == ethos_core::health::State::Maintenance => {
-            return api_error(StatusCode::SERVICE_UNAVAILABLE, "maintenance");
-        }
-        Err(error) => return workspace_error(error),
+        Err(failure) => return failure.into_response(),
     };
     let workspace = match state.workspaces.get(workspace_id) {
         Ok(workspace) => workspace,
@@ -418,26 +506,64 @@ async fn create_project_route(
         })
         .await
     {
-        Ok(project) => {
-            let mut response = file_response(
+        Ok(project) => created_response(
+            file_response(
                 json!({
                     "id": project.id.to_string(),
                     "workspace_id": project.workspace_id.to_string(),
                     "name": project.name,
                 }),
                 project.revision,
-            );
-            *response.status_mut() = StatusCode::CREATED;
-            response.headers_mut().insert(
-                LOCATION,
-                HeaderValue::from_str(&format!(
-                    "/v1/workspaces/{workspace_id}/projects/{}",
-                    project.id
-                ))
-                .unwrap(),
-            );
-            response
-        }
+            ),
+            format!("/v1/workspaces/{workspace_id}/projects/{}", project.id),
+        ),
+        Err(error) => project_error(error),
+    }
+}
+
+async fn rename_project_route(
+    State(state): State<ApiState>,
+    Path((workspace_id, project_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Result<Json<NameInput>, JsonRejection>,
+) -> Response {
+    let (Ok(workspace_id), Ok(ProjectId::Visible(project_id))) = (
+        workspace_id.parse::<WorkspaceId>(),
+        project_id.parse::<ProjectId>(),
+    ) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found");
+    };
+    let revision = match required_revision(&headers) {
+        Ok(revision) => revision,
+        Err(failure) => return failure.into_response(),
+    };
+    let body = match json_body(body) {
+        Ok(body) => body,
+        Err(failure) => return failure.into_response(),
+    };
+    let admission = match admit(&state.health) {
+        Ok(admission) => admission,
+        Err(failure) => return failure.into_response(),
+    };
+    let workspace = match state.workspaces.get(workspace_id) {
+        Ok(workspace) => workspace,
+        Err(error) => return workspace_error(error),
+    };
+    match workspace
+        .run(move |owner| {
+            let _admission = admission;
+            owner.rename_project(ProjectId::Visible(project_id), revision, &body.name)
+        })
+        .await
+    {
+        Ok(project) => file_response(
+            json!({
+                "id": project.id.to_string(),
+                "workspace_id": project.workspace_id.to_string(),
+                "name": project.name,
+            }),
+            project.revision,
+        ),
         Err(error) => project_error(error),
     }
 }
@@ -502,6 +628,81 @@ async fn agents_route(
         None
     };
     Json(json!({"items": items, "next_cursor": next_cursor})).into_response()
+}
+
+async fn create_agent_route(
+    State(state): State<ApiState>,
+    Path(workspace_id): Path<String>,
+    body: Result<Json<AgentInput>, JsonRejection>,
+) -> Response {
+    let Ok(workspace_id) = workspace_id.parse::<WorkspaceId>() else {
+        return api_error(StatusCode::NOT_FOUND, "not_found");
+    };
+    let input = match json_body(body) {
+        Ok(input) => input,
+        Err(failure) => return failure.into_response(),
+    };
+    let admission = match admit(&state.health) {
+        Ok(admission) => admission,
+        Err(failure) => return failure.into_response(),
+    };
+    let workspace = match state.workspaces.get(workspace_id) {
+        Ok(workspace) => workspace,
+        Err(error) => return workspace_error(error),
+    };
+    match workspace
+        .run(move |owner| {
+            let _admission = admission;
+            owner.create_agent(input)
+        })
+        .await
+    {
+        Ok(agent) => created_response(
+            file_response(agent_json(&agent), agent.revision),
+            format!("/v1/workspaces/{workspace_id}/agents/{}", agent.id),
+        ),
+        Err(error) => agent_error(error),
+    }
+}
+
+async fn replace_agent_route(
+    State(state): State<ApiState>,
+    Path((workspace_id, agent_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Result<Json<AgentInput>, JsonRejection>,
+) -> Response {
+    let (Ok(workspace_id), Ok(agent_id)) = (
+        workspace_id.parse::<WorkspaceId>(),
+        agent_id.parse::<AgentId>(),
+    ) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found");
+    };
+    let revision = match required_revision(&headers) {
+        Ok(revision) => revision,
+        Err(failure) => return failure.into_response(),
+    };
+    let input = match json_body(body) {
+        Ok(input) => input,
+        Err(failure) => return failure.into_response(),
+    };
+    let admission = match admit(&state.health) {
+        Ok(admission) => admission,
+        Err(failure) => return failure.into_response(),
+    };
+    let workspace = match state.workspaces.get(workspace_id) {
+        Ok(workspace) => workspace,
+        Err(error) => return workspace_error(error),
+    };
+    match workspace
+        .run(move |owner| {
+            let _admission = admission;
+            owner.replace_agent(agent_id, revision, input)
+        })
+        .await
+    {
+        Ok(agent) => file_response(agent_json(&agent), agent.revision),
+        Err(error) => agent_error(error),
+    }
 }
 
 fn agent_json(agent: &AgentDefinition) -> serde_json::Value {
@@ -577,6 +778,59 @@ async fn sessions_route(
     }
 }
 
+async fn create_session_route(
+    State(state): State<ApiState>,
+    Path(workspace_id): Path<String>,
+    body: Result<Json<SessionInput>, JsonRejection>,
+) -> Response {
+    let Ok(workspace_id) = workspace_id.parse::<WorkspaceId>() else {
+        return api_error(StatusCode::NOT_FOUND, "not_found");
+    };
+    let body = match json_body(body) {
+        Ok(body) => body,
+        Err(failure) => return failure.into_response(),
+    };
+    let agent_id = match body.agent_id.parse::<AgentId>() {
+        Ok(id) => id,
+        Err(_) => return api_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request"),
+    };
+    let project_id = match body.project_id {
+        Some(project_id) => match project_id.parse::<ProjectId>() {
+            Ok(ProjectId::Visible(id)) => Some(ProjectId::Visible(id)),
+            _ => return api_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request"),
+        },
+        None => None,
+    };
+    let admission = match admit(&state.health) {
+        Ok(admission) => admission,
+        Err(failure) => return failure.into_response(),
+    };
+    let workspace = match state.workspaces.get(workspace_id) {
+        Ok(workspace) => workspace,
+        Err(error) => return workspace_error(error),
+    };
+    match workspace
+        .run(move |owner| {
+            let _admission = admission;
+            owner.create_session(project_id, agent_id)
+        })
+        .await
+    {
+        Ok(session) => {
+            let mut response = Json(session_json(&session)).into_response();
+            response.headers_mut().insert(
+                ETAG,
+                HeaderValue::from_str(&format!("\"{}\"", session.revision)).unwrap(),
+            );
+            created_response(
+                response,
+                format!("/v1/workspaces/{workspace_id}/sessions/{}", session.id),
+            )
+        }
+        Err(error) => session_error(error),
+    }
+}
+
 fn session_json(session: &Session) -> serde_json::Value {
     let project_id = match session.project_id {
         ProjectId::Default => None,
@@ -602,50 +856,94 @@ fn file_response(body: serde_json::Value, revision: FileRevision) -> Response {
     response
 }
 
-fn agent_error(error: Error) -> Response {
-    match error.code {
-        ErrorCode::NotFound => api_error(StatusCode::NOT_FOUND, "not_found"),
-        ErrorCode::InvalidConfig => api_error(StatusCode::SERVICE_UNAVAILABLE, "agent_unavailable"),
-        _ => workspace_error(error),
+fn created_response(mut response: Response, location: String) -> Response {
+    *response.status_mut() = StatusCode::CREATED;
+    response
+        .headers_mut()
+        .insert(LOCATION, HeaderValue::from_str(&location).unwrap());
+    response
+}
+
+fn required_revision(headers: &HeaderMap) -> Result<FileRevision, ApiFailure> {
+    let mut values = headers.get_all(IF_MATCH).iter();
+    let Some(value) = values.next() else {
+        return Err(ApiFailure {
+            status: StatusCode::PRECONDITION_REQUIRED,
+            code: "precondition_required",
+        });
+    };
+    if values.next().is_some() {
+        return Err(ApiFailure {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_precondition",
+        });
     }
+    value
+        .to_str()
+        .ok()
+        .and_then(|text| text.strip_prefix('"')?.strip_suffix('"'))
+        .and_then(|text| text.parse().ok())
+        .ok_or(ApiFailure {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_precondition",
+        })
+}
+
+fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiFailure> {
+    body.map(|Json(body)| body).map_err(json_error)
+}
+
+fn admit(health: &Health) -> Result<Admission, ApiFailure> {
+    match health.admit() {
+        Ok(admission) => Ok(admission),
+        Err(_) if health.status().state == HealthState::Maintenance => Err(ApiFailure {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "maintenance",
+        }),
+        Err(_) => Err(ApiFailure {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "unavailable",
+        }),
+    }
+}
+
+fn agent_error(error: Error) -> Response {
+    domain_error(error, "agent_unavailable")
 }
 
 fn session_error(error: Error) -> Response {
-    match error.code {
-        ErrorCode::NotFound => api_error(StatusCode::NOT_FOUND, "not_found"),
-        ErrorCode::InvalidConfig => {
-            api_error(StatusCode::SERVICE_UNAVAILABLE, "session_unavailable")
-        }
-        _ => workspace_error(error),
-    }
+    domain_error(error, "session_unavailable")
 }
 
 fn project_error(error: Error) -> Response {
-    match error.code {
-        ErrorCode::NotFound => api_error(StatusCode::NOT_FOUND, "not_found"),
-        ErrorCode::InvalidRequest => api_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            ErrorCode::InvalidRequest.as_str(),
-        ),
-        ErrorCode::InvalidConfig => {
-            api_error(StatusCode::SERVICE_UNAVAILABLE, "project_unavailable")
-        }
-        _ => workspace_error(error),
-    }
+    domain_error(error, "project_unavailable")
 }
 
-fn json_error(error: JsonRejection) -> Response {
+fn json_error(error: JsonRejection) -> ApiFailure {
     if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        api_error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large")
+        ApiFailure {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            code: "body_too_large",
+        }
     } else {
-        api_error(StatusCode::BAD_REQUEST, "invalid_json")
+        ApiFailure {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_json",
+        }
     }
 }
 
 fn workspace_error(error: Error) -> Response {
+    domain_error(error, "workspace_isolated")
+}
+
+fn domain_error(error: Error, damaged_code: &'static str) -> Response {
     match error.code {
         ErrorCode::NotFound => api_error(StatusCode::NOT_FOUND, "not_found"),
-        ErrorCode::InvalidConfig | ErrorCode::DependencyUnavailable => {
+        ErrorCode::InvalidRequest => api_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request"),
+        ErrorCode::StaleRevision => api_error(StatusCode::PRECONDITION_FAILED, "stale_revision"),
+        ErrorCode::InvalidConfig => api_error(StatusCode::SERVICE_UNAVAILABLE, damaged_code),
+        ErrorCode::DependencyUnavailable => {
             api_error(StatusCode::SERVICE_UNAVAILABLE, "workspace_isolated")
         }
         ErrorCode::WorkspaceOverloaded => {
