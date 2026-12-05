@@ -183,6 +183,10 @@ fn router(state: ApiState, credential: ActiveCredential) -> Router {
         .route("/v1/workspaces", get(workspaces_route))
         .route("/v1/workspaces/{workspace_id}", get(workspace_route))
         .route(
+            "/v1/workspaces/{workspace_id}/projects",
+            get(projects_route),
+        )
+        .route(
             "/v1/workspaces/{workspace_id}/projects/{project_id}",
             get(project_route),
         )
@@ -294,6 +298,58 @@ async fn project_route(
         ),
         Err(error) => project_error(error),
     }
+}
+
+async fn projects_route(
+    State(state): State<ApiState>,
+    Path(workspace_id): Path<String>,
+    query: Result<Query<PageQuery>, QueryRejection>,
+) -> Response {
+    let Ok(workspace_id) = workspace_id.parse::<WorkspaceId>() else {
+        return api_error(StatusCode::NOT_FOUND, "not_found");
+    };
+    let Ok(Query(query)) = query else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_query");
+    };
+    let cursor = match query.cursor {
+        Some(cursor) => match cursor.parse::<ProjectId>() {
+            Ok(ProjectId::Visible(id)) => Some(ProjectId::Visible(id)),
+            _ => return api_error(StatusCode::BAD_REQUEST, "invalid_cursor"),
+        },
+        None => None,
+    };
+    let workspace = match state.workspaces.get(workspace_id) {
+        Ok(workspace) => workspace,
+        Err(error) => return workspace_error(error),
+    };
+    let listing = match workspace.run(|owner| owner.projects()).await {
+        Ok(listing) => listing,
+        Err(error) => return project_error(error),
+    };
+    let page: Vec<_> = listing
+        .items
+        .into_iter()
+        .filter(|project| cursor.is_none_or(|cursor| project.id > cursor))
+        .take(101)
+        .collect();
+    let has_more = page.len() > 100;
+    let items: Vec<_> = page
+        .into_iter()
+        .take(100)
+        .map(|project| {
+            json!({
+                "id": project.id.to_string(),
+                "workspace_id": project.workspace_id.to_string(),
+                "name": project.name,
+            })
+        })
+        .collect();
+    let next_cursor = if has_more {
+        items.last().and_then(|item| item["id"].as_str())
+    } else {
+        None
+    };
+    Json(json!({"items": items, "next_cursor": next_cursor})).into_response()
 }
 
 fn file_response(body: serde_json::Value, revision: FileRevision) -> Response {

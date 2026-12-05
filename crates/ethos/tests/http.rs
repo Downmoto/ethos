@@ -26,6 +26,15 @@ fn invoke(home: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn init(home: &Path) {
+    let output = invoke(home, &["init"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 struct Running(Child);
 
 impl Drop for Running {
@@ -39,7 +48,15 @@ fn wait_ready(home: &Path, owner: &mut Running) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(status) = owner.0.try_wait().unwrap() {
-            panic!("owner exited early: {status}");
+            let mut stderr = String::new();
+            owner
+                .0
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            panic!("owner exited early: {status}: {stderr}");
         }
         let status = invoke(home, &["status", "--json"]);
         if status.status.success() {
@@ -103,7 +120,7 @@ fn request(
 #[test]
 fn workspace_get_checks_identity_and_isolation() {
     let path = home();
-    assert!(invoke(&path, &["init"]).status.success());
+    init(&path);
     let port = network::assign_api_port(&path);
     let token = invoke(&path, &["api", "token", "create"]);
     assert!(token.status.success());
@@ -127,7 +144,7 @@ fn workspace_get_checks_identity_and_isolation() {
             .arg(&path)
             .arg("run")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     );
@@ -219,7 +236,7 @@ fn workspace_get_checks_identity_and_isolation() {
 #[test]
 fn workspace_list_pages_after_one_hundred_items() {
     let path = home();
-    assert!(invoke(&path, &["init"]).status.success());
+    init(&path);
     let port = network::assign_api_port(&path);
     let token = invoke(&path, &["api", "token", "create"]);
     assert!(token.status.success());
@@ -236,7 +253,7 @@ fn workspace_list_pages_after_one_hundred_items() {
             .arg(&path)
             .arg("run")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     );
@@ -263,7 +280,7 @@ fn workspace_list_pages_after_one_hundred_items() {
 #[test]
 fn project_get_is_scoped_to_its_workspace() {
     let path = home();
-    assert!(invoke(&path, &["init"]).status.success());
+    init(&path);
     let port = network::assign_api_port(&path);
     let token = invoke(&path, &["api", "token", "create"]);
     assert!(token.status.success());
@@ -283,7 +300,7 @@ fn project_get_is_scoped_to_its_workspace() {
             .arg(&path)
             .arg("run")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     );
@@ -344,6 +361,75 @@ fn project_get_is_scoped_to_its_workspace() {
     fs::remove_dir_all(path).unwrap();
 }
 
+#[test]
+fn project_list_pages_visible_projects() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let mut workspace = WorkspaceOwner::create(&path.join("workspaces"), "Research").unwrap();
+    let workspace_id = workspace.manifest().id;
+    for index in 0..101 {
+        workspace
+            .create_project(&format!("Project {index}"))
+            .unwrap();
+    }
+    workspace.close().unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let route = format!("/v1/workspaces/{workspace_id}/projects");
+    assert_eq!(get(port, &route, None).0, 401);
+    let (status, first) = get(port, &route, Some(&authorization));
+    assert_eq!(status, 200);
+    let items = first["items"].as_array().unwrap();
+    assert_eq!(items.len(), 100);
+    assert!(
+        items
+            .iter()
+            .all(|item| item["workspace_id"] == workspace_id.to_string())
+    );
+    assert!(items.iter().all(|item| item["id"] != "default"));
+    let cursor = first["next_cursor"].as_str().unwrap();
+    assert_eq!(cursor, items[99]["id"]);
+    let (status, second) = get(
+        port,
+        &format!("{route}?cursor={cursor}"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(second["items"].as_array().unwrap().len(), 1);
+    assert!(second["items"][0]["id"].as_str().unwrap() > cursor);
+    assert_eq!(second["next_cursor"], serde_json::Value::Null);
+    assert_eq!(
+        get(
+            port,
+            &format!("{route}?cursor=default"),
+            Some(&authorization)
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        get(port, &format!("{route}?extra=1"), Some(&authorization)).0,
+        400
+    );
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
 fn get(port: u16, path: &str, authorization: Option<&str>) -> (u16, serde_json::Value) {
     request(port, "GET", path, authorization)
 }
@@ -351,7 +437,7 @@ fn get(port: u16, path: &str, authorization: Option<&str>) -> (u16, serde_json::
 #[test]
 fn health_requires_the_current_instance_token() {
     let path = home();
-    assert!(invoke(&path, &["init"]).status.success());
+    init(&path);
     let port = network::assign_api_port(&path);
     let first = invoke(&path, &["api", "token", "create"]);
     assert!(first.status.success());
@@ -363,7 +449,7 @@ fn health_requires_the_current_instance_token() {
             .arg(&path)
             .arg("run")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     );
@@ -411,9 +497,16 @@ fn health_requires_the_current_instance_token() {
 #[test]
 fn occupied_port_prevents_readiness() {
     let path = home();
-    assert!(invoke(&path, &["init"]).status.success());
-    let port = network::assign_api_port(&path);
-    let _occupied = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    init(&path);
+    let _occupied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = _occupied.local_addr().unwrap().port();
+    let config_path = path.join("config.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    fs::write(
+        config_path,
+        config.replace("127.0.0.1:8765", &format!("127.0.0.1:{port}")),
+    )
+    .unwrap();
     let owner = invoke(&path, &["run"]);
     assert_eq!(owner.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&owner.stderr).contains("API bind"));
