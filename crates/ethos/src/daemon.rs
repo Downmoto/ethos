@@ -143,6 +143,7 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
         Instant::now() + Duration::from_secs(u64::from(owner.config.config.shutdown.grace_seconds))
     });
     health.begin_stop()?;
+    control.drain_credentials(deadline).await;
     if startup_deadline.is_some() {
         match tokio::time::timeout(
             deadline.saturating_duration_since(Instant::now()),

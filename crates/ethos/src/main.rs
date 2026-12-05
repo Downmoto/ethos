@@ -121,11 +121,11 @@ async fn issue_token(
         TokenCommand::Create => control::Operation::ApiTokenCreate,
         TokenCommand::Rotate => control::Operation::ApiTokenRotate,
     };
-    let token = match control::request(&home.control_path(), operation).await {
-        Ok(data) => data["token"].as_str().map(str::to_owned).ok_or_else(|| {
+    let token = match control::request_token(&home.control_path(), operation).await {
+        Ok(Some(data)) => data["token"].as_str().map(str::to_owned).ok_or_else(|| {
             ethos_core::Error::new(ErrorCode::Unavailable, "control response is missing token")
         })?,
-        Err(error) if error.code == ErrorCode::Unavailable => {
+        Ok(None) => {
             home.validate()?;
             let _lock = home.lock().map_err(unreachable_owner)?;
             let token = ApiToken::generate()?;

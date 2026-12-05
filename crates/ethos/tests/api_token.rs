@@ -172,3 +172,101 @@ fn failed_output_can_be_recovered_by_rotation() {
     assert!(verifies(&replacement, &hash));
     fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn lost_rotation_response_does_not_retry_locally() {
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+    let path = home("lost-response");
+    assert!(invoke(&path, &["init"]).status.success());
+    let first = token(invoke(&path, &["api", "token", "create"]));
+    let committed = ethos_core::token::ApiToken::generate().unwrap();
+    let expected_hash = *committed.hash();
+    let listener = UnixListener::bind(path.join("run/control.sock")).unwrap();
+    let server_path = path.clone();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        stream.read_to_end(&mut request).unwrap();
+        state::rotate_api_credential(&server_path.join("state.sqlite"), &expected_hash).unwrap();
+        // Lose the reply after committing, with no instance lock preventing fallback.
+    });
+    let output = invoke(&path, &["api", "token", "rotate"]);
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("uncertain"));
+    let actual = state::api_credential_hash(&path.join("state.sqlite"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(actual, expected_hash);
+    assert!(!verifies(&first, &actual));
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn stalled_credential_write_obeys_shutdown_deadline() {
+    use std::io::Write;
+    let path = home("token-stall");
+    assert!(invoke(&path, &["init"]).status.success());
+    let config_path = path.join("config.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    fs::write(
+        config_path,
+        config.replace("grace_seconds = 30", "grace_seconds = 1"),
+    )
+    .unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+    let db = rusqlite::Connection::open(path.join("state.sqlite")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut stream = UnixStream::connect(path.join("run/control.sock")).unwrap();
+    stream
+        .write_all(br#"{"v":1,"op":"api_token_create"}"#)
+        .unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    // The instance must process SIGTERM while the credential transaction is blocked.
+    assert!(
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(owner.0.id().to_string())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        if let Some(status) = owner.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "credential work blocked shutdown"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(4));
+    db.execute_batch("ROLLBACK").unwrap();
+    assert!(
+        !state::inspect(&path.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+    assert!(
+        state::api_credential_hash(&path.join("state.sqlite"))
+            .unwrap()
+            .is_none()
+    );
+    drop(db);
+    fs::remove_dir_all(path).unwrap();
+}
