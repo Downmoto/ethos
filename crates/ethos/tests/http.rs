@@ -1388,6 +1388,18 @@ fn health_requires_the_current_instance_token() {
     let (status, body) = get(port, "/v1/missing", Some(&format!("Bearer {first}")));
     assert_eq!(status, 404);
     assert_eq!(body["error"]["code"], "not_found");
+    for path in [
+        "/v1/status",
+        "/v1/config",
+        "/v1/maintenance",
+        "/v1/api/token",
+    ] {
+        assert_eq!(get(port, path, Some(&format!("Bearer {first}"))).0, 404);
+    }
+    assert_eq!(
+        request(port, "POST", "/v1/stop", Some(&format!("Bearer {first}"))).0,
+        404
+    );
     assert_eq!(request(port, "POST", "/v1/health", None).0, 401);
     let (status, body) = request(port, "POST", "/v1/health", Some(&format!("Bearer {first}")));
     assert_eq!(status, 405);
@@ -1430,6 +1442,355 @@ fn occupied_port_prevents_readiness() {
     let owner = invoke(&path, &["run"]);
     assert_eq!(owner.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&owner.stderr).contains("API bind"));
+    assert!(
+        !ethos_core::state::inspect(&path.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn two_instances_serve_distinct_ports_and_credentials() {
+    let first_home = home();
+    let second_home = home();
+    init(&first_home);
+    init(&second_home);
+    let first_port = network::assign_api_port(&first_home);
+    let second_port = network::assign_api_port(&second_home);
+    assert_ne!(first_port, second_port);
+    let first_token =
+        String::from_utf8(invoke(&first_home, &["api", "token", "create"]).stdout).unwrap();
+    let second_token =
+        String::from_utf8(invoke(&second_home, &["api", "token", "create"]).stdout).unwrap();
+    let first_auth = format!("Bearer {}", first_token.trim());
+    let second_auth = format!("Bearer {}", second_token.trim());
+    let start = |path: &Path| {
+        Running(
+            Command::new(env!("CARGO_BIN_EXE_ethos"))
+                .arg("--home")
+                .arg(path)
+                .arg("run")
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut first = start(&first_home);
+    let mut second = start(&second_home);
+    wait_ready(&first_home, &mut first);
+    wait_ready(&second_home, &mut second);
+    assert_eq!(get(first_port, "/v1/health", Some(&first_auth)).0, 200);
+    assert_eq!(get(second_port, "/v1/health", Some(&second_auth)).0, 200);
+    assert_eq!(get(first_port, "/v1/health", Some(&second_auth)).0, 401);
+    assert_eq!(get(second_port, "/v1/health", Some(&first_auth)).0, 401);
+    assert_eq!(
+        response_with_body(
+            first_port,
+            "POST",
+            "/v1/workspaces",
+            Some(&first_auth),
+            Some(r#"{"name":"First"}"#)
+        )
+        .0,
+        201
+    );
+    assert_eq!(
+        get(first_port, "/v1/workspaces", Some(&first_auth)).1["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        get(second_port, "/v1/workspaces", Some(&second_auth)).1["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(invoke(&first_home, &["stop"]).status.success());
+    assert!(invoke(&second_home, &["stop"]).status.success());
+    assert!(first.0.wait().unwrap().success());
+    assert!(second.0.wait().unwrap().success());
+    fs::remove_dir_all(first_home).unwrap();
+    fs::remove_dir_all(second_home).unwrap();
+}
+
+#[test]
+fn concurrent_clients_create_distinct_projects() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = String::from_utf8(invoke(&path, &["api", "token", "create"]).stdout).unwrap();
+    let authorization = format!("Bearer {}", token.trim());
+    let workspace = WorkspaceOwner::create(&path.join("workspaces"), "Research").unwrap();
+    let workspace_id = workspace.manifest().id;
+    workspace.close().unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+    let route = format!("/v1/workspaces/{workspace_id}/projects");
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            response_with_body(
+                port,
+                "POST",
+                &route,
+                Some(&authorization),
+                Some(r#"{"name":"First"}"#),
+            )
+        });
+        let second = scope.spawn(|| {
+            response_with_body(
+                port,
+                "POST",
+                &route,
+                Some(&authorization),
+                Some(r#"{"name":"Second"}"#),
+            )
+        });
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert_eq!(first.0, 201);
+    assert_eq!(second.0, 201);
+    assert_ne!(first.1["id"], second.1["id"]);
+    let listed = get(port, &route, Some(&authorization)).1;
+    assert_eq!(listed["items"].as_array().unwrap().len(), 2);
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(feature = "test-fixtures")]
+fn session_fault_home(
+    fault: &str,
+    grace_seconds: u16,
+) -> (
+    std::path::PathBuf,
+    u16,
+    String,
+    WorkspaceId,
+    ethos_domain::workspace::agent::AgentId,
+    std::path::PathBuf,
+    Running,
+) {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let config_path = path.join("config.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    fs::write(
+        config_path,
+        config.replace(
+            "grace_seconds = 30",
+            &format!("grace_seconds = {grace_seconds}"),
+        ),
+    )
+    .unwrap();
+    let token = String::from_utf8(invoke(&path, &["api", "token", "create"]).stdout).unwrap();
+    let authorization = format!("Bearer {}", token.trim());
+    let mut workspace = WorkspaceOwner::create(&path.join("workspaces"), "Research").unwrap();
+    let workspace_id = workspace.manifest().id;
+    let agent_id = workspace
+        .create_agent(AgentInput {
+            name: "Assistant".into(),
+            model: ModelReference {
+                provider: "example".into(),
+                name: "model".into(),
+            },
+            options: Default::default(),
+            capabilities: Vec::new(),
+        })
+        .unwrap()
+        .id;
+    workspace.close().unwrap();
+    let signal = path.join("session-entered");
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .env("ETHOS_TEST_FAULT", fault)
+            .env("ETHOS_TEST_SIGNAL", &signal)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+    (
+        path,
+        port,
+        authorization,
+        workspace_id,
+        agent_id,
+        signal,
+        owner,
+    )
+}
+
+#[cfg(feature = "test-fixtures")]
+fn wait_signal(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "fixture did not enter session work"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(feature = "test-fixtures")]
+fn terminate(owner: &Running) {
+    assert!(
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(owner.0.id().to_string())
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn admitted_session_finishes_during_orderly_shutdown() {
+    let (path, port, authorization, workspace_id, agent_id, signal, mut owner) =
+        session_fault_home("delay_session_create", 3);
+    let route = format!("/v1/workspaces/{workspace_id}/sessions");
+    let body = format!(r#"{{"agent_id":"{agent_id}"}}"#);
+    let request = std::thread::spawn(move || {
+        response_with_body(port, "POST", &route, Some(&authorization), Some(&body))
+    });
+    wait_signal(&signal);
+    terminate(&owner);
+    let (status, created, _) = request.join().unwrap();
+    assert_eq!(status, 201);
+    assert!(owner.0.wait().unwrap().success());
+    assert!(
+        ethos_core::state::inspect(&path.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+    let workspace = WorkspaceOwner::open(&path.join("workspaces"), workspace_id).unwrap();
+    let session_id: SessionId = created["id"].as_str().unwrap().parse().unwrap();
+    assert!(workspace.session(session_id).is_ok());
+    workspace.close().unwrap();
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn maintenance_rejects_new_session_while_admitted_one_finishes() {
+    let (path, port, authorization, workspace_id, agent_id, signal, mut owner) =
+        session_fault_home("delay_session_create", 3);
+    let route = format!("/v1/workspaces/{workspace_id}/sessions");
+    let body = format!(r#"{{"agent_id":"{agent_id}"}}"#);
+    let first_route = route.clone();
+    let first_body = body.clone();
+    let first_auth = authorization.clone();
+    let first = std::thread::spawn(move || {
+        response_with_body(
+            port,
+            "POST",
+            &first_route,
+            Some(&first_auth),
+            Some(&first_body),
+        )
+    });
+    wait_signal(&signal);
+    assert!(invoke(&path, &["maintenance", "enter"]).status.success());
+    let (status, rejected, _) =
+        response_with_body(port, "POST", &route, Some(&authorization), Some(&body));
+    assert_eq!(status, 503);
+    assert_eq!(rejected["error"]["code"], "maintenance");
+    assert_eq!(get(port, "/v1/health", Some(&authorization)).0, 200);
+    assert_eq!(first.join().unwrap().0, 201);
+    assert_eq!(
+        get(port, &route, Some(&authorization)).1["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(invoke(&path, &["maintenance", "leave"]).status.success());
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn blocked_database_work_expires_dirty_and_releases_locks_on_exit() {
+    let (path, port, authorization, workspace_id, agent_id, signal, mut owner) =
+        session_fault_home("block_session_create", 1);
+    let route = format!("/v1/workspaces/{workspace_id}/sessions");
+    let body = format!(r#"{{"agent_id":"{agent_id}"}}"#);
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(stream, "POST {route} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {authorization}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    wait_signal(&signal);
+    assert!(WorkspaceOwner::open(&path.join("workspaces"), workspace_id).is_err());
+    terminate(&owner);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        if let Some(status) = owner.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "blocked work exceeded the shutdown deadline"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(4));
+    assert!(
+        !ethos_core::state::inspect(&path.join("state.sqlite"))
+            .unwrap()
+            .clean_shutdown
+    );
+    let workspace = WorkspaceOwner::open(&path.join("workspaces"), workspace_id).unwrap();
+    assert!(workspace.sessions(None).unwrap().is_empty());
+    workspace.close().unwrap();
+    drop(stream);
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn unexpected_api_exit_fails_the_owner_closed() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = String::from_utf8(invoke(&path, &["api", "token", "create"]).stdout).unwrap();
+    let authorization = format!("Bearer {}", token.trim());
+    let trigger = path.join("api-exit");
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .env("ETHOS_TEST_FAULT", "api_exit")
+            .env("ETHOS_TEST_TRIGGER", &trigger)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+    assert_eq!(get(port, "/v1/health", Some(&authorization)).0, 200);
+    fs::write(trigger, b"exit").unwrap();
+    assert_eq!(owner.0.wait().unwrap().code(), Some(4));
     assert!(
         !ethos_core::state::inspect(&path.join("state.sqlite"))
             .unwrap()

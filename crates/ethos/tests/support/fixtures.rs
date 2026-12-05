@@ -58,6 +58,11 @@ pub fn registered(
         Ok(value) if value == "unresolved_recovery_stop" => {
             services.push(Box::new(FaultService::UnresolvedRecoveryStop));
         }
+        Ok(value)
+            if matches!(
+                value.as_str(),
+                "delay_session_create" | "block_session_create" | "api_exit"
+            ) => {}
         Ok(value) if value == "before_clean_commit" => {}
         Ok(value) => {
             return Err(Error::new(
@@ -69,6 +74,36 @@ pub fn registered(
         Err(error) => return Err(Error::new(ErrorCode::InvalidConfig, error.to_string())),
     }
     Ok(services)
+}
+
+pub fn before_session_create() {
+    match std::env::var("ETHOS_TEST_FAULT").as_deref() {
+        Ok("delay_session_create") => {
+            signal_session_create();
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        Ok("block_session_create") => {
+            signal_session_create();
+            std::thread::sleep(Duration::from_secs(10));
+        }
+        _ => {}
+    }
+}
+
+fn signal_session_create() {
+    let path = std::env::var("ETHOS_TEST_SIGNAL").unwrap();
+    std::fs::write(path, b"entered").unwrap();
+}
+
+pub fn api_exit_armed() -> bool {
+    matches!(std::env::var("ETHOS_TEST_FAULT").as_deref(), Ok("api_exit"))
+}
+
+pub async fn wait_api_exit() {
+    let trigger = std::env::var("ETHOS_TEST_TRIGGER").unwrap();
+    while !std::path::Path::new(&trigger).exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 enum FaultService {

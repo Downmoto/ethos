@@ -201,7 +201,7 @@ impl ApiHandle {
             .map_err(api_io)?;
         let listener = TcpListener::from_std(listener).map_err(api_io)?;
         let shutdown = Arc::clone(&self.shutdown);
-        axum::serve(
+        let server = axum::serve(
             listener,
             router(
                 ApiState {
@@ -211,9 +211,17 @@ impl ApiHandle {
                 self.credential.clone(),
             ),
         )
-        .with_graceful_shutdown(async move { shutdown.notified().await })
-        .await
-        .map_err(api_io)
+        .with_graceful_shutdown(async move { shutdown.notified().await });
+        #[cfg(feature = "test-fixtures")]
+        if crate::fixtures::api_exit_armed() {
+            tokio::select! {
+                result = server => return result.map_err(api_io),
+                _ = crate::fixtures::wait_api_exit() => {
+                    return Err(Error::new(ErrorCode::CriticalFailure, "API listener fixture exited"));
+                }
+            }
+        }
+        server.await.map_err(api_io)
     }
 }
 
@@ -812,6 +820,8 @@ async fn create_session_route(
     match workspace
         .run(move |owner| {
             let _admission = admission;
+            #[cfg(feature = "test-fixtures")]
+            crate::fixtures::before_session_create();
             owner.create_session(project_id, agent_id)
         })
         .await
