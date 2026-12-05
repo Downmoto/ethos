@@ -46,3 +46,10 @@ pub struct Session {
     pub updated_at: String,
     pub revision: i64,
 }
+
+/// One bounded page of sessions ordered by immutable ID.
+#[derive(Debug)]
+pub struct SessionPage {
+    pub items: Vec<Session>,
+    pub next_cursor: Option<SessionId>,
+}

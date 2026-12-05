@@ -4,13 +4,15 @@ use super::{
     WorkspaceId,
     agent::AgentId,
     project::ProjectId,
-    session::{Session, SessionId},
+    session::{Session, SessionId, SessionPage},
 };
 use ethos_core::{Error, ErrorCode};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+
+const SESSION_PAGE_SIZE: usize = 100;
 
 /// An open workspace database tied to one verified workspace identity.
 pub struct WorkspaceDatabase {
@@ -46,6 +48,7 @@ impl WorkspaceDatabase {
                 updated_at TEXT NOT NULL,
                 revision INTEGER NOT NULL CHECK (revision >= 0)
             );
+            CREATE INDEX sessions_by_project_id ON sessions(project_id, id);
             CREATE TABLE session_events (
                 session_id TEXT NOT NULL REFERENCES sessions(id),
                 sequence INTEGER NOT NULL,
@@ -188,6 +191,46 @@ impl WorkspaceDatabase {
             .map_err(db_error)?;
         rows.map(|row| decode_session(workspace_id, row.map_err(db_error)?))
             .collect()
+    }
+
+    /// Reads at most one page plus a lookahead row in SQLite.
+    pub(super) fn page_sessions(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: Option<ProjectId>,
+        cursor: Option<SessionId>,
+    ) -> Result<SessionPage, Error> {
+        let cursor = cursor.map_or_else(String::new, |id| id.to_string());
+        let limit = (SESSION_PAGE_SIZE + 1) as i64;
+        let sql = if project_id.is_some() {
+            "SELECT id, project_id, agent_id, created_at, updated_at, revision FROM sessions
+             WHERE project_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3"
+        } else {
+            "SELECT id, project_id, agent_id, created_at, updated_at, revision FROM sessions
+             WHERE id > ?1 ORDER BY id LIMIT ?2"
+        };
+        let mut statement = self.connection.prepare(sql).map_err(db_error)?;
+        let mut rows = if let Some(project_id) = project_id {
+            statement
+                .query(params![project_id.to_string(), cursor, limit])
+                .map_err(db_error)?
+        } else {
+            statement.query(params![cursor, limit]).map_err(db_error)?
+        };
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(db_error)? {
+            items.push(decode_session(
+                workspace_id,
+                session_row(row).map_err(db_error)?,
+            )?);
+        }
+        let next_cursor = if items.len() > SESSION_PAGE_SIZE {
+            items.pop();
+            items.last().map(|session| session.id)
+        } else {
+            None
+        };
+        Ok(SessionPage { items, next_cursor })
     }
 
     /// Appends one internal event and advances the session revision atomically.
@@ -363,6 +406,73 @@ mod tests {
         let insert = "INSERT INTO session_events VALUES ('session', 1, 'user', '{}', '2026-01-01T00:00:00Z')";
         connection.execute(insert, []).unwrap();
         assert!(connection.execute(insert, []).is_err());
+        database.close().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn session_pages_use_indexed_project_filter() {
+        let root =
+            std::env::temp_dir().join(format!("ethos-workspace-db-{}", WorkspaceId::generate()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("workspace.sqlite");
+        let workspace_id = WorkspaceId::generate();
+        let mut database = WorkspaceDatabase::create(&path, workspace_id).unwrap();
+        let agent_id: AgentId = WorkspaceId::generate().to_string().parse().unwrap();
+        let project_id: ProjectId = WorkspaceId::generate().to_string().parse().unwrap();
+        for _ in 0..101 {
+            database
+                .create_session(workspace_id, ProjectId::Default, agent_id)
+                .unwrap();
+            database
+                .create_session(workspace_id, project_id, agent_id)
+                .unwrap();
+        }
+
+        let first = database.page_sessions(workspace_id, None, None).unwrap();
+        assert_eq!(first.items.len(), 100);
+        let second = database
+            .page_sessions(workspace_id, None, first.next_cursor)
+            .unwrap();
+        assert_eq!(second.items.len(), 100);
+        let third = database
+            .page_sessions(workspace_id, None, second.next_cursor)
+            .unwrap();
+        assert_eq!(third.items.len(), 2);
+        assert!(third.next_cursor.is_none());
+        let ids: Vec<_> = first
+            .items
+            .iter()
+            .chain(&second.items)
+            .chain(&third.items)
+            .map(|session| session.id)
+            .collect();
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+
+        let filtered = database
+            .page_sessions(workspace_id, Some(project_id), None)
+            .unwrap();
+        assert_eq!(filtered.items.len(), 100);
+        assert!(
+            filtered
+                .items
+                .iter()
+                .all(|session| session.project_id == project_id)
+        );
+        let remaining = database
+            .page_sessions(workspace_id, Some(project_id), filtered.next_cursor)
+            .unwrap();
+        assert_eq!(remaining.items.len(), 1);
+        assert!(remaining.next_cursor.is_none());
+        let plan: String = database
+            .connection
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT id FROM sessions WHERE project_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
+                params![project_id.to_string(), "", 101],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("sessions_by_project_id"), "{plan}");
         database.close().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
