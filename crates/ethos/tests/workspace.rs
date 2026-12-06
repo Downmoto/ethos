@@ -50,11 +50,14 @@ fn wait_ready(home: &Path, process: &mut Running) {
                 fs::read_to_string(home.with_extension("stderr")).unwrap()
             );
         }
-        let output = invoke(home, &["status", "--json"]);
-        if output.status.success() {
-            let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            if status["ready"] == true {
-                return;
+        // A status probe before socket binding can acquire the home lock first.
+        if home.join("run/control.sock").exists() {
+            let output = invoke(home, &["status", "--json"]);
+            if output.status.success() {
+                let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                if status["ready"] == true {
+                    return;
+                }
             }
         }
         assert!(Instant::now() < deadline, "owner did not become ready");
