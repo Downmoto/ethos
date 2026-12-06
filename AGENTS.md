@@ -10,6 +10,7 @@ Use Canadian spelling in documentation, comments, commit messages, and user-faci
 - Implement the current milestone in its stated order. Do not build later milestones early or create empty crates for future features.
 - Identify conflicts with accepted commitments before changing them. An assistant proposal becomes accepted only when the owner approves it.
 - Keep the relevant milestone plan current when implementation changes a contract. Do not add document status fields or create extra planning documents for routine choices.
+- Update `README.md` only in the documentation slice at the end of a milestone. Keep it focused on setting up Ethos and making it usable. Put implementation details in code and the relevant milestone plan.
 
 ## Implementation
 
