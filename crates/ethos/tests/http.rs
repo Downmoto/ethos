@@ -458,6 +458,104 @@ fn workspace_create_and_rename_survive_restart() {
 }
 
 #[test]
+fn another_client_reads_project_and_session_after_reconnect() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let (status, workspace, _) = response_with_body(
+        port,
+        "POST",
+        "/v1/workspaces",
+        Some(&authorization),
+        Some(r#"{"name":"Research"}"#),
+    );
+    assert_eq!(status, 201);
+    let workspace_id = workspace["id"].as_str().unwrap();
+    let project_route = format!("/v1/workspaces/{workspace_id}/projects");
+    let (status, project, _) = response_with_body(
+        port,
+        "POST",
+        &project_route,
+        Some(&authorization),
+        Some(r#"{"name":"Notes"}"#),
+    );
+    assert_eq!(status, 201);
+    let agent_route = format!("/v1/workspaces/{workspace_id}/agents");
+    let (status, agent, _) = response_with_body(
+        port,
+        "POST",
+        &agent_route,
+        Some(&authorization),
+        Some(
+            r#"{"name":"Assistant","model":{"provider":"example","name":"model"},"options":{},"capabilities":[]}"#,
+        ),
+    );
+    assert_eq!(status, 201);
+    let session_route = format!("/v1/workspaces/{workspace_id}/sessions");
+    let input = format!(
+        r#"{{"agent_id":"{}","project_id":"{}"}}"#,
+        agent["id"].as_str().unwrap(),
+        project["id"].as_str().unwrap(),
+    );
+    let (status, session, _) = response_with_body(
+        port,
+        "POST",
+        &session_route,
+        Some(&authorization),
+        Some(&input),
+    );
+    assert_eq!(status, 201);
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+
+    let mut restarted = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut restarted);
+    let project_id = project["id"].as_str().unwrap();
+    let session_id = session["id"].as_str().unwrap();
+    let (status, read_project) = get(
+        port,
+        &format!("{project_route}/{project_id}"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(read_project, project);
+    let (status, read_session) = get(
+        port,
+        &format!("{session_route}/{session_id}"),
+        Some(&authorization),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(read_session, session);
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(restarted.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn project_get_is_scoped_to_its_workspace() {
     let path = home();
     init(&path);
