@@ -119,53 +119,52 @@ impl Default for Api {
 
 /// Reads and validates a complete configuration file.
 pub fn load(path: &Path) -> Result<Config, Error> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| Error::new(ErrorCode::InvalidConfig, format!("{}: {e}", path.display())))?;
-    parse(&text).map_err(|e| Error::new(e.code, format!("{}: {}", path.display(), e.message)))
+    read_config(path).map(|(_, config)| config)
 }
 
 /// Reads the same validated values and records which defaults were used.
 pub fn load_with_sources(path: &Path) -> Result<ResolvedConfig, Error> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| Error::new(ErrorCode::InvalidConfig, format!("{}: {e}", path.display())))?;
-    let config = parse(&text)
-        .map_err(|e| Error::new(e.code, format!("{}: {}", path.display(), e.message)))?;
-    let table: toml::Table = text.parse().map_err(|e: toml::de::Error| {
-        Error::new(ErrorCode::InvalidConfig, format!("{}: {e}", path.display()))
+    let (text, config) = read_config(path)?;
+    let table: toml::Table = text.parse().map_err(|error: toml::de::Error| {
+        Error::new(
+            ErrorCode::InvalidConfig,
+            format!("{}: {error}", path.display()),
+        )
     })?;
-    let logging_source = if table
-        .get("logging")
-        .and_then(|value| value.get("level"))
-        .is_some()
-    {
-        ValueSource::File
-    } else {
-        ValueSource::Default
-    };
-    let shutdown_source = if table
-        .get("shutdown")
-        .and_then(|value| value.get("grace_seconds"))
-        .is_some()
-    {
-        ValueSource::File
-    } else {
-        ValueSource::Default
-    };
-    let api_source = if table
-        .get("api")
-        .and_then(|value| value.get("listen"))
-        .is_some()
-    {
-        ValueSource::File
-    } else {
-        ValueSource::Default
-    };
+    let logging_source = source_of(&table, "logging", "level");
+    let shutdown_source = source_of(&table, "shutdown", "grace_seconds");
+    let api_source = source_of(&table, "api", "listen");
     Ok(ResolvedConfig {
         config,
         logging_source,
         shutdown_source,
         api_source,
     })
+}
+
+fn read_config(path: &Path) -> Result<(String, Config), Error> {
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        Error::new(
+            ErrorCode::InvalidConfig,
+            format!("{}: {error}", path.display()),
+        )
+    })?;
+    let config = parse(&text).map_err(|error| {
+        Error::new(error.code, format!("{}: {}", path.display(), error.message))
+    })?;
+    Ok((text, config))
+}
+
+fn source_of(table: &toml::Table, section: &str, field: &str) -> ValueSource {
+    if table
+        .get(section)
+        .and_then(|value| value.get(field))
+        .is_some()
+    {
+        ValueSource::File
+    } else {
+        ValueSource::Default
+    }
 }
 
 /// Lists restart-required changes without modifying either snapshot.
@@ -272,5 +271,21 @@ mod tests {
         assert_eq!(config.shutdown.grace_seconds, 30);
         assert_eq!(config.api, Api::default());
         assert_eq!(parse("schema_version = 1\n").unwrap().api, Api::default());
+    }
+
+    #[test]
+    fn loaded_value_sources_follow_explicit_fields() {
+        let path = std::env::temp_dir().join(format!("ethos-config-{}", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &path,
+            "schema_version = 1\n[logging]\nlevel = \"debug\"\n[api]\n",
+        )
+        .unwrap();
+        let resolved = load_with_sources(&path).unwrap();
+        assert_eq!(resolved.config, load(&path).unwrap());
+        assert_eq!(resolved.logging_source, ValueSource::File);
+        assert_eq!(resolved.shutdown_source, ValueSource::Default);
+        assert_eq!(resolved.api_source, ValueSource::Default);
+        std::fs::remove_file(path).unwrap();
     }
 }

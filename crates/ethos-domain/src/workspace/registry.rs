@@ -2,7 +2,8 @@
 
 use super::{
     WorkspaceId,
-    owner::{TEMP_MAGIC, TEMP_MARKER, TEMP_PREFIX, WorkspaceOwner, sync_directory},
+    file_ops::sync_directory,
+    owner::{TEMP_MAGIC, TEMP_MARKER, TEMP_PREFIX, WorkspaceOwner},
     worker::WorkspaceCell,
 };
 use ethos_core::{Error, ErrorCode, home::validate_private_path};
