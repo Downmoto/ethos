@@ -1,6 +1,6 @@
 //! Revisions and atomic replacement for owner-edited definition files.
 
-use super::owner::sync_directory;
+use super::file_ops::sync_directory;
 use ethos_core::{Error, ErrorCode, home::validate_private_path};
 use sha2::{Digest, Sha256};
 use std::str::FromStr;

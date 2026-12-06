@@ -2,7 +2,7 @@
 
 use super::{
     WorkspaceId,
-    owner::{create_directory, rename_no_replace, sync_directory, write_private},
+    file_ops::{create_directory, rename_no_replace, sync_directory, write_private},
     revision::{self, FileRevision},
 };
 use ethos_core::{Error, ErrorCode, home::validate_private_path};

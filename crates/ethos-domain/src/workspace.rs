@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod database;
+mod file_ops;
 pub mod owner;
 pub mod project;
 pub mod registry;
