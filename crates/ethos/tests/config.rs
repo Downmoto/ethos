@@ -43,7 +43,7 @@ fn stopped_config_show_tracks_file_and_default_sources() {
     assert_eq!(check.status.code(), Some(2));
     let error = String::from_utf8(check.stderr).unwrap();
     assert!(error.contains("config.toml"));
-    assert!(error.contains("extra"));
+    assert!(error.contains("invalid instance TOML at byte"));
     fs::remove_dir_all(home).unwrap();
 }
 

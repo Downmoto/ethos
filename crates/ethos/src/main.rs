@@ -179,6 +179,7 @@ async fn show_config(home: &ethos_core::home::Home) -> Result<(), ethos_core::Er
         data["api_listen"].as_str().unwrap(),
         data["api_source"].as_str().unwrap()
     );
+    println!("providers = {}", data["providers"]);
     Ok(())
 }
 

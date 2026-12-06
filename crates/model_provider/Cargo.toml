@@ -5,5 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[dependencies]
+serde = { version = "1.0", default-features = false, features = ["derive", "std"] }
+url = "=2.5.8"
+
+[dev-dependencies]
+toml = { version = "0.8", default-features = false, features = ["parse"] }
+
 [lints]
 workspace = true

@@ -23,6 +23,9 @@ pub struct Config {
     #[serde(default)]
     /// Restart-class local API listener configuration.
     pub api: Api,
+    /// Restart-class provider profiles; credentials are stored separately.
+    #[serde(default)]
+    pub providers: Vec<model_provider::profile::ProviderProfile>,
 }
 
 /// A configuration snapshot paired with the source of each defaultable value.
@@ -64,6 +67,7 @@ pub enum RestartField {
     SchemaVersion,
     LoggingLevel,
     ApiListen,
+    Providers,
 }
 
 impl std::fmt::Display for RestartField {
@@ -72,6 +76,7 @@ impl std::fmt::Display for RestartField {
             Self::SchemaVersion => "schema_version",
             Self::LoggingLevel => "logging.level",
             Self::ApiListen => "api.listen",
+            Self::Providers => "providers",
         })
     }
 }
@@ -181,12 +186,23 @@ pub fn restart_fields(active: &Config, candidate: &Config) -> Vec<RestartField> 
     if active.api.listen != candidate.api.listen {
         fields.push(RestartField::ApiListen);
     }
+    if active.providers != candidate.providers {
+        fields.push(RestartField::Providers);
+    }
     fields
 }
 
 fn parse(text: &str) -> Result<Config, Error> {
-    let config: Config =
-        toml::from_str(text).map_err(|e| Error::new(ErrorCode::InvalidConfig, e.to_string()))?;
+    // TOML diagnostics can quote source lines containing misplaced credentials.
+    let config: Config = toml::from_str(text).map_err(|e: toml::de::Error| {
+        Error::new(
+            ErrorCode::InvalidConfig,
+            format!(
+                "invalid instance TOML at byte {}",
+                e.span().map_or(0, |span| span.start)
+            ),
+        )
+    })?;
     if config.schema_version != 1 {
         return Err(Error::new(
             ErrorCode::InvalidConfig,
@@ -204,6 +220,18 @@ fn parse(text: &str) -> Result<Config, Error> {
             ErrorCode::InvalidConfig,
             "api.listen must be a loopback address with a nonzero port",
         ));
+    }
+    let mut ids = std::collections::HashSet::new();
+    for profile in &config.providers {
+        profile
+            .validate()
+            .map_err(|error| Error::new(ErrorCode::InvalidConfig, error.message))?;
+        if !ids.insert(&profile.id) {
+            return Err(Error::new(
+                ErrorCode::InvalidConfig,
+                "duplicate provider profile ID",
+            ));
+        }
     }
     Ok(config)
 }
@@ -271,6 +299,32 @@ mod tests {
         assert_eq!(config.shutdown.grace_seconds, 30);
         assert_eq!(config.api, Api::default());
         assert_eq!(parse("schema_version = 1\n").unwrap().api, Api::default());
+        assert!(parse(INITIAL).unwrap().providers.is_empty());
+    }
+
+    #[test]
+    fn provider_profiles_are_strict_unique_and_restart_required() {
+        let profile = "[[providers]]\nid='openai'\nkind='openai_chat'\nbase_url='https://api.openai.com/v1'\nauth='bearer'\nmetadata='none'\ntimeout_seconds=60\n";
+        let candidate = parse(&format!("schema_version=1\n{profile}")).unwrap();
+        assert_eq!(candidate.providers.len(), 1);
+        assert_eq!(
+            restart_fields(&parse(INITIAL).unwrap(), &candidate),
+            [RestartField::Providers]
+        );
+        assert!(parse(&format!("schema_version=1\n{profile}{profile}")).is_err());
+        assert!(parse(&format!("schema_version=1\n{profile}extra=true\n")).is_err());
+        let error = parse(&format!(
+            "schema_version=1\n{profile}api_key='private-test-secret'\n"
+        ))
+        .unwrap_err();
+        assert!(!error.message.contains("private-test-secret"));
+        assert!(
+            parse(&format!(
+                "schema_version=1\n{}",
+                profile.replace("timeout_seconds=60", "timeout_seconds=0")
+            ))
+            .is_err()
+        );
     }
 
     #[test]

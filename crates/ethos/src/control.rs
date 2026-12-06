@@ -328,6 +328,7 @@ pub fn config_data(active: &ResolvedConfig) -> serde_json::Value {
         "shutdown_source": active.shutdown_source,
         "api_listen": active.config.api.listen.to_string(),
         "api_source": active.api_source,
+        "providers": active.config.providers,
     })
 }
 
