@@ -1,19 +1,13 @@
 //! Host client for the private control socket protocol.
 
-use super::{MAX_REQUEST, Operation, control_io};
+use super::{MAX_REQUEST, Operation, Request, Response};
 use ethos_core::{Error, ErrorCode};
 use std::path::Path;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
-/// Sends one operation and interprets the versioned response and stable error code.
-pub async fn request(path: &Path, operation: Operation) -> Result<serde_json::Value, Error> {
-    let stream = UnixStream::connect(path).await.map_err(control_io)?;
-    request_connected(stream, operation).await
-}
-
 /// None means no connection was established and no mutation was submitted.
-pub async fn request_token(
+pub async fn request(
     path: &Path,
     operation: Operation,
 ) -> Result<Option<serde_json::Value>, Error> {
@@ -25,7 +19,12 @@ pub async fn request_token(
         .await
         .map(Some)
         .map_err(|error| {
-            if error.code == ErrorCode::Unavailable {
+            if error.code == ErrorCode::Unavailable
+                && matches!(
+                    operation,
+                    Operation::ApiTokenCreate | Operation::ApiTokenRotate
+                )
+            {
                 Error::new(
                     ErrorCode::Unavailable,
                     "credential outcome is uncertain; rotate explicitly to recover",
@@ -40,18 +39,27 @@ async fn request_connected(
     mut stream: UnixStream,
     operation: Operation,
 ) -> Result<serde_json::Value, Error> {
-    let request = serde_json::json!({"v":1,"op":operation}).to_string();
+    let request = serde_json::to_vec(&Request {
+        v: 1,
+        op: operation,
+    })
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::InvalidRequest,
+            "could not encode control request",
+        )
+    })?;
     stream
-        .write_all(request.as_bytes())
+        .write_all(&request)
         .await
-        .map_err(control_io)?;
-    stream.shutdown().await.map_err(control_io)?;
+        .map_err(super::control_io)?;
+    stream.shutdown().await.map_err(super::control_io)?;
     let mut bytes = Vec::new();
     (&mut stream)
         .take(MAX_REQUEST + 1)
         .read_to_end(&mut bytes)
         .await
-        .map_err(control_io)?;
+        .map_err(super::control_io)?;
     if bytes.len() as u64 > MAX_REQUEST {
         return Err(Error::new(
             ErrorCode::Unavailable,
@@ -62,38 +70,15 @@ async fn request_connected(
 }
 
 fn parse_response(bytes: &[u8]) -> Result<serde_json::Value, Error> {
-    let response: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| {
-        Error::new(
-            ErrorCode::Unavailable,
-            format!("invalid control response: {e}"),
-        )
-    })?;
-    if response["v"] != 1 {
+    let response: Response = serde_json::from_slice(bytes)
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "invalid control response"))?;
+    if response.v != 1 {
         return Err(Error::new(
             ErrorCode::Unavailable,
             "unsupported control response version",
         ));
     }
-    match response["ok"].as_bool() {
-        Some(true) => response
-            .get("data")
-            .cloned()
-            .ok_or_else(|| Error::new(ErrorCode::Unavailable, "control response is missing data")),
-        Some(false) => {
-            let code = serde_json::from_value(response["error"]["code"].clone())
-                .unwrap_or(ErrorCode::Unavailable);
-            Err(Error::new(
-                code,
-                response["error"]["message"]
-                    .as_str()
-                    .unwrap_or("control request failed"),
-            ))
-        }
-        None => Err(Error::new(
-            ErrorCode::Unavailable,
-            "control response has no outcome",
-        )),
-    }
+    response.result
 }
 
 #[cfg(test)]
@@ -102,24 +87,44 @@ mod tests {
     use tokio::net::UnixListener;
 
     #[test]
-    fn malformed_responses_keep_their_existing_errors() {
+    fn rejects_malformed_responses_and_unsupported_versions() {
         for (response, expected) in [
             (b"not json".as_slice(), "invalid control response"),
             (
-                br#"{"v":2,"ok":true,"data":{}}"#,
+                br#"{"v":2,"result":{"Ok":{}}}"#,
                 "unsupported control response version",
             ),
-            (br#"{"v":1}"#, "control response has no outcome"),
-            (br#"{"v":1,"ok":true}"#, "control response is missing data"),
+            (br#"{"v":1}"#, "invalid control response"),
+            (
+                br#"{"v":1,"result":{"Err":{}}}"#,
+                "invalid control response",
+            ),
+            (br#"{"v":1,"ok":true}"#, "invalid control response"),
             (
                 br#"{"v":1,"ok":false,"error":{}}"#,
-                "control request failed",
+                "invalid control response",
             ),
         ] {
             let error = parse_response(response).unwrap_err();
             assert_eq!(error.code, ErrorCode::Unavailable);
             assert!(error.message.starts_with(expected), "{}", error.message);
         }
+    }
+
+    #[test]
+    fn decodes_success_and_preserves_daemon_errors() {
+        let success = Response::new(Ok(serde_json::json!({"state":"ready"})));
+        assert_eq!(
+            parse_response(&serde_json::to_vec(&success).unwrap()).unwrap()["state"],
+            "ready"
+        );
+        let failure = Response::new(Err(Error::new(
+            ErrorCode::RestartRequired,
+            "restart required",
+        )));
+        let error = parse_response(&serde_json::to_vec(&failure).unwrap()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::RestartRequired);
+        assert_eq!(error.message, "restart required");
     }
 
     #[tokio::test]
@@ -135,9 +140,7 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         let client_path = path.clone();
         let client =
-            tokio::spawn(
-                async move { request_token(&client_path, Operation::ApiTokenRotate).await },
-            );
+            tokio::spawn(async move { request(&client_path, Operation::ApiTokenRotate).await });
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut request_bytes = Vec::new();
         stream.read_to_end(&mut request_bytes).await.unwrap();
