@@ -2,7 +2,7 @@
 
 mod client;
 
-pub use client::{request, request_token};
+pub use client::request;
 
 use ethos_core::{
     Error, ErrorCode,
@@ -39,11 +39,24 @@ pub enum Operation {
     Stop,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
     v: u8,
     op: Operation,
+}
+
+/// Private reply shared by the CLI and daemon; Serde validates the outcome.
+#[derive(Serialize, Deserialize)]
+struct Response {
+    v: u8,
+    result: Result<serde_json::Value, Error>,
+}
+
+impl Response {
+    fn new(result: Result<serde_json::Value, Error>) -> Self {
+        Self { v: 1, result }
+    }
 }
 
 /// Lifecycle service that owns the listener and handles one request at a time.
@@ -243,10 +256,7 @@ async fn handle(
                         .map(|()| serde_json::json!(health.status())),
                     Operation::Stop => return Ok(Some(stream)),
                 };
-                match result {
-                    Ok(data) => serde_json::json!({"v":1,"ok":true,"data":data}),
-                    Err(error) => failure(error.code, &error.message),
-                }
+                Response::new(result)
             }
             _ => failure(ErrorCode::InvalidRequest, "expected protocol v1 request"),
         }
@@ -282,7 +292,7 @@ pub async fn finish_stop(
     health: &Health,
 ) -> Result<(), Error> {
     let response = match result {
-        Ok(()) => serde_json::json!({"v":1,"ok":true,"data":health.status()}),
+        Ok(()) => Response::new(Ok(serde_json::json!(health.status()))),
         Err(error) => failure(error.code, &error.message),
     };
     let mut output = serde_json::to_vec(&response)
@@ -332,8 +342,8 @@ pub fn config_data(active: &ResolvedConfig) -> serde_json::Value {
     })
 }
 
-fn failure(code: ErrorCode, message: &str) -> serde_json::Value {
-    serde_json::json!({"v":1,"ok":false,"error":{"code":code,"message":message}})
+fn failure(code: ErrorCode, message: &str) -> Response {
+    Response::new(Err(Error::new(code, message)))
 }
 
 fn control_io(error: std::io::Error) -> Error {
@@ -402,7 +412,7 @@ mod tests {
             let mut serving = Box::pin(control.serve(&health, &services, &mut active, &home));
             tokio::time::timeout(Duration::from_secs(2), async {
                 let status = tokio::select! {
-                    result = request(&path, Operation::Status) => result.unwrap(),
+                    result = request(&path, Operation::Status) => result.unwrap().unwrap(),
                     result = &mut serving => panic!("control server exited: {result:?}"),
                 };
                 assert_eq!(status["state"], "starting");
@@ -419,18 +429,18 @@ mod tests {
                 assert_eq!(health.status().state, State::Starting);
                 health.publish_ready(Vec::new()).unwrap();
                 let status = tokio::select! {
-                    result = request(&path, Operation::Status) => result.unwrap(),
+                    result = request(&path, Operation::Status) => result.unwrap().unwrap(),
                     result = &mut serving => panic!("control server exited: {result:?}"),
                 };
                 assert_eq!(status["state"], "ready");
                 let first = tokio::select! {
-                    result = request(&path, Operation::ApiTokenCreate) => result.unwrap(),
+                    result = request(&path, Operation::ApiTokenCreate) => result.unwrap().unwrap(),
                     result = &mut serving => panic!("control server exited: {result:?}"),
                 };
                 let first = first["token"].as_str().unwrap();
                 assert!(control.credential.accepts(first));
                 let rotated = tokio::select! {
-                    result = request(&path, Operation::ApiTokenRotate) => result.unwrap(),
+                    result = request(&path, Operation::ApiTokenRotate) => result.unwrap().unwrap(),
                     result = &mut serving => panic!("control server exited: {result:?}"),
                 };
                 let rotated = rotated["token"].as_str().unwrap();

@@ -102,3 +102,27 @@ fn configured_log_level_filters_daemon_events() {
     assert!(fs::read(&log_path).unwrap().is_empty());
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn connected_read_failure_never_falls_back_to_stopped_state() {
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+    let home = std::env::temp_dir().join(format!("ec-fail-{}", std::process::id()));
+    assert!(invoke(&home, &["init"]).status.success());
+    let listener = UnixListener::bind(home.join("run/control.sock")).unwrap();
+    for args in [vec!["config", "show"], vec!["status", "--json"]] {
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.read_to_end(&mut Vec::new()).unwrap();
+                // Lose the reply with a free instance lock, so disk fallback would succeed.
+            });
+            let output = invoke(&home, &args);
+            server.join().unwrap();
+            assert_eq!(output.status.code(), Some(3));
+            assert!(output.stdout.is_empty());
+        });
+    }
+    drop(listener);
+    fs::remove_dir_all(home).unwrap();
+}

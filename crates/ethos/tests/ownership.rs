@@ -102,15 +102,18 @@ fn damaged_workspace_is_isolated_and_healthy_workspace_stays_owned() {
     let mut owner = start(&home);
     wait_owned(&home, &mut owner);
     let status = request(&home, br#"{"v":1,"op":"status"}"#);
-    assert_eq!(status["data"]["state"], "degraded");
-    assert_eq!(status["data"]["ready"], true);
+    assert_eq!(status["result"]["Ok"]["state"], "degraded");
+    assert_eq!(status["result"]["Ok"]["ready"], true);
     assert_eq!(
-        status["data"]["degraded"][0]["service"],
+        status["result"]["Ok"]["degraded"][0]["service"],
         "workspace_registry"
     );
-    assert_eq!(status["data"]["degraded"][0]["code"], "invalid_config");
     assert_eq!(
-        status["data"]["degraded"][0]["resource_id"],
+        status["result"]["Ok"]["degraded"][0]["code"],
+        "invalid_config"
+    );
+    assert_eq!(
+        status["result"]["Ok"]["degraded"][0]["resource_id"],
         bad_id.to_string()
     );
     assert!(WorkspaceOwner::open(&root, good_id).is_err());
@@ -188,7 +191,7 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
             .contains(&format!("api.listen = 127.0.0.1:{first_port} (file)"))
     );
     assert_eq!(
-        request(&first, br#"{"v":1,"op":"status"}"#)["data"]["config_generation"],
+        request(&first, br#"{"v":1,"op":"status"}"#)["result"]["Ok"]["config_generation"],
         1
     );
     fs::write(
@@ -205,8 +208,8 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
             .success()
     );
     let maintenance = request(&first, br#"{"v":1,"op":"status"}"#);
-    assert_eq!(maintenance["data"]["state"], "maintenance");
-    assert_eq!(maintenance["data"]["admitting"], false);
+    assert_eq!(maintenance["result"]["Ok"]["state"], "maintenance");
+    assert_eq!(maintenance["result"]["Ok"]["admitting"], false);
     assert!(
         command(&first, "maintenance")
             .arg("leave")
@@ -216,13 +219,13 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
             .success()
     );
     let status = request(&first, br#"{"v":1,"op":"status"}"#);
-    assert_eq!(status["ok"], true);
-    assert_eq!(status["data"]["state"], "ready");
-    assert_eq!(status["data"]["run_generation"], 1);
-    assert_eq!(status["data"]["admitting"], true);
+    assert!(status["result"].get("Ok").is_some());
+    assert_eq!(status["result"]["Ok"]["state"], "ready");
+    assert_eq!(status["result"]["Ok"]["run_generation"], 1);
+    assert_eq!(status["result"]["Ok"]["admitting"], true);
     assert_ne!(
-        status["data"]["instance_id"],
-        request(&second, br#"{"v":1,"op":"status"}"#)["data"]["instance_id"]
+        status["result"]["Ok"]["instance_id"],
+        request(&second, br#"{"v":1,"op":"status"}"#)["result"]["Ok"]["instance_id"]
     );
     assert_eq!(
         fs::metadata(first.join("run/control.sock"))
@@ -240,7 +243,10 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
         br#"{"v":1,"op":"status""#.as_slice(),
         oversized.as_slice(),
     ] {
-        assert_eq!(request(&first, invalid)["error"]["code"], "invalid_request");
+        assert_eq!(
+            request(&first, invalid)["result"]["Err"]["code"],
+            "invalid_request"
+        );
     }
     assert!(
         !ethos_core::state::inspect(&first.join("state.sqlite"))
@@ -296,7 +302,7 @@ fn processes_own_homes_exclusively_and_release_after_exit() {
     let mut restarted_first = start(&first);
     wait_owned(&first, &mut restarted_first);
     assert_eq!(
-        request(&first, br#"{"v":1,"op":"status"}"#)["data"]["state"],
+        request(&first, br#"{"v":1,"op":"status"}"#)["result"]["Ok"]["state"],
         "ready"
     );
     let stop = command(&first, "stop").output().unwrap();
@@ -441,11 +447,14 @@ fn optional_start_failure_reports_degraded_health() {
     let mut owner = start_with_fault(&home, "optional_start_failure");
     wait_owned(&home, &mut owner);
     let status = request(&home, br#"{"v":1,"op":"status"}"#);
-    assert_eq!(status["data"]["state"], "degraded");
-    assert_eq!(status["data"]["ready"], true);
-    assert_eq!(status["data"]["admitting"], true);
-    assert_eq!(status["data"]["degraded"][0]["service"], "fault_fixture");
-    assert_eq!(status["data"]["degraded"][0]["code"], "unavailable");
+    assert_eq!(status["result"]["Ok"]["state"], "degraded");
+    assert_eq!(status["result"]["Ok"]["ready"], true);
+    assert_eq!(status["result"]["Ok"]["admitting"], true);
+    assert_eq!(
+        status["result"]["Ok"]["degraded"][0]["service"],
+        "fault_fixture"
+    );
+    assert_eq!(status["result"]["Ok"]["degraded"][0]["code"], "unavailable");
 
     assert!(command(&home, "stop").output().unwrap().status.success());
     assert!(owner.0.wait().unwrap().success());
@@ -484,8 +493,8 @@ fn termination_during_recovery_keeps_admission_closed() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let status = request(&home, br#"{"v":1,"op":"status"}"#);
-    assert_eq!(status["data"]["state"], "starting");
-    assert_eq!(status["data"]["admitting"], false);
+    assert_eq!(status["result"]["Ok"]["state"], "starting");
+    assert_eq!(status["result"]["Ok"]["admitting"], false);
     recovering.0.kill().unwrap();
     assert!(!recovering.0.wait().unwrap().success());
     let state = ethos_core::state::inspect(&home.join("state.sqlite")).unwrap();
@@ -632,8 +641,8 @@ fn recovery_finishes_before_dependent_start_and_readiness() {
     let ready = log.find("instance ownership acquired").unwrap();
     assert!(recovered < dependent && dependent < ready);
     let status = request(&home, br#"{"v":1,"op":"status"}"#);
-    assert_eq!(status["data"]["state"], "ready");
-    assert_eq!(status["data"]["run_generation"], 2);
+    assert_eq!(status["result"]["Ok"]["state"], "ready");
+    assert_eq!(status["result"]["Ok"]["run_generation"], 2);
     assert!(command(&home, "stop").output().unwrap().status.success());
     assert!(recovering.0.wait().unwrap().success());
     fs::remove_dir_all(home).unwrap();
@@ -665,7 +674,7 @@ fn critical_recovery_failure_stays_unready_and_dirty() {
     let mut replacement = start(&home);
     wait_owned(&home, &mut replacement);
     assert_eq!(
-        request(&home, br#"{"v":1,"op":"status"}"#)["data"]["state"],
+        request(&home, br#"{"v":1,"op":"status"}"#)["result"]["Ok"]["state"],
         "ready"
     );
     assert!(command(&home, "stop").output().unwrap().status.success());

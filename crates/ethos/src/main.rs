@@ -80,13 +80,31 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
         Command::Api {
             command: ApiCommand::Token { command },
         } => issue_token(&home, command).await,
-        Command::Maintenance { command } => {
+        command @ (Command::Maintenance { .. } | Command::Reload | Command::Stop) => {
             let operation = match command {
-                MaintenanceCommand::Enter => Operation::MaintenanceEnter,
-                MaintenanceCommand::Leave => Operation::MaintenanceLeave,
+                Command::Maintenance {
+                    command: MaintenanceCommand::Enter,
+                } => Operation::MaintenanceEnter,
+                Command::Maintenance {
+                    command: MaintenanceCommand::Leave,
+                } => Operation::MaintenanceLeave,
+                Command::Reload => Operation::Reload,
+                Command::Stop => Operation::Stop,
+                _ => unreachable!(),
             };
-            let status = control::request(&home.control_path(), operation).await?;
-            println!("{}", status["state"].as_str().unwrap_or("unknown"));
+            let status = control::request(&home.control_path(), operation)
+                .await?
+                .ok_or_else(|| {
+                    ethos_core::Error::new(
+                        ErrorCode::Unavailable,
+                        "instance control socket is unreachable",
+                    )
+                })?;
+            match operation {
+                Operation::Reload => println!("config generation: {}", status["config_generation"]),
+                Operation::Stop => println!("stopped"),
+                _ => println!("{}", status["state"].as_str().unwrap_or("unknown")),
+            }
             Ok(())
         }
         Command::Config {
@@ -100,16 +118,6 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
         Command::Config {
             command: ConfigCommand::Show,
         } => show_config(&home).await,
-        Command::Reload => {
-            let status = control::request(&home.control_path(), Operation::Reload).await?;
-            println!("config generation: {}", status["config_generation"]);
-            Ok(())
-        }
-        Command::Stop => {
-            control::request(&home.control_path(), Operation::Stop).await?;
-            println!("stopped");
-            Ok(())
-        }
     }
 }
 
@@ -122,11 +130,11 @@ async fn issue_token(
         TokenCommand::Create => control::Operation::ApiTokenCreate,
         TokenCommand::Rotate => control::Operation::ApiTokenRotate,
     };
-    let token = match control::request_token(&home.control_path(), operation).await {
-        Ok(Some(data)) => data["token"].as_str().map(str::to_owned).ok_or_else(|| {
+    let token = match control::request(&home.control_path(), operation).await? {
+        Some(data) => data["token"].as_str().map(str::to_owned).ok_or_else(|| {
             ethos_core::Error::new(ErrorCode::Unavailable, "control response is missing token")
         })?,
-        Ok(None) => {
+        None => {
             home.validate()?;
             let _lock = home.lock().map_err(unreachable_owner)?;
             let token = ApiToken::generate()?;
@@ -140,7 +148,6 @@ async fn issue_token(
             }
             token.reveal().to_owned()
         }
-        Err(error) => return Err(error),
     };
     writeln!(std::io::stdout().lock(), "{token}").map_err(|_| {
         ethos_core::Error::new(
@@ -151,16 +158,15 @@ async fn issue_token(
 }
 
 async fn show_config(home: &ethos_core::home::Home) -> Result<(), ethos_core::Error> {
-    let data = match control::request(&home.control_path(), control::Operation::ConfigShow).await {
-        Ok(data) => data,
-        Err(error) if error.code == ErrorCode::Unavailable => {
+    let data = match control::request(&home.control_path(), control::Operation::ConfigShow).await? {
+        Some(data) => data,
+        None => {
             // A stopped read holds the lock so a daemon cannot start mid-read.
             home.validate()?;
             let _lock = home.lock().map_err(unreachable_owner)?;
             let resolved = ethos_core::config::load_with_sources(&home.config_path())?;
             control::config_data(&resolved)
         }
-        Err(error) => return Err(error),
     };
     println!("home = {} ({})", home.path.display(), home.source.as_str());
     println!("schema_version = {} (file)", data["schema_version"]);
@@ -184,9 +190,9 @@ async fn show_config(home: &ethos_core::home::Home) -> Result<(), ethos_core::Er
 }
 
 async fn show_status(home: &ethos_core::home::Home, json: bool) -> Result<(), ethos_core::Error> {
-    let status = match control::request(&home.control_path(), control::Operation::Status).await {
-        Ok(status) => status,
-        Err(error) if error.code == ErrorCode::Unavailable => {
+    let status = match control::request(&home.control_path(), control::Operation::Status).await? {
+        Some(status) => status,
+        None => {
             // A held lock with no reachable socket is an unavailable owner.
             home.validate()?;
             let _lock = home.lock().map_err(unreachable_owner)?;
@@ -203,7 +209,6 @@ async fn show_status(home: &ethos_core::home::Home, json: bool) -> Result<(), et
                 "clean_shutdown": prior.clean_shutdown,
             })
         }
-        Err(error) => return Err(error),
     };
     if json {
         println!("{}", serde_json::to_string_pretty(&status).unwrap());

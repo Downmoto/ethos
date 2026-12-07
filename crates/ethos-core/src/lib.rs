@@ -52,7 +52,7 @@ impl std::fmt::Display for ErrorCode {
 }
 
 /// Error with a stable code and a diagnostic intended for a human reader.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Error {
     pub code: ErrorCode,
     pub message: String,
