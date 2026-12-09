@@ -15,40 +15,48 @@ pub async fn request(
         Ok(stream) => stream,
         Err(_) => return Ok(None),
     };
-    request_connected(stream, operation)
+    let request = Request {
+        v: 1,
+        op: operation,
+    };
+    request_connected(stream, &request)
         .await
         .map(Some)
-        .map_err(|error| {
-            if error.code == ErrorCode::Unavailable
-                && matches!(
-                    operation,
-                    Operation::ApiTokenCreate | Operation::ApiTokenRotate
-                )
-            {
+        .map_err(|error| match (error.code, &request.op) {
+            (ErrorCode::Unavailable, Operation::ApiTokenCreate | Operation::ApiTokenRotate) => {
                 Error::new(
                     ErrorCode::Unavailable,
                     "credential outcome is uncertain; rotate explicitly to recover",
                 )
-            } else {
-                error
             }
+            (
+                ErrorCode::Unavailable,
+                Operation::ProviderCredentialSet { .. }
+                | Operation::ProviderCredentialRemove { .. },
+            ) => Error::new(
+                ErrorCode::Unavailable,
+                "provider credential outcome is uncertain; set or remove it explicitly to recover",
+            ),
+            _ => error,
         })
 }
 
 async fn request_connected(
     mut stream: UnixStream,
-    operation: Operation,
+    request: &Request,
 ) -> Result<serde_json::Value, Error> {
-    let request = serde_json::to_vec(&Request {
-        v: 1,
-        op: operation,
-    })
-    .map_err(|_| {
+    let request = serde_json::to_vec(request).map_err(|_| {
         Error::new(
             ErrorCode::InvalidRequest,
             "could not encode control request",
         )
     })?;
+    if request.len() as u64 > MAX_REQUEST {
+        return Err(Error::new(
+            ErrorCode::InvalidRequest,
+            "control request exceeds 64 KiB",
+        ));
+    }
     stream
         .write_all(&request)
         .await

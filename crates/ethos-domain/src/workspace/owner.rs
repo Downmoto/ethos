@@ -2,7 +2,7 @@
 
 use super::{
     WorkspaceId, WorkspaceManifest,
-    agent::{AgentDefinition, AgentId, AgentInput, AgentListing},
+    agent::{AgentDefinition, AgentId, AgentListing, AgentSpec},
     database::WorkspaceDatabase,
     file_ops::{create_directory, io_error, rename_no_replace, sync_directory, write_private},
     project::{ProjectId, ProjectListing, ProjectManifest},
@@ -217,7 +217,7 @@ impl WorkspaceOwner {
     }
 
     /// Creates an agent definition owned by this workspace.
-    pub fn create_agent(&mut self, input: AgentInput) -> Result<AgentDefinition, Error> {
+    pub fn create_agent(&mut self, input: AgentSpec) -> Result<AgentDefinition, Error> {
         AgentDefinition::create(&self.path.join(AGENTS), self.manifest.id, input)
     }
 
@@ -236,7 +236,7 @@ impl WorkspaceOwner {
         &mut self,
         id: AgentId,
         expected_revision: FileRevision,
-        input: AgentInput,
+        input: AgentSpec,
     ) -> Result<AgentDefinition, Error> {
         AgentDefinition::replace(
             &self.path.join(AGENTS),

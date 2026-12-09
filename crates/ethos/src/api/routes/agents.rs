@@ -65,7 +65,7 @@ pub(super) async fn agents_route(
 pub(super) async fn create_agent_route(
     State(state): State<ApiState>,
     Path(workspace_id): Path<String>,
-    body: Result<Json<AgentInput>, JsonRejection>,
+    body: Result<Json<AgentSpec>, JsonRejection>,
 ) -> Response {
     let Ok(workspace_id) = workspace_id.parse::<WorkspaceId>() else {
         return api_error(StatusCode::NOT_FOUND, "not_found");
@@ -101,7 +101,7 @@ pub(super) async fn replace_agent_route(
     State(state): State<ApiState>,
     Path((workspace_id, agent_id)): Path<(String, String)>,
     headers: HeaderMap,
-    body: Result<Json<AgentInput>, JsonRejection>,
+    body: Result<Json<AgentSpec>, JsonRejection>,
 ) -> Response {
     let (Ok(workspace_id), Ok(agent_id)) = (
         workspace_id.parse::<WorkspaceId>(),
@@ -141,9 +141,9 @@ fn agent_json(agent: &AgentDefinition) -> serde_json::Value {
     json!({
         "id": agent.id.to_string(),
         "workspace_id": agent.workspace_id.to_string(),
-        "name": agent.input.name,
-        "model": agent.input.model,
-        "options": agent.input.options,
-        "capabilities": agent.input.capabilities,
+        "name": agent.spec.name,
+        "model": agent.spec.model,
+        "options": agent.spec.options,
+        "capabilities": agent.spec.capabilities,
     })
 }

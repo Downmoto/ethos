@@ -1,6 +1,6 @@
 use ethos_domain::workspace::{
     WorkspaceId,
-    agent::{AgentInput, ModelReference},
+    agent::{AgentSpec, ModelReference},
     owner::WorkspaceOwner,
     session::SessionId,
 };
@@ -869,7 +869,7 @@ fn agent_create_and_replace_require_valid_inputs_and_revision() {
     assert_eq!(header(&headers, "location"), agent_route);
     let revision = header(&headers, "etag").to_owned();
     assert_eq!(get(port, &agent_route, Some(&authorization)).1, created);
-    let replacement = r#"{"name":"Updated","model":{"provider":"example","name":"next"},"options":{},"capabilities":[]}"#;
+    let replacement = r#"{"name":"Updated","model":{"provider":"example","name":"next"},"options":{"instructions":"Use Canadian spelling.","temperature":0.5,"max_output_tokens":1024},"capabilities":[]}"#;
     assert_eq!(
         response_with_body(
             port,
@@ -893,6 +893,10 @@ fn agent_create_and_replace_require_valid_inputs_and_revision() {
     assert_eq!(updated["id"], agent_id);
     assert_eq!(updated["name"], "Updated");
     assert_eq!(updated["model"]["name"], "next");
+    assert_eq!(updated["options"]["instructions"], "Use Canadian spelling.");
+    assert_eq!(updated["options"]["temperature"], 0.5);
+    assert_eq!(updated["options"]["max_output_tokens"], 1024);
+    assert_eq!(get(port, &agent_route, Some(&authorization)).1, updated);
     assert_ne!(header(&next_headers, "etag"), revision);
     let (status, error, _) = response_with_precondition(
         port,
@@ -905,6 +909,7 @@ fn agent_create_and_replace_require_valid_inputs_and_revision() {
     assert_eq!(status, 412);
     assert_eq!(error["error"]["code"], "stale_revision");
     for invalid in [
+        r#"{"name":"A","model":{"provider":"p","name":"m"},"options":{"unknown":1},"capabilities":[]}"#,
         r#"{"name":"A","model":{"provider":"p","name":"m"},"options":{},"capabilities":[],"id":"client"}"#,
         r#"{"name":"A","model":{"provider":"p","name":"m","extra":1},"options":{},"capabilities":[]}"#,
     ] {
@@ -914,8 +919,8 @@ fn agent_create_and_replace_require_valid_inputs_and_revision() {
         );
     }
     for invalid in [
-        r#"{"name":"A","model":{"provider":"p","name":"m"},"options":{"temperature":1},"capabilities":[]}"#,
         r#"{"name":"A","model":{"provider":"p","name":"m"},"options":{},"capabilities":["file"]}"#,
+        r#"{"name":"A","model":{"provider":"p","name":"m"},"options":{"temperature":-1},"capabilities":[]}"#,
     ] {
         assert_eq!(
             response_with_body(port, "POST", &route, Some(&authorization), Some(invalid)).0,
@@ -939,7 +944,7 @@ fn agent_get_is_scoped_to_its_workspace() {
     let mut first = WorkspaceOwner::create(&root, "First").unwrap();
     let first_id = first.manifest().id;
     let agent = first
-        .create_agent(AgentInput {
+        .create_agent(AgentSpec {
             name: "Assistant".into(),
             model: ModelReference {
                 provider: "example".into(),
@@ -1027,7 +1032,7 @@ fn agent_list_pages_valid_definitions() {
     let workspace_id = workspace.manifest().id;
     for index in 0..101 {
         workspace
-            .create_agent(AgentInput {
+            .create_agent(AgentSpec {
                 name: format!("Assistant {index}"),
                 model: ModelReference {
                     provider: "example".into(),
@@ -1116,7 +1121,7 @@ fn session_create_checks_parent_references_and_default_project() {
     let mut workspace = WorkspaceOwner::create(&root, "Research").unwrap();
     let workspace_id = workspace.manifest().id;
     let agent_id = workspace
-        .create_agent(AgentInput {
+        .create_agent(AgentSpec {
             name: "Assistant".into(),
             model: ModelReference {
                 provider: "example".into(),
@@ -1221,7 +1226,7 @@ fn session_get_exposes_project_selection_and_revision() {
     let mut workspace = WorkspaceOwner::create(&root, "Research").unwrap();
     let workspace_id = workspace.manifest().id;
     let agent_id = workspace
-        .create_agent(AgentInput {
+        .create_agent(AgentSpec {
             name: "Assistant".into(),
             model: ModelReference {
                 provider: "example".into(),
@@ -1373,7 +1378,7 @@ fn session_list_pages_over_one_hundred_rows() {
     let mut workspace = WorkspaceOwner::create(&path.join("workspaces"), "Research").unwrap();
     let workspace_id = workspace.manifest().id;
     let agent_id = workspace
-        .create_agent(AgentInput {
+        .create_agent(AgentSpec {
             name: "Assistant".into(),
             model: ModelReference {
                 provider: "example".into(),
@@ -1700,7 +1705,7 @@ fn session_fault_home(
     let mut workspace = WorkspaceOwner::create(&path.join("workspaces"), "Research").unwrap();
     let workspace_id = workspace.manifest().id;
     let agent_id = workspace
-        .create_agent(AgentInput {
+        .create_agent(AgentSpec {
             name: "Assistant".into(),
             model: ModelReference {
                 provider: "example".into(),

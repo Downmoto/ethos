@@ -1,7 +1,7 @@
 use ethos_core::ErrorCode;
 use ethos_domain::workspace::{
     WorkspaceId,
-    agent::{AgentInput, ModelReference},
+    agent::{AgentSpec, ModelReference},
     owner::WorkspaceOwner,
     project::ProjectId,
     session::SessionId,
@@ -18,14 +18,14 @@ fn root() -> PathBuf {
     path
 }
 
-fn agent_input() -> AgentInput {
-    AgentInput {
+fn agent_spec() -> AgentSpec {
+    AgentSpec {
         name: "Agent".into(),
         model: ModelReference {
             provider: "example".into(),
             name: "model-1".into(),
         },
-        options: toml::Table::new(),
+        options: Default::default(),
         capabilities: Vec::new(),
     }
 }
@@ -51,8 +51,8 @@ fn sessions_keep_project_and_agent_ownership_after_restart() {
     let mut second = WorkspaceOwner::create(&root, "Second").unwrap();
     let project = first.create_project("Visible").unwrap();
     let other_project = second.create_project("Other").unwrap();
-    let agent = first.create_agent(agent_input()).unwrap();
-    let other_agent = second.create_agent(agent_input()).unwrap();
+    let agent = first.create_agent(agent_spec()).unwrap();
+    let other_agent = second.create_agent(agent_spec()).unwrap();
     assert!(
         first
             .create_session(Some(other_project.id), agent.id)
@@ -104,7 +104,7 @@ fn sessions_keep_project_and_agent_ownership_after_restart() {
 fn history_append_advances_revision_in_one_transaction() {
     let root = root();
     let mut owner = WorkspaceOwner::create(&root, "Research").unwrap();
-    let agent = owner.create_agent(agent_input()).unwrap();
+    let agent = owner.create_agent(agent_spec()).unwrap();
     let session = owner.create_session(None, agent.id).unwrap();
     let first = owner
         .append_session_event(session.id, 0, "test", "{}")
@@ -145,7 +145,7 @@ fn clean_workspace_copy_preserves_session_and_history() {
     let mut owner = WorkspaceOwner::create(&source, "Portable").unwrap();
     let workspace_id = owner.manifest().id;
     let project = owner.create_project("Project").unwrap();
-    let agent = owner.create_agent(agent_input()).unwrap();
+    let agent = owner.create_agent(agent_spec()).unwrap();
     let session = owner.create_session(Some(project.id), agent.id).unwrap();
     let updated = owner
         .append_session_event(session.id, 0, "test", "{\"saved\":true}")

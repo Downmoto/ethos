@@ -26,13 +26,15 @@ use tokio::sync::Notify;
 const MAX_REQUEST: u64 = 64 * 1024;
 
 /// Operations accepted by the local control socket.
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
     Status,
     ConfigShow,
     ApiTokenCreate,
     ApiTokenRotate,
+    ProviderCredentialSet { id: String, credential: String },
+    ProviderCredentialRemove { id: String },
     Reload,
     MaintenanceEnter,
     MaintenanceLeave,
@@ -81,15 +83,26 @@ impl Control {
         }
     }
 
-    async fn issue_token(
+    async fn change_credential(
         &self,
         path: PathBuf,
+        config: ethos_core::config::Config,
         operation: Operation,
     ) -> Result<serde_json::Value, Error> {
         let credential = self.credential.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let work = tokio::task::spawn_blocking(move || {
-            let result = issue_token(&path, &credential, operation);
+            let home = Home {
+                path,
+                source: ethos_core::home::Source::Argument,
+            };
+            let result = match operation {
+                Operation::ApiTokenCreate | Operation::ApiTokenRotate => {
+                    issue_token(&home.state_path(), &credential, operation)
+                }
+                _ => change_provider_credential(&home, &config, &operation)
+                    .map(|()| serde_json::json!({"updated":true})),
+            };
             let _ = sender.send(result);
         });
         *self.credential_work.lock().unwrap() = Some(work);
@@ -245,8 +258,13 @@ async fn handle(
                         "instance startup is still in progress",
                     )),
                     Operation::Reload => reload(active, home, health),
-                    Operation::ApiTokenCreate | Operation::ApiTokenRotate => {
-                        control.issue_token(home.state_path(), op).await
+                    operation @ (Operation::ApiTokenCreate
+                    | Operation::ApiTokenRotate
+                    | Operation::ProviderCredentialSet { .. }
+                    | Operation::ProviderCredentialRemove { .. }) => {
+                        control
+                            .change_credential(home.path.clone(), active.config.clone(), operation)
+                            .await
                     }
                     Operation::MaintenanceEnter => health
                         .enter_maintenance()
@@ -267,6 +285,35 @@ async fn handle(
     stream.write_all(&output).await.map_err(control_io)?;
     stream.shutdown().await.map_err(control_io)?;
     Ok(None)
+}
+
+/// Shared mutation path for a running daemon or a stopped CLI holding the lock.
+pub fn change_provider_credential(
+    home: &Home,
+    config: &ethos_core::config::Config,
+    operation: &Operation,
+) -> Result<(), Error> {
+    use base64::prelude::*;
+    use ethos_core::provider_credentials;
+    match operation {
+        Operation::ProviderCredentialSet { id, credential } => {
+            if !config.providers.iter().any(|profile| profile.id == *id) {
+                return Err(Error::new(
+                    ErrorCode::NotFound,
+                    "provider is not configured",
+                ));
+            }
+            let bytes = BASE64_STANDARD.decode(credential).map_err(|_| {
+                Error::new(ErrorCode::InvalidRequest, "invalid credential encoding")
+            })?;
+            provider_credentials::set(home, id, &bytes)
+        }
+        Operation::ProviderCredentialRemove { id } => provider_credentials::remove(home, id),
+        _ => Err(Error::new(
+            ErrorCode::InvalidRequest,
+            "expected a provider credential operation",
+        )),
+    }
 }
 
 fn issue_token(
@@ -338,6 +385,7 @@ pub fn config_data(active: &ResolvedConfig) -> serde_json::Value {
         "shutdown_source": active.shutdown_source,
         "api_listen": active.config.api.listen.to_string(),
         "api_source": active.api_source,
+        "providers": active.config.providers,
     })
 }
 

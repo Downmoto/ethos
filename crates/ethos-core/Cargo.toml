@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+model_provider = { path = "../model_provider" }
 getrandom = "0.4.3"
 sha2 = "0.11.2"
 serde = { version = "1.0", default-features = false, features = ["derive", "std"] }

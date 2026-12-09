@@ -4,6 +4,7 @@ pub mod config;
 pub mod health;
 pub mod home;
 pub mod lifecycle;
+pub mod provider_credentials;
 pub mod state;
 pub mod token;
 
@@ -24,6 +25,7 @@ pub enum ErrorCode {
     CriticalFailure,
     DeadlineExpired,
     DependencyUnavailable,
+    ProviderCredentialMissing,
 }
 
 impl ErrorCode {
@@ -41,6 +43,7 @@ impl ErrorCode {
             Self::CriticalFailure => "critical_failure",
             Self::DeadlineExpired => "deadline_expired",
             Self::DependencyUnavailable => "dependency_unavailable",
+            Self::ProviderCredentialMissing => "provider_credential_missing",
         }
     }
 }

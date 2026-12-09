@@ -1,7 +1,7 @@
 use ethos_core::ErrorCode;
 use ethos_domain::workspace::{
     WorkspaceId,
-    agent::{AgentInput, ModelReference},
+    agent::{AgentSpec, ModelReference},
     owner::WorkspaceOwner,
     registry::WorkspaceRegistry,
 };
@@ -162,13 +162,13 @@ async fn concurrent_event_writes_keep_one_sequence_per_session() {
     let cell = registry.get(id).unwrap();
     let session = cell
         .run(|owner| {
-            let agent = owner.create_agent(AgentInput {
+            let agent = owner.create_agent(AgentSpec {
                 name: "Agent".into(),
                 model: ModelReference {
                     provider: "example".into(),
                     name: "model-1".into(),
                 },
-                options: toml::Table::new(),
+                options: Default::default(),
                 capabilities: Vec::new(),
             })?;
             owner.create_session(None, agent.id)

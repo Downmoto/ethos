@@ -37,6 +37,7 @@ async fn main() -> std::process::ExitCode {
                 | ErrorCode::RestartRequired => 2,
                 ErrorCode::InstanceBusy
                 | ErrorCode::Unavailable
+                | ErrorCode::ProviderCredentialMissing
                 | ErrorCode::WorkspaceOverloaded => 3,
                 ErrorCode::CriticalFailure
                 | ErrorCode::DeadlineExpired
@@ -80,6 +81,9 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
         Command::Api {
             command: ApiCommand::Token { command },
         } => issue_token(&home, command).await,
+        Command::Provider {
+            command: cli::ProviderCommand::Credential { command },
+        } => change_provider_credential(&home, command).await,
         command @ (Command::Maintenance { .. } | Command::Reload | Command::Stop) => {
             let operation = match command {
                 Command::Maintenance {
@@ -92,7 +96,7 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
                 Command::Stop => Operation::Stop,
                 _ => unreachable!(),
             };
-            let status = control::request(&home.control_path(), operation)
+            let status = control::request(&home.control_path(), operation.clone())
                 .await?
                 .ok_or_else(|| {
                     ethos_core::Error::new(
@@ -185,6 +189,7 @@ async fn show_config(home: &ethos_core::home::Home) -> Result<(), ethos_core::Er
         data["api_listen"].as_str().unwrap(),
         data["api_source"].as_str().unwrap()
     );
+    println!("providers = {}", data["providers"]);
     Ok(())
 }
 
@@ -247,4 +252,41 @@ fn unreachable_owner(error: ethos_core::Error) -> ethos_core::Error {
     } else {
         error
     }
+}
+
+async fn change_provider_credential(
+    home: &ethos_core::home::Home,
+    command: cli::ProviderCredentialCommand,
+) -> Result<(), ethos_core::Error> {
+    use base64::prelude::*;
+    use ethos_core::{Error, provider_credentials::MAX_BYTES};
+    let operation = match command {
+        cli::ProviderCredentialCommand::Set { id, token } => {
+            let bytes = token.as_bytes();
+            if bytes.is_empty() || bytes.len() > MAX_BYTES {
+                return Err(Error::new(
+                    ErrorCode::InvalidRequest,
+                    "provider credential must contain 1 through 16384 bytes",
+                ));
+            }
+            control::Operation::ProviderCredentialSet {
+                id,
+                credential: BASE64_STANDARD.encode(bytes),
+            }
+        }
+        cli::ProviderCredentialCommand::Remove { id } => {
+            control::Operation::ProviderCredentialRemove { id }
+        }
+    };
+    if control::request(&home.control_path(), operation.clone())
+        .await?
+        .is_none()
+    {
+        home.validate()?;
+        let _lock = home.lock().map_err(unreachable_owner)?;
+        let config = ethos_core::config::load(&home.config_path())?;
+        control::change_provider_credential(home, &config, &operation)?;
+    }
+    println!("provider credential updated");
+    Ok(())
 }
