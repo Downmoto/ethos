@@ -1,6 +1,7 @@
 //! Strict instance configuration and the sources of effective values.
 
 use crate::{Error, ErrorCode};
+pub use model_provider::profile::ProviderProfile;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -25,7 +26,7 @@ pub struct Config {
     pub api: Api,
     /// Restart-class provider profiles; credentials are stored separately.
     #[serde(default)]
-    pub providers: Vec<model_provider::profile::ProviderProfile>,
+    pub providers: Vec<ProviderProfile>,
 }
 
 /// A configuration snapshot paired with the source of each defaultable value.

@@ -55,6 +55,38 @@ pub fn validate_id(id: &str) -> Result<(), Error> {
 }
 
 impl ProviderProfile {
+    /// Builds the provider transport without automatic redirects or retries.
+    /// The ARE records and decides retries separately for every model request.
+    pub fn http_client(&self) -> Result<reqwest::Client, Error> {
+        self.validate()?;
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(self.timeout_seconds.into()))
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .referer(false)
+            .build()
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::InvalidConfig,
+                    "could not build provider HTTP client",
+                )
+            })
+    }
+
+    /// Checks the destination before attaching a credential or sending bytes.
+    pub fn validate_origin(&self, destination: &Url) -> Result<(), Error> {
+        if self.url()?.origin() != destination.origin()
+            || !destination.username().is_empty()
+            || destination.password().is_some()
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidConfig,
+                "provider request origin does not match its profile",
+            ));
+        }
+        Ok(())
+    }
+
     /// Validates transport policy without including untrusted URL text in errors.
     pub fn validate(&self) -> Result<(), Error> {
         validate_id(&self.id)?;
@@ -168,5 +200,68 @@ mod tests {
         let parsed: ProviderProfile = toml::from_str(text).unwrap();
         assert!(!parsed.trusted_local_transport);
         assert!(toml::from_str::<ProviderProfile>(&format!("{text}key='secret'\n")).is_err());
+    }
+
+    #[test]
+    fn destination_must_keep_the_configured_origin() {
+        let provider = profile("https://api.openai.com/v1");
+        provider
+            .validate_origin(&Url::parse("https://api.openai.com:443/v1/chat/completions").unwrap())
+            .unwrap();
+        for url in [
+            "http://api.openai.com/v1",
+            "https://api.openai.com:444/v1",
+            "https://other.example/v1",
+            "https://user:secret@api.openai.com/v1",
+        ] {
+            let error = provider
+                .validate_origin(&Url::parse(url).unwrap())
+                .unwrap_err();
+            assert!(!error.message.contains("secret"));
+        }
+    }
+
+    #[tokio::test]
+    async fn client_does_not_follow_same_or_cross_origin_redirects() {
+        use std::time::Duration;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        for same_origin in [true, false] {
+            let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = source.local_addr().unwrap();
+            let destination = if same_origin {
+                origin
+            } else {
+                target.local_addr().unwrap()
+            };
+            let serving = tokio::spawn(async move {
+                let (mut socket, _) = source.accept().await.unwrap();
+                let mut buffer = [0; 4096];
+                assert!(socket.read(&mut buffer).await.unwrap() > 0);
+                socket.write_all(format!("HTTP/1.1 302 Found\r\nLocation: http://{destination}/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            });
+            let provider = profile(&format!("http://{origin}/v1"));
+            let response = tokio::time::timeout(
+                Duration::from_secs(2),
+                provider
+                    .http_client()
+                    .unwrap()
+                    .get(provider.url().unwrap())
+                    .send(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+            serving.await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), target.accept())
+                    .await
+                    .is_err()
+            );
+        }
     }
 }

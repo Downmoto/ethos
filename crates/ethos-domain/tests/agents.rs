@@ -195,3 +195,29 @@ fn option_types_and_unknown_fields_are_rejected_on_deserialisation() {
         assert!(toml::from_str::<AgentOptions>(text).is_err(), "{text}");
     }
 }
+
+#[test]
+fn model_references_resolve_exact_profile_ids() {
+    let config: ethos_core::config::Config = toml::from_str("schema_version=1\n[[providers]]\nid='openai'\nkind='openai_chat'\nbase_url='https://api.openai.com/v1'\nauth='bearer'\nmetadata='none'\ntimeout_seconds=30\n[[providers]]\nid='local'\nkind='openai_chat'\nbase_url='http://127.0.0.1:11434/v1'\nauth='none'\nmetadata='ollama'\ntimeout_seconds=30\n").unwrap();
+    let mut model = ModelReference {
+        provider: "openai".into(),
+        name: "same-model".into(),
+    };
+    assert_eq!(
+        model.resolve_provider(&config).unwrap().base_url,
+        "https://api.openai.com/v1"
+    );
+    model.provider = "local".into();
+    assert_eq!(
+        model.resolve_provider(&config).unwrap().base_url,
+        "http://127.0.0.1:11434/v1"
+    );
+    model.provider = "Local".into();
+    assert_eq!(
+        model.resolve_provider(&config).unwrap_err().code,
+        ErrorCode::InvalidRequest
+    );
+    model.provider = "local".into();
+    model.name = " ".into();
+    assert!(model.resolve_provider(&config).is_err());
+}

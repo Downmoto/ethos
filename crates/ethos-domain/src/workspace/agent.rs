@@ -41,6 +41,32 @@ pub struct ModelReference {
     pub name: String,
 }
 
+impl ModelReference {
+    /// Resolves this exact profile ID before execution. Saved definitions may
+    /// refer to an unconfigured profile; catalogue resolution checks the model.
+    pub fn resolve_provider<'a>(
+        &self,
+        config: &'a ethos_core::config::Config,
+    ) -> Result<&'a ethos_core::config::ProviderProfile, Error> {
+        if self.name.trim().is_empty() {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "model name must not be empty",
+            ));
+        }
+        config
+            .providers
+            .iter()
+            .find(|profile| profile.id == self.provider)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidRequest,
+                    "agent provider is not configured",
+                )
+            })
+    }
+}
+
 /// Writable fields of a saved agent.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
