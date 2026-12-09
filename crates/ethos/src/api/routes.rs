@@ -20,7 +20,7 @@ use ethos_core::{
 };
 use ethos_domain::workspace::{
     WorkspaceId,
-    agent::{AgentDefinition, AgentId, AgentInput},
+    agent::{AgentDefinition, AgentId, AgentSpec},
     project::ProjectId,
     revision::FileRevision,
     session::{Session, SessionId},

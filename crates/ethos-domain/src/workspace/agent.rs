@@ -70,7 +70,7 @@ impl ModelReference {
 /// Writable fields of a saved agent.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct AgentInput {
+pub struct AgentSpec {
     pub name: String,
     pub model: ModelReference,
     pub options: AgentOptions,
@@ -116,7 +116,7 @@ impl AgentOptions {
 pub struct AgentDefinition {
     pub workspace_id: WorkspaceId,
     pub id: AgentId,
-    pub input: AgentInput,
+    pub spec: AgentSpec,
     pub revision: FileRevision,
 }
 
@@ -155,13 +155,13 @@ impl AgentDefinition {
             .id
             .parse()
             .map_err(|_| Error::new(ErrorCode::InvalidConfig, "agent file has an invalid ID"))?;
-        let input = AgentInput {
+        let spec = AgentSpec {
             name: raw.name,
             model: raw.model,
             options: raw.options,
             capabilities: raw.capabilities,
         };
-        if raw.schema_version != 1 || id != expected_id || validate_input(&input).is_err() {
+        if raw.schema_version != 1 || id != expected_id || spec.validate().is_err() {
             return Err(Error::new(
                 ErrorCode::InvalidConfig,
                 "invalid agent definition",
@@ -170,7 +170,7 @@ impl AgentDefinition {
         Ok(Self {
             workspace_id,
             id,
-            input,
+            spec,
             revision: FileRevision::of(bytes),
         })
     }
@@ -194,12 +194,12 @@ impl AgentDefinition {
     pub(super) fn create(
         agents_directory: &Path,
         workspace_id: WorkspaceId,
-        input: AgentInput,
+        spec: AgentSpec,
     ) -> Result<Self, Error> {
         validate_private_path(agents_directory, false)?;
-        validate_input(&input)?;
+        spec.validate()?;
         let id = AgentId(Uuid::new_v4());
-        let bytes = encode(id, &input);
+        let bytes = encode(id, &spec);
         let temporary_path = agents_directory.join(format!(".creating-{id}.toml"));
         write_private(&temporary_path, &bytes)?;
         rename_no_replace(
@@ -210,7 +210,7 @@ impl AgentDefinition {
         Ok(Self {
             workspace_id,
             id,
-            input,
+            spec,
             revision: FileRevision::of(&bytes),
         })
     }
@@ -220,17 +220,17 @@ impl AgentDefinition {
         workspace_id: WorkspaceId,
         id: AgentId,
         expected_revision: FileRevision,
-        input: AgentInput,
+        spec: AgentSpec,
     ) -> Result<Self, Error> {
-        validate_input(&input)?;
+        spec.validate()?;
         Self::read(agents_directory, workspace_id, id)?;
-        let bytes = encode(id, &input);
+        let bytes = encode(id, &spec);
         let agent_path = agents_directory.join(format!("{id}.toml"));
         let revision = revision::replace_definition_file(&agent_path, expected_revision, &bytes)?;
         Ok(Self {
             workspace_id,
             id,
-            input,
+            spec,
             revision,
         })
     }
@@ -280,35 +280,38 @@ impl AgentDefinition {
     }
 }
 
-fn validate_input(input: &AgentInput) -> Result<(), Error> {
-    if input.name.trim().is_empty()
-        || input.model.provider.trim().is_empty()
-        || input.model.name.trim().is_empty()
-    {
-        return Err(Error::new(
-            ErrorCode::InvalidRequest,
-            "agent name, provider, and model must not be empty",
-        ));
+impl AgentSpec {
+    /// Validates structural options and zero-capability requirements.
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.name.trim().is_empty()
+            || self.model.provider.trim().is_empty()
+            || self.model.name.trim().is_empty()
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "agent name, provider, and model must not be empty",
+            ));
+        }
+        self.options.validate()?;
+        if !self.capabilities.is_empty() {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "agent capabilities must be empty in 0.3.0",
+            ));
+        }
+        Ok(())
     }
-    input.options.validate()?;
-    if !input.capabilities.is_empty() {
-        return Err(Error::new(
-            ErrorCode::InvalidRequest,
-            "agent capabilities must be empty in 0.3.0",
-        ));
-    }
-    Ok(())
 }
 
-fn encode(id: AgentId, input: &AgentInput) -> Vec<u8> {
+fn encode(id: AgentId, spec: &AgentSpec) -> Vec<u8> {
     let quoted = |value: &str| toml::Value::String(value.to_owned()).to_string();
     format!(
         "schema_version = 1\nid = {}\nname = {}\nmodel = {{ provider = {}, name = {} }}\noptions = {}\ncapabilities = []\n",
         quoted(&id.to_string()),
-        quoted(&input.name),
-        quoted(&input.model.provider),
-        quoted(&input.model.name),
-        toml::Value::try_from(&input.options).expect("validated agent options serialise to TOML"),
+        quoted(&spec.name),
+        quoted(&spec.model.provider),
+        quoted(&spec.model.name),
+        toml::Value::try_from(&spec.options).expect("validated agent options serialise to TOML"),
     ).into_bytes()
 }
 

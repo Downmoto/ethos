@@ -1,7 +1,7 @@
 use ethos_core::ErrorCode;
 use ethos_domain::workspace::{
     WorkspaceId,
-    agent::{AgentInput, AgentOptions, ModelReference},
+    agent::{AgentOptions, AgentSpec, ModelReference},
     owner::WorkspaceOwner,
 };
 use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
@@ -12,8 +12,8 @@ fn root() -> PathBuf {
     path
 }
 
-fn input(name: &str) -> AgentInput {
-    AgentInput {
+fn spec(name: &str) -> AgentSpec {
+    AgentSpec {
         name: name.to_owned(),
         model: ModelReference {
             provider: "example".into(),
@@ -28,7 +28,7 @@ fn input(name: &str) -> AgentInput {
 fn agents_round_trip_and_stale_replacements_are_rejected() {
     let root = root();
     let mut owner = WorkspaceOwner::create(&root, "Research").unwrap();
-    let agent = owner.create_agent(input("Owner's \"Agent\"")).unwrap();
+    let agent = owner.create_agent(spec("Owner's \"Agent\"")).unwrap();
     let other = WorkspaceOwner::create(&root, "Other").unwrap();
     assert_eq!(agent.workspace_id, owner.manifest().id);
     assert!(other.agent(agent.id).is_err());
@@ -38,13 +38,13 @@ fn agents_round_trip_and_stale_replacements_are_rejected() {
         std::slice::from_ref(&agent)
     );
     let updated = owner
-        .replace_agent(agent.id, agent.revision, input("Updated"))
+        .replace_agent(agent.id, agent.revision, spec("Updated"))
         .unwrap();
     assert_eq!(updated.id, agent.id);
     assert_ne!(updated.revision, agent.revision);
     assert_eq!(
         owner
-            .replace_agent(agent.id, agent.revision, input("Stale"))
+            .replace_agent(agent.id, agent.revision, spec("Stale"))
             .unwrap_err()
             .code,
         ErrorCode::StaleRevision
@@ -61,8 +61,8 @@ fn agents_round_trip_and_stale_replacements_are_rejected() {
 fn invalid_agent_is_isolated_from_valid_agent() {
     let root = root();
     let mut owner = WorkspaceOwner::create(&root, "Research").unwrap();
-    let valid = owner.create_agent(input("Valid")).unwrap();
-    let invalid = owner.create_agent(input("Invalid")).unwrap();
+    let valid = owner.create_agent(spec("Valid")).unwrap();
+    let invalid = owner.create_agent(spec("Invalid")).unwrap();
     let path = root
         .join(owner.manifest().id.to_string())
         .join("agents")
@@ -87,10 +87,10 @@ fn invalid_agent_is_isolated_from_valid_agent() {
 fn rejects_unsupported_fields_and_direct_edits() {
     let root = root();
     let mut owner = WorkspaceOwner::create(&root, "Research").unwrap();
-    let mut unsupported = input("Agent");
+    let mut unsupported = spec("Agent");
     unsupported.capabilities.push("future".into());
     assert!(owner.create_agent(unsupported).is_err());
-    let agent = owner.create_agent(input("Agent")).unwrap();
+    let agent = owner.create_agent(spec("Agent")).unwrap();
     let path = root
         .join(owner.manifest().id.to_string())
         .join("agents")
@@ -99,7 +99,7 @@ fn rejects_unsupported_fields_and_direct_edits() {
     fs::write(&path, text.replace("name = \"Agent\"", "name = \"Human\"")).unwrap();
     assert_eq!(
         owner
-            .replace_agent(agent.id, agent.revision, input("Overwrite"))
+            .replace_agent(agent.id, agent.revision, spec("Overwrite"))
             .unwrap_err()
             .code,
         ErrorCode::StaleRevision
@@ -118,9 +118,9 @@ fn rejects_unsupported_fields_and_direct_edits() {
 fn agent_options_round_trip_and_change_the_file_revision() {
     let root = root();
     let mut owner = WorkspaceOwner::create(&root, "Research").unwrap();
-    let original = owner.create_agent(input("Agent")).unwrap();
-    assert_eq!(original.input.options, AgentOptions::default());
-    let mut updated = original.input.clone();
+    let original = owner.create_agent(spec("Agent")).unwrap();
+    assert_eq!(original.spec.options, AgentOptions::default());
+    let mut updated = original.spec.clone();
     updated.options = toml::from_str(
         "instructions = 'Answer in Canadian English.'\ntemperature = 0.5\nmax_output_tokens = 2048",
     )
@@ -129,8 +129,8 @@ fn agent_options_round_trip_and_change_the_file_revision() {
         .replace_agent(original.id, original.revision, updated.clone())
         .unwrap();
     assert_ne!(saved.revision, original.revision);
-    assert_eq!(owner.agent(saved.id).unwrap().input, updated);
-    let options = &saved.input.options;
+    assert_eq!(owner.agent(saved.id).unwrap().spec, updated);
+    let options = &saved.spec.options;
     assert_eq!(
         options.instructions.as_deref(),
         Some("Answer in Canadian English.")
@@ -148,7 +148,7 @@ fn agent_options_round_trip_and_change_the_file_revision() {
 fn rejects_invalid_options_without_replacing_the_agent() {
     let root = root();
     let mut owner = WorkspaceOwner::create(&root, "Research").unwrap();
-    let saved = owner.create_agent(input("Agent")).unwrap();
+    let saved = owner.create_agent(spec("Agent")).unwrap();
     for options in [
         AgentOptions {
             temperature: Some(-1.0),
@@ -167,7 +167,7 @@ fn rejects_invalid_options_without_replacing_the_agent() {
             ..Default::default()
         },
     ] {
-        let mut invalid = saved.input.clone();
+        let mut invalid = saved.spec.clone();
         invalid.options = options;
         assert_eq!(
             owner

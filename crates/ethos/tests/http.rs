@@ -1,6 +1,6 @@
 use ethos_domain::workspace::{
     WorkspaceId,
-    agent::{AgentInput, ModelReference},
+    agent::{AgentSpec, ModelReference},
     owner::WorkspaceOwner,
     session::SessionId,
 };
@@ -944,7 +944,7 @@ fn agent_get_is_scoped_to_its_workspace() {
     let mut first = WorkspaceOwner::create(&root, "First").unwrap();
     let first_id = first.manifest().id;
     let agent = first
-        .create_agent(AgentInput {
+        .create_agent(AgentSpec {
             name: "Assistant".into(),
             model: ModelReference {
                 provider: "example".into(),
@@ -1032,7 +1032,7 @@ fn agent_list_pages_valid_definitions() {
     let workspace_id = workspace.manifest().id;
     for index in 0..101 {
         workspace
-            .create_agent(AgentInput {
+            .create_agent(AgentSpec {
                 name: format!("Assistant {index}"),
                 model: ModelReference {
                     provider: "example".into(),
@@ -1121,7 +1121,7 @@ fn session_create_checks_parent_references_and_default_project() {
     let mut workspace = WorkspaceOwner::create(&root, "Research").unwrap();
     let workspace_id = workspace.manifest().id;
     let agent_id = workspace
-        .create_agent(AgentInput {
+        .create_agent(AgentSpec {
             name: "Assistant".into(),
             model: ModelReference {
                 provider: "example".into(),
@@ -1226,7 +1226,7 @@ fn session_get_exposes_project_selection_and_revision() {
     let mut workspace = WorkspaceOwner::create(&root, "Research").unwrap();
     let workspace_id = workspace.manifest().id;
     let agent_id = workspace
-        .create_agent(AgentInput {
+        .create_agent(AgentSpec {
             name: "Assistant".into(),
             model: ModelReference {
                 provider: "example".into(),
@@ -1378,7 +1378,7 @@ fn session_list_pages_over_one_hundred_rows() {
     let mut workspace = WorkspaceOwner::create(&path.join("workspaces"), "Research").unwrap();
     let workspace_id = workspace.manifest().id;
     let agent_id = workspace
-        .create_agent(AgentInput {
+        .create_agent(AgentSpec {
             name: "Assistant".into(),
             model: ModelReference {
                 provider: "example".into(),
@@ -1705,7 +1705,7 @@ fn session_fault_home(
     let mut workspace = WorkspaceOwner::create(&path.join("workspaces"), "Research").unwrap();
     let workspace_id = workspace.manifest().id;
     let agent_id = workspace
-        .create_agent(AgentInput {
+        .create_agent(AgentSpec {
             name: "Assistant".into(),
             model: ModelReference {
                 provider: "example".into(),
