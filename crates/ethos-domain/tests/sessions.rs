@@ -25,7 +25,7 @@ fn agent_input() -> AgentInput {
             provider: "example".into(),
             name: "model-1".into(),
         },
-        options: toml::Table::new(),
+        options: Default::default(),
         capabilities: Vec::new(),
     }
 }

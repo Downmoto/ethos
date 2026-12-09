@@ -168,7 +168,7 @@ async fn concurrent_event_writes_keep_one_sequence_per_session() {
                     provider: "example".into(),
                     name: "model-1".into(),
                 },
-                options: toml::Table::new(),
+                options: Default::default(),
                 capabilities: Vec::new(),
             })?;
             owner.create_session(None, agent.id)

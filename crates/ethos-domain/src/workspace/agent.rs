@@ -33,7 +33,7 @@ impl std::fmt::Display for AgentId {
     }
 }
 
-/// Provider and model identifiers; resolution belongs to the next milestone.
+/// Provider profile and exact model identifiers, resolved before turn admission.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelReference {
@@ -41,14 +41,48 @@ pub struct ModelReference {
     pub name: String,
 }
 
-/// Writable 0.2.0 fields of a saved agent.
+/// Writable fields of a saved agent.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentInput {
     pub name: String,
     pub model: ModelReference,
-    pub options: toml::Table,
+    pub options: AgentOptions,
     pub capabilities: Vec<String>,
+}
+
+/// Text generation options. Omitted values retain the selected model's defaults.
+/// Model-specific support and bounds are checked before turn admission.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+}
+
+impl AgentOptions {
+    pub fn validate(&self) -> Result<(), Error> {
+        if self
+            .temperature
+            .is_some_and(|value| !value.is_finite() || value < 0.0)
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "temperature must be finite and nonnegative",
+            ));
+        }
+        if self.max_output_tokens == Some(0) {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "max_output_tokens must be positive",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Validated agent definition and revision of its exact TOML bytes.
@@ -81,7 +115,7 @@ struct RawAgentDefinition {
     id: String,
     name: String,
     model: ModelReference,
-    options: toml::Table,
+    options: AgentOptions,
     capabilities: Vec<String>,
 }
 
@@ -230,10 +264,11 @@ fn validate_input(input: &AgentInput) -> Result<(), Error> {
             "agent name, provider, and model must not be empty",
         ));
     }
-    if !input.options.is_empty() || !input.capabilities.is_empty() {
+    input.options.validate()?;
+    if !input.capabilities.is_empty() {
         return Err(Error::new(
             ErrorCode::InvalidRequest,
-            "agent options and capabilities must be empty in 0.2.0",
+            "agent capabilities must be empty in 0.3.0",
         ));
     }
     Ok(())
@@ -242,11 +277,12 @@ fn validate_input(input: &AgentInput) -> Result<(), Error> {
 fn encode(id: AgentId, input: &AgentInput) -> Vec<u8> {
     let quoted = |value: &str| toml::Value::String(value.to_owned()).to_string();
     format!(
-        "schema_version = 1\nid = {}\nname = {}\nmodel = {{ provider = {}, name = {} }}\noptions = {{}}\ncapabilities = []\n",
+        "schema_version = 1\nid = {}\nname = {}\nmodel = {{ provider = {}, name = {} }}\noptions = {}\ncapabilities = []\n",
         quoted(&id.to_string()),
         quoted(&input.name),
         quoted(&input.model.provider),
         quoted(&input.model.name),
+        toml::Value::try_from(&input.options).expect("validated agent options serialise to TOML"),
     ).into_bytes()
 }
 
