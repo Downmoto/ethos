@@ -37,6 +37,7 @@ async fn main() -> std::process::ExitCode {
                 | ErrorCode::RestartRequired => 2,
                 ErrorCode::InstanceBusy
                 | ErrorCode::Unavailable
+                | ErrorCode::ProviderCredentialMissing
                 | ErrorCode::WorkspaceOverloaded => 3,
                 ErrorCode::CriticalFailure
                 | ErrorCode::DeadlineExpired

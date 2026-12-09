@@ -25,6 +25,7 @@ pub enum ErrorCode {
     CriticalFailure,
     DeadlineExpired,
     DependencyUnavailable,
+    ProviderCredentialMissing,
 }
 
 impl ErrorCode {
@@ -42,6 +43,7 @@ impl ErrorCode {
             Self::CriticalFailure => "critical_failure",
             Self::DeadlineExpired => "deadline_expired",
             Self::DependencyUnavailable => "dependency_unavailable",
+            Self::ProviderCredentialMissing => "provider_credential_missing",
         }
     }
 }

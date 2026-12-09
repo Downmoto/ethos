@@ -23,6 +23,29 @@ impl Credential {
     }
 }
 
+/// Takes the credential snapshot for a validated profile before a provider call.
+/// Unauthenticated profiles do not read secret storage. The caller owns the instance.
+pub fn for_profile(
+    home: &Home,
+    profile: &crate::config::ProviderProfile,
+) -> Result<Option<Credential>, Error> {
+    profile
+        .validate()
+        .map_err(|error| Error::new(ErrorCode::InvalidConfig, error.message))?;
+    if profile.auth == model_provider::profile::Authentication::None {
+        return Ok(None);
+    }
+    read(home, &profile.id)?.map(Some).ok_or_else(|| {
+        Error::new(
+            ErrorCode::ProviderCredentialMissing,
+            format!(
+                "provider credential missing; set it with ethos provider credential set {} <token>",
+                profile.id
+            ),
+        )
+    })
+}
+
 fn storage_error(_: std::io::Error) -> Error {
     Error::new(
         ErrorCode::Unavailable,
@@ -160,7 +183,7 @@ pub fn remove(home: &Home, id: &str) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::home::Source;
+    use crate::{config::ProviderProfile, home::Source};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
@@ -214,6 +237,47 @@ mod tests {
         assert!(set(&home, "primary", b"secret").is_err());
         assert!(read(&home, "primary").is_err());
         assert!(remove(&home, "primary").is_err());
+        fs::remove_dir_all(home.path).unwrap();
+    }
+
+    #[test]
+    fn bearer_profiles_require_keys_and_each_call_gets_a_fresh_snapshot() {
+        let home = Home {
+            path: std::env::temp_dir().join(format!("ethos-profile-key-{}", uuid::Uuid::new_v4())),
+            source: Source::Argument,
+        };
+        home.initialise().unwrap();
+        let _lock = home.lock().unwrap();
+        let mut profile: ProviderProfile = toml::from_str("id='primary'\nkind='openai_chat'\nbase_url='https://api.openai.com/v1'\nauth='bearer'\nmetadata='none'\ntimeout_seconds=30").unwrap();
+        assert_eq!(
+            for_profile(&home, &profile).err().unwrap().code,
+            ErrorCode::ProviderCredentialMissing
+        );
+        set(&home, "other", b"other-private-key").unwrap();
+        assert_eq!(
+            for_profile(&home, &profile).err().unwrap().code,
+            ErrorCode::ProviderCredentialMissing
+        );
+        set(&home, "primary", b"first-private-key").unwrap();
+        let active = for_profile(&home, &profile).unwrap().unwrap();
+        set(&home, "primary", b"second-private-key").unwrap();
+        assert_eq!(
+            for_profile(&home, &profile).unwrap().unwrap().as_bytes(),
+            b"second-private-key"
+        );
+        remove(&home, "primary").unwrap();
+        assert_eq!(
+            for_profile(&home, &profile).err().unwrap().code.as_str(),
+            "provider_credential_missing"
+        );
+        assert_eq!(active.as_bytes(), b"first-private-key");
+        set(&home, "primary", b"restored-private-key").unwrap();
+        assert_eq!(
+            for_profile(&home, &profile).unwrap().unwrap().as_bytes(),
+            b"restored-private-key"
+        );
+        profile.auth = model_provider::profile::Authentication::None;
+        assert!(for_profile(&home, &profile).unwrap().is_none());
         fs::remove_dir_all(home.path).unwrap();
     }
 }
