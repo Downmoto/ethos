@@ -9,6 +9,7 @@ license.workspace = true
 test-fixtures = []
 
 [dependencies]
+base64 = "=0.23.1"
 ethos-core = { path = "../ethos-core" }
 ethos-domain = { path = "../ethos-domain" }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }

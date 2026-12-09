@@ -275,3 +275,138 @@ fn stalled_credential_write_obeys_shutdown_deadline() {
     drop(db);
     fs::remove_dir_all(path).unwrap();
 }
+
+fn set_provider(home: &Path, id: &str, bytes: &[u8]) -> Output {
+    invoke(
+        home,
+        &[
+            "provider",
+            "credential",
+            "set",
+            id,
+            std::str::from_utf8(bytes).unwrap(),
+        ],
+    )
+}
+
+#[test]
+fn provider_commands_use_instance_ownership_and_do_not_echo_keys() {
+    let path = home("provider");
+    assert!(invoke(&path, &["init"]).status.success());
+    network::assign_api_port(&path);
+    let config_path = path.join("config.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    fs::write(&config_path, format!("{config}\n[[providers]]\nid='primary'\nkind='openai_chat'\nbase_url='https://api.openai.com/v1'\nauth='bearer'\nmetadata='none'\ntimeout_seconds=60\n")).unwrap();
+    let key_path = path.join("secrets/providers/primary");
+    let missing = set_provider(&path, "missing", b"private-key");
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("provider is not configured"));
+    assert!(!path.join("secrets/providers/missing").exists());
+    let first = set_provider(&path, "primary", b"stopped-private-key");
+    assert!(first.status.success());
+    assert!(!String::from_utf8_lossy(&first.stdout).contains("stopped-private-key"));
+    assert!(!String::from_utf8_lossy(&first.stderr).contains("stopped-private-key"));
+    assert_eq!(fs::read(&key_path).unwrap(), b"stopped-private-key");
+    assert!(!set_provider(&path, "../escape", b"key").status.success());
+    assert!(!set_provider(&path, "primary", b"").status.success());
+    let home = ethos_core::home::Home::resolve(Some(&path)).unwrap();
+    let lock = home.lock().unwrap();
+    assert!(
+        !set_provider(&path, "primary", b"blocked-key")
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&key_path).unwrap(), b"stopped-private-key");
+    drop(lock);
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+    // Host mutations must use the daemon's active profiles until restart.
+    let edited = fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("id='primary'", "id='missing'");
+    fs::write(&config_path, edited).unwrap();
+    let missing = set_provider(&path, "missing", b"private-key");
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("provider is not configured"));
+    assert!(!path.join("secrets/providers/missing").exists());
+    let threads: Vec<_> = (0..4)
+        .map(|i| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let key = format!("running-private-key-{i}");
+                let output = set_provider(&path, "primary", key.as_bytes());
+                assert!(output.status.success());
+                assert!(!String::from_utf8_lossy(&output.stdout).contains(&key));
+                assert!(!String::from_utf8_lossy(&output.stderr).contains(&key));
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert!(
+        fs::read_to_string(&key_path)
+            .unwrap()
+            .starts_with("running-private-key-")
+    );
+    let maximum_key = vec![b'a'; ethos_core::provider_credentials::MAX_BYTES];
+    assert!(
+        set_provider(&path, "primary", &maximum_key)
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&key_path).unwrap(), maximum_key);
+    assert!(
+        invoke(&path, &["provider", "credential", "remove", "primary"])
+            .status
+            .success()
+    );
+    assert!(
+        invoke(&path, &["provider", "credential", "remove", "primary"])
+            .status
+            .success()
+    );
+    assert!(!key_path.exists());
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn lost_provider_reply_never_retries_through_stopped_storage() {
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+    let path = home("provider-lost");
+    assert!(invoke(&path, &["init"]).status.success());
+    let listener = UnixListener::bind(path.join("run/control.sock")).unwrap();
+    let server_path = path.clone();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.read_to_end(&mut Vec::new()).unwrap();
+        let home = ethos_core::home::Home::resolve(Some(&server_path)).unwrap();
+        ethos_core::provider_credentials::set(&home, "primary", b"committed-by-daemon").unwrap();
+        // Drop the reply with a free lock, so an incorrect fallback could overwrite it.
+    });
+    let output = set_provider(&path, "primary", b"submitted-key");
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("uncertain"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("submitted-key"));
+    assert_eq!(
+        fs::read(path.join("secrets/providers/primary")).unwrap(),
+        b"committed-by-daemon"
+    );
+    fs::remove_dir_all(path).unwrap();
+}

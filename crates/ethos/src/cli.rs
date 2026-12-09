@@ -30,6 +30,10 @@ pub enum Command {
         #[command(subcommand)]
         command: ApiCommand,
     },
+    Provider {
+        #[command(subcommand)]
+        command: ProviderCommand,
+    },
     Reload,
     Maintenance {
         #[command(subcommand)]
@@ -66,4 +70,19 @@ pub enum TokenCommand {
 pub enum MaintenanceCommand {
     Enter,
     Leave,
+}
+
+/// Host-only provider credential administration.
+#[derive(Subcommand)]
+pub enum ProviderCommand {
+    Credential {
+        #[command(subcommand)]
+        command: ProviderCredentialCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ProviderCredentialCommand {
+    Set { id: String, token: String },
+    Remove { id: String },
 }
