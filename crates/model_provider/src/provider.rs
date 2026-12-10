@@ -1,66 +1,105 @@
-//! Strict provider profiles. Credentials never belong in a profile.
+//! Built-in providers and optional connection settings. Credentials stay separate.
 
 use crate::{Error, ErrorCode};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use url::Url;
 
+/// The provider implementations available in this build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderId {
+    OpenAi,
+    Ollama,
+}
+
+impl ProviderId {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Ollama => "ollama",
+        }
+    }
+}
+
+impl std::str::FromStr for ProviderId {
+    type Err = Error;
+    fn from_str(value: &str) -> Result<Self, Error> {
+        match value {
+            "openai" => Ok(Self::OpenAi),
+            "ollama" => Ok(Self::Ollama),
+            _ => Err(Error::new(
+                ErrorCode::InvalidConfig,
+                "unknown built-in provider",
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProviderProfile {
-    pub id: String,
-    pub kind: ProviderKind,
+#[serde(default, deny_unknown_fields)]
+pub struct OpenAiProvider {
     pub base_url: String,
-    pub auth: Authentication,
-    pub metadata: Metadata,
     pub timeout_seconds: u32,
-    #[serde(default)]
     pub trusted_local_transport: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProviderKind {
-    OpenaiChat,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Authentication {
-    Bearer,
-    None,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Metadata {
-    Ollama,
-    None,
-}
-
-/// Safe single-component identifier used in configuration and managed secrets.
-pub fn validate_id(id: &str) -> Result<(), Error> {
-    if id.is_empty()
-        || id.len() > 128
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        return Err(Error::new(
-            ErrorCode::InvalidConfig,
-            "provider ID must contain 1 through 128 ASCII letters, digits, underscores, or hyphens",
-        ));
+impl Default for OpenAiProvider {
+    fn default() -> Self {
+        Self {
+            base_url: "https://api.openai.com/v1".into(),
+            timeout_seconds: 120,
+            trusted_local_transport: false,
+        }
     }
-    Ok(())
 }
 
-impl ProviderProfile {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OllamaProvider {
+    pub base_url: String,
+    pub timeout_seconds: u32,
+    pub trusted_local_transport: bool,
+}
+
+impl Default for OllamaProvider {
+    fn default() -> Self {
+        Self {
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            timeout_seconds: 120,
+            trusted_local_transport: false,
+        }
+    }
+}
+
+/// Selected implementation with its captured connection settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Provider {
+    OpenAi(OpenAiProvider),
+    Ollama(OllamaProvider),
+}
+
+impl Provider {
+    pub fn id(&self) -> ProviderId {
+        match self {
+            Self::OpenAi(_) => ProviderId::OpenAi,
+            Self::Ollama(_) => ProviderId::Ollama,
+        }
+    }
+
+    fn connection(&self) -> (&str, u32, bool) {
+        match self {
+            Self::OpenAi(p) => (&p.base_url, p.timeout_seconds, p.trusted_local_transport),
+            Self::Ollama(p) => (&p.base_url, p.timeout_seconds, p.trusted_local_transport),
+        }
+    }
+
     /// Builds the provider transport without automatic redirects or retries.
     /// The ARE records and decides retries separately for every model request.
     pub fn http_client(&self) -> Result<reqwest::Client, Error> {
         self.validate()?;
         reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(self.timeout_seconds.into()))
+            .timeout(std::time::Duration::from_secs(self.connection().1.into()))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .referer(false)
@@ -81,7 +120,7 @@ impl ProviderProfile {
         {
             return Err(Error::new(
                 ErrorCode::InvalidConfig,
-                "provider request origin does not match its profile",
+                "provider request origin does not match the selected provider",
             ));
         }
         Ok(())
@@ -89,9 +128,8 @@ impl ProviderProfile {
 
     /// Validates transport policy without including untrusted URL text in errors.
     pub fn validate(&self) -> Result<(), Error> {
-        validate_id(&self.id)?;
         self.url()?;
-        if !(1..=3600).contains(&self.timeout_seconds) {
+        if !(1..=3600).contains(&self.connection().1) {
             return Err(Error::new(
                 ErrorCode::InvalidConfig,
                 "provider timeout_seconds must be 1 through 3600",
@@ -103,7 +141,8 @@ impl ProviderProfile {
     /// Returns the validated base URL; adapters must enforce its origin on redirects.
     pub fn url(&self) -> Result<Url, Error> {
         if self
-            .base_url
+            .connection()
+            .0
             .bytes()
             .any(|b| b.is_ascii_whitespace() || b == b'\\')
         {
@@ -112,12 +151,13 @@ impl ProviderProfile {
                 "invalid provider base URL",
             ));
         }
-        let url = Url::parse(&self.base_url)
+        let url = Url::parse(self.connection().0)
             .map_err(|_| Error::new(ErrorCode::InvalidConfig, "invalid provider base URL"))?;
         if !matches!(url.scheme(), "http" | "https")
             || url.host_str().is_none()
             || self
-                .base_url
+                .connection()
+                .0
                 .split('/')
                 .nth(2)
                 .is_some_and(|authority| authority.contains('@'))
@@ -137,7 +177,7 @@ impl ProviderProfile {
             Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip).is_loopback(),
             _ => false,
         };
-        if url.scheme() == "http" && !loopback && !self.trusted_local_transport {
+        if url.scheme() == "http" && !loopback && !self.connection().2 {
             return Err(Error::new(
                 ErrorCode::InvalidConfig,
                 "cleartext non-loopback provider requires trusted_local_transport",
@@ -151,16 +191,11 @@ impl ProviderProfile {
 mod tests {
     use super::*;
 
-    fn profile(base_url: &str) -> ProviderProfile {
-        ProviderProfile {
-            id: "local".into(),
-            kind: ProviderKind::OpenaiChat,
+    fn provider(base_url: &str) -> Provider {
+        Provider::Ollama(OllamaProvider {
             base_url: base_url.into(),
-            auth: Authentication::None,
-            metadata: Metadata::Ollama,
-            timeout_seconds: 30,
-            trusted_local_transport: false,
-        }
+            ..Default::default()
+        })
     }
 
     #[test]
@@ -170,7 +205,7 @@ mod tests {
             "http://127.0.0.1:11434/v1",
             "http://[::1]:11434/v1",
         ] {
-            profile(url).validate().unwrap();
+            provider(url).validate().unwrap();
         }
         for url in [
             "http://remote/v1",
@@ -181,30 +216,36 @@ mod tests {
             "https://host:0/v1",
             " https://host/v1",
         ] {
-            let error = profile(url).validate().unwrap_err();
+            let error = provider(url).validate().unwrap_err();
             assert_eq!(error.code, ErrorCode::InvalidConfig);
             assert!(!error.to_string().contains("secret"));
         }
-        let mut trusted = profile("http://192.168.1.2:11434/v1");
-        trusted.trusted_local_transport = true;
+        let mut trusted = provider("http://192.168.1.2:11434/v1");
+        if let Provider::Ollama(settings) = &mut trusted {
+            settings.trusted_local_transport = true;
+        }
         trusted.validate().unwrap();
     }
 
     #[test]
-    fn rejects_unsafe_ids_and_unknown_profile_fields() {
-        for id in ["", ".", "..", "a/b", "a\\b", "a.b", "é"] {
-            assert!(validate_id(id).is_err());
+    fn built_in_ids_and_defaults_need_no_registration() {
+        assert_eq!("openai".parse::<ProviderId>().unwrap(), ProviderId::OpenAi);
+        assert_eq!("ollama".parse::<ProviderId>().unwrap(), ProviderId::Ollama);
+        for id in ["", "OpenAI", "local", "../openai", "google"] {
+            assert!(id.parse::<ProviderId>().is_err());
         }
-        validate_id("openai-primary_1").unwrap();
-        let text = "id='local'\nkind='openai_chat'\nbase_url='http://127.0.0.1:11434/v1'\nauth='none'\nmetadata='ollama'\ntimeout_seconds=30\n";
-        let parsed: ProviderProfile = toml::from_str(text).unwrap();
-        assert!(!parsed.trusted_local_transport);
-        assert!(toml::from_str::<ProviderProfile>(&format!("{text}key='secret'\n")).is_err());
+        let openai: OpenAiProvider = toml::from_str("").unwrap();
+        let ollama: OllamaProvider = toml::from_str("timeout_seconds=60").unwrap();
+        assert_eq!(openai.base_url, "https://api.openai.com/v1");
+        assert_eq!(ollama.base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(ollama.timeout_seconds, 60);
+        assert!(toml::from_str::<OpenAiProvider>("id='custom'").is_err());
+        assert!(toml::from_str::<OllamaProvider>("auth='none'").is_err());
     }
 
     #[test]
     fn destination_must_keep_the_configured_origin() {
-        let provider = profile("https://api.openai.com/v1");
+        let provider = provider("https://api.openai.com/v1");
         provider
             .validate_origin(&Url::parse("https://api.openai.com:443/v1/chat/completions").unwrap())
             .unwrap();
@@ -243,7 +284,7 @@ mod tests {
                 assert!(socket.read(&mut buffer).await.unwrap() > 0);
                 socket.write_all(format!("HTTP/1.1 302 Found\r\nLocation: http://{destination}/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
             });
-            let provider = profile(&format!("http://{origin}/v1"));
+            let provider = provider(&format!("http://{origin}/v1"));
             let response = tokio::time::timeout(
                 Duration::from_secs(2),
                 provider

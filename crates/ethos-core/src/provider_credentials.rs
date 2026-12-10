@@ -23,27 +23,23 @@ impl Credential {
     }
 }
 
-/// Takes the credential snapshot for a validated profile before a provider call.
-/// Unauthenticated profiles do not read secret storage. The caller owns the instance.
-pub fn for_profile(
+/// Captures a provider's credential while the caller owns the instance.
+/// OpenAI requires a key; Ollama accepts an optional key for authenticated servers.
+pub fn for_provider(
     home: &Home,
-    profile: &crate::config::ProviderProfile,
+    provider: &crate::config::Provider,
 ) -> Result<Option<Credential>, Error> {
-    profile
+    provider
         .validate()
         .map_err(|error| Error::new(ErrorCode::InvalidConfig, error.message))?;
-    if profile.auth == model_provider::profile::Authentication::None {
-        return Ok(None);
-    }
-    read(home, &profile.id)?.map(Some).ok_or_else(|| {
-        Error::new(
+    let key = read(home, provider.id().as_str())?;
+    if key.is_none() && provider.id() == crate::config::ProviderId::OpenAi {
+        return Err(Error::new(
             ErrorCode::ProviderCredentialMissing,
-            format!(
-                "provider credential missing; set it with ethos provider credential set {} <token>",
-                profile.id
-            ),
-        )
-    })
+            "provider credential missing; set it with ethos provider credential set openai <token>",
+        ));
+    }
+    Ok(key)
 }
 
 fn storage_error(_: std::io::Error) -> Error {
@@ -72,8 +68,17 @@ fn sync(path: &Path) -> Result<(), Error> {
 }
 
 fn key_path(home: &Home, id: &str, create: bool) -> Result<Option<PathBuf>, Error> {
-    model_provider::profile::validate_id(id)
-        .map_err(|error| Error::new(ErrorCode::InvalidRequest, error.message))?;
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidRequest,
+            "invalid provider credential path component",
+        ));
+    }
     validate_private_path(&home.path, false)?;
     for directory in [
         home.path.join("secrets"),
@@ -183,7 +188,10 @@ pub fn remove(home: &Home, id: &str) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::ProviderProfile, home::Source};
+    use crate::{
+        config::{self, ProviderId},
+        home::Source,
+    };
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
@@ -241,43 +249,49 @@ mod tests {
     }
 
     #[test]
-    fn bearer_profiles_require_keys_and_each_call_gets_a_fresh_snapshot() {
+    fn built_in_credentials_are_required_or_optional_and_snapshotted() {
         let home = Home {
             path: std::env::temp_dir().join(format!("ethos-profile-key-{}", uuid::Uuid::new_v4())),
             source: Source::Argument,
         };
         home.initialise().unwrap();
         let _lock = home.lock().unwrap();
-        let mut profile: ProviderProfile = toml::from_str("id='primary'\nkind='openai_chat'\nbase_url='https://api.openai.com/v1'\nauth='bearer'\nmetadata='none'\ntimeout_seconds=30").unwrap();
+        let config: config::Config = toml::from_str("schema_version=1").unwrap();
+        let provider = config.provider(ProviderId::OpenAi);
         assert_eq!(
-            for_profile(&home, &profile).err().unwrap().code,
+            for_provider(&home, &provider).err().unwrap().code,
             ErrorCode::ProviderCredentialMissing
         );
         set(&home, "other", b"other-private-key").unwrap();
         assert_eq!(
-            for_profile(&home, &profile).err().unwrap().code,
+            for_provider(&home, &provider).err().unwrap().code,
             ErrorCode::ProviderCredentialMissing
         );
-        set(&home, "primary", b"first-private-key").unwrap();
-        let active = for_profile(&home, &profile).unwrap().unwrap();
-        set(&home, "primary", b"second-private-key").unwrap();
+        set(&home, "openai", b"first-private-key").unwrap();
+        let active = for_provider(&home, &provider).unwrap().unwrap();
+        set(&home, "openai", b"second-private-key").unwrap();
         assert_eq!(
-            for_profile(&home, &profile).unwrap().unwrap().as_bytes(),
+            for_provider(&home, &provider).unwrap().unwrap().as_bytes(),
             b"second-private-key"
         );
-        remove(&home, "primary").unwrap();
+        remove(&home, "openai").unwrap();
         assert_eq!(
-            for_profile(&home, &profile).err().unwrap().code.as_str(),
+            for_provider(&home, &provider).err().unwrap().code.as_str(),
             "provider_credential_missing"
         );
         assert_eq!(active.as_bytes(), b"first-private-key");
-        set(&home, "primary", b"restored-private-key").unwrap();
+        set(&home, "openai", b"restored-private-key").unwrap();
         assert_eq!(
-            for_profile(&home, &profile).unwrap().unwrap().as_bytes(),
+            for_provider(&home, &provider).unwrap().unwrap().as_bytes(),
             b"restored-private-key"
         );
-        profile.auth = model_provider::profile::Authentication::None;
-        assert!(for_profile(&home, &profile).unwrap().is_none());
+        let provider = config.provider(ProviderId::Ollama);
+        assert!(for_provider(&home, &provider).unwrap().is_none());
+        set(&home, "ollama", b"optional-private-key").unwrap();
+        assert_eq!(
+            for_provider(&home, &provider).unwrap().unwrap().as_bytes(),
+            b"optional-private-key"
+        );
         fs::remove_dir_all(home.path).unwrap();
     }
 }

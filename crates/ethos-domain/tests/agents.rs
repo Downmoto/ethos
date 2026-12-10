@@ -197,27 +197,37 @@ fn option_types_and_unknown_fields_are_rejected_on_deserialisation() {
 }
 
 #[test]
-fn model_references_resolve_exact_profile_ids() {
-    let config: ethos_core::config::Config = toml::from_str("schema_version=1\n[[providers]]\nid='openai'\nkind='openai_chat'\nbase_url='https://api.openai.com/v1'\nauth='bearer'\nmetadata='none'\ntimeout_seconds=30\n[[providers]]\nid='local'\nkind='openai_chat'\nbase_url='http://127.0.0.1:11434/v1'\nauth='none'\nmetadata='ollama'\ntimeout_seconds=30\n").unwrap();
+fn model_references_resolve_built_in_providers() {
+    let config: ethos_core::config::Config = toml::from_str("schema_version=1").unwrap();
     let mut model = ModelReference {
         provider: "openai".into(),
         name: "same-model".into(),
     };
     assert_eq!(
-        model.resolve_provider(&config).unwrap().base_url,
+        model
+            .resolve_provider(&config)
+            .unwrap()
+            .url()
+            .unwrap()
+            .as_str(),
         "https://api.openai.com/v1"
     );
-    model.provider = "local".into();
+    model.provider = "ollama".into();
     assert_eq!(
-        model.resolve_provider(&config).unwrap().base_url,
+        model
+            .resolve_provider(&config)
+            .unwrap()
+            .url()
+            .unwrap()
+            .as_str(),
         "http://127.0.0.1:11434/v1"
     );
-    model.provider = "Local".into();
+    model.provider = "Ollama".into();
     assert_eq!(
         model.resolve_provider(&config).unwrap_err().code,
         ErrorCode::InvalidRequest
     );
-    model.provider = "local".into();
+    model.provider = "ollama".into();
     model.name = " ".into();
     assert!(model.resolve_provider(&config).is_err());
 }

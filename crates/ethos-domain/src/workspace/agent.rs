@@ -42,28 +42,23 @@ pub struct ModelReference {
 }
 
 impl ModelReference {
-    /// Resolves this exact profile ID before execution. Saved definitions may
-    /// refer to an unconfigured profile; catalogue resolution checks the model.
-    pub fn resolve_provider<'a>(
+    /// Resolves a built-in provider and captures its current connection settings.
+    /// The provider validates the opaque model name when generation is called.
+    pub fn resolve_provider(
         &self,
-        config: &'a ethos_core::config::Config,
-    ) -> Result<&'a ethos_core::config::ProviderProfile, Error> {
+        config: &ethos_core::config::Config,
+    ) -> Result<ethos_core::config::Provider, Error> {
         if self.name.trim().is_empty() {
             return Err(Error::new(
                 ErrorCode::InvalidRequest,
                 "model name must not be empty",
             ));
         }
-        config
-            .providers
-            .iter()
-            .find(|profile| profile.id == self.provider)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::InvalidRequest,
-                    "agent provider is not configured",
-                )
-            })
+        let id = self
+            .provider
+            .parse::<ethos_core::config::ProviderId>()
+            .map_err(|error| Error::new(ErrorCode::InvalidRequest, error.message))?;
+        Ok(config.provider(id))
     }
 }
 

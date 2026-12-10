@@ -86,7 +86,6 @@ impl Control {
     async fn change_credential(
         &self,
         path: PathBuf,
-        config: ethos_core::config::Config,
         operation: Operation,
     ) -> Result<serde_json::Value, Error> {
         let credential = self.credential.clone();
@@ -100,7 +99,7 @@ impl Control {
                 Operation::ApiTokenCreate | Operation::ApiTokenRotate => {
                     issue_token(&home.state_path(), &credential, operation)
                 }
-                _ => change_provider_credential(&home, &config, &operation)
+                _ => change_provider_credential(&home, &operation)
                     .map(|()| serde_json::json!({"updated":true})),
             };
             let _ = sender.send(result);
@@ -263,7 +262,7 @@ async fn handle(
                     | Operation::ProviderCredentialSet { .. }
                     | Operation::ProviderCredentialRemove { .. }) => {
                         control
-                            .change_credential(home.path.clone(), active.config.clone(), operation)
+                            .change_credential(home.path.clone(), operation)
                             .await
                     }
                     Operation::MaintenanceEnter => health
@@ -288,31 +287,30 @@ async fn handle(
 }
 
 /// Shared mutation path for a running daemon or a stopped CLI holding the lock.
-pub fn change_provider_credential(
-    home: &Home,
-    config: &ethos_core::config::Config,
-    operation: &Operation,
-) -> Result<(), Error> {
+pub fn change_provider_credential(home: &Home, operation: &Operation) -> Result<(), Error> {
     use base64::prelude::*;
     use ethos_core::provider_credentials;
-    match operation {
-        Operation::ProviderCredentialSet { id, credential } => {
-            if !config.providers.iter().any(|profile| profile.id == *id) {
-                return Err(Error::new(
-                    ErrorCode::NotFound,
-                    "provider is not configured",
-                ));
-            }
-            let bytes = BASE64_STANDARD.decode(credential).map_err(|_| {
+    let (id, credential) = match operation {
+        Operation::ProviderCredentialSet { id, credential } => (id, Some(credential)),
+        Operation::ProviderCredentialRemove { id } => (id, None),
+        _ => {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "expected a provider credential operation",
+            ));
+        }
+    };
+    let provider = id
+        .parse::<ethos_core::config::ProviderId>()
+        .map_err(|error| Error::new(ErrorCode::NotFound, error.message))?;
+    match credential {
+        Some(encoded) => {
+            let bytes = BASE64_STANDARD.decode(encoded).map_err(|_| {
                 Error::new(ErrorCode::InvalidRequest, "invalid credential encoding")
             })?;
-            provider_credentials::set(home, id, &bytes)
+            provider_credentials::set(home, provider.as_str(), &bytes)
         }
-        Operation::ProviderCredentialRemove { id } => provider_credentials::remove(home, id),
-        _ => Err(Error::new(
-            ErrorCode::InvalidRequest,
-            "expected a provider credential operation",
-        )),
+        None => provider_credentials::remove(home, provider.as_str()),
     }
 }
 
@@ -385,7 +383,8 @@ pub fn config_data(active: &ResolvedConfig) -> serde_json::Value {
         "shutdown_source": active.shutdown_source,
         "api_listen": active.config.api.listen.to_string(),
         "api_source": active.api_source,
-        "providers": active.config.providers,
+        "openai": active.config.openai,
+        "ollama": active.config.ollama,
     })
 }
 

@@ -189,7 +189,8 @@ async fn show_config(home: &ethos_core::home::Home) -> Result<(), ethos_core::Er
         data["api_listen"].as_str().unwrap(),
         data["api_source"].as_str().unwrap()
     );
-    println!("providers = {}", data["providers"]);
+    println!("openai = {}", data["openai"]);
+    println!("ollama = {}", data["ollama"]);
     Ok(())
 }
 
@@ -284,8 +285,8 @@ async fn change_provider_credential(
     {
         home.validate()?;
         let _lock = home.lock().map_err(unreachable_owner)?;
-        let config = ethos_core::config::load(&home.config_path())?;
-        control::change_provider_credential(home, &config, &operation)?;
+        ethos_core::config::load(&home.config_path())?;
+        control::change_provider_credential(home, &operation)?;
     }
     println!("provider credential updated");
     Ok(())

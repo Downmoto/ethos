@@ -12,13 +12,13 @@ use ethos_core::{
     provider_credentials::{self, Credential},
 };
 use ethos_domain::workspace::agent::AgentDefinition;
-use model_provider::profile::ProviderProfile;
+use model_provider::provider::Provider;
 
 /// Validated definition and instance configuration captured before admission.
 /// Deliberately omits Debug because it owns a credential snapshot.
 pub struct PreparedAgent {
     pub definition: AgentDefinition,
-    pub provider: ProviderProfile,
+    pub provider: Provider,
     pub credential: Option<Credential>,
 }
 
@@ -30,8 +30,8 @@ pub fn prepare_agent(
     definition: AgentDefinition,
 ) -> Result<PreparedAgent, Error> {
     definition.spec.validate()?;
-    let provider = definition.spec.model.resolve_provider(config)?.clone();
-    let credential = provider_credentials::for_profile(home, &provider)?;
+    let provider = definition.spec.model.resolve_provider(config)?;
+    let credential = provider_credentials::for_provider(home, &provider)?;
     Ok(PreparedAgent {
         definition,
         provider,
