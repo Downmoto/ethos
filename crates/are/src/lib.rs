@@ -19,6 +19,7 @@ use model_provider::provider::Provider;
 pub struct PreparedAgent {
     pub definition: AgentDefinition,
     pub provider: Provider,
+    pub model_name: String,
     pub credential: Option<Credential>,
 }
 
@@ -30,11 +31,14 @@ pub fn prepare_agent(
     definition: AgentDefinition,
 ) -> Result<PreparedAgent, Error> {
     definition.spec.validate()?;
-    let provider = definition.spec.model.resolve_provider(config)?;
+    let (id, model_name) = definition.spec.selected_model()?;
+    let model_name = model_name.to_owned();
+    let provider = config.provider(id);
     let credential = provider_credentials::for_provider(home, &provider)?;
     Ok(PreparedAgent {
         definition,
         provider,
+        model_name,
         credential,
     })
 }

@@ -1,7 +1,7 @@
 use ethos_core::ErrorCode;
 use ethos_domain::workspace::{
     WorkspaceId,
-    agent::{AgentOptions, AgentSpec, ModelReference},
+    agent::{AgentOptions, AgentSpec},
     owner::WorkspaceOwner,
 };
 use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
@@ -15,10 +15,7 @@ fn root() -> PathBuf {
 fn spec(name: &str) -> AgentSpec {
     AgentSpec {
         name: name.to_owned(),
-        model: ModelReference {
-            provider: "example".into(),
-            name: "model-1".into(),
-        },
+        model: "openai/model-1".into(),
         options: Default::default(),
         capabilities: Vec::new(),
     }
@@ -197,37 +194,99 @@ fn option_types_and_unknown_fields_are_rejected_on_deserialisation() {
 }
 
 #[test]
-fn model_references_resolve_built_in_providers() {
-    let config: ethos_core::config::Config = toml::from_str("schema_version=1").unwrap();
-    let mut model = ModelReference {
-        provider: "openai".into(),
-        name: "same-model".into(),
-    };
-    assert_eq!(
-        model
-            .resolve_provider(&config)
-            .unwrap()
-            .url()
-            .unwrap()
-            .as_str(),
-        "https://api.openai.com/v1"
+fn model_strings_select_built_ins_and_preserve_opaque_names() {
+    use ethos_core::config::ProviderId;
+    let mut agent = spec("Assistant");
+    for (model, id, name) in [
+        (
+            "openai/namespace/not-in-metadata:tag",
+            ProviderId::OpenAi,
+            "namespace/not-in-metadata:tag",
+        ),
+        (
+            "ollama/library/model:latest",
+            ProviderId::Ollama,
+            "library/model:latest",
+        ),
+    ] {
+        agent.model = model.into();
+        agent.validate().unwrap();
+        assert_eq!(agent.selected_model().unwrap(), (id, name));
+    }
+    for invalid in [
+        "",
+        "openai",
+        "/model",
+        "openai/",
+        "openai/ \n",
+        "OpenAI/model",
+        "unknown/model",
+    ] {
+        agent.model = invalid.into();
+        assert_eq!(
+            agent.validate().unwrap_err().code,
+            ErrorCode::InvalidRequest,
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn legacy_model_reads_preserve_bytes_and_revisions_until_explicit_replacement() {
+    use ethos_domain::workspace::revision::FileRevision;
+    let root = root();
+    let mut owner = WorkspaceOwner::create(&root, "Research").unwrap();
+    let agent = owner.create_agent(spec("Assistant")).unwrap();
+    let path = root
+        .join(owner.manifest().id.to_string())
+        .join("agents")
+        .join(format!("{}.toml", agent.id));
+    let canonical = fs::read_to_string(&path).unwrap();
+    assert!(canonical.contains("model = \"openai/model-1\""));
+    let legacy = canonical.replace(
+        "model = \"openai/model-1\"",
+        "model = { provider = 'openai', name = 'namespace/model:tag' }",
     );
-    model.provider = "ollama".into();
-    assert_eq!(
-        model
-            .resolve_provider(&config)
+    fs::write(&path, &legacy).unwrap();
+    let read = owner.agent(agent.id).unwrap();
+    assert_eq!(read.spec.model, "openai/namespace/model:tag");
+    assert_eq!(read.revision, FileRevision::of(legacy.as_bytes()));
+    assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+    let updated = owner
+        .replace_agent(agent.id, read.revision, read.spec)
+        .unwrap();
+    assert_eq!(updated.id, agent.id);
+    assert_ne!(updated.revision, read.revision);
+    assert!(
+        fs::read_to_string(&path)
             .unwrap()
-            .url()
-            .unwrap()
-            .as_str(),
-        "http://127.0.0.1:11434/v1"
+            .contains("model = \"openai/namespace/model:tag\"")
     );
-    model.provider = "Ollama".into();
+    let malformed = legacy.replace(
+        "name = 'namespace/model:tag'",
+        "name = 'namespace/model:tag', extra = true",
+    );
+    fs::write(&path, malformed).unwrap();
     assert_eq!(
-        model.resolve_provider(&config).unwrap_err().code,
-        ErrorCode::InvalidRequest
+        owner.agent(agent.id).unwrap_err().code,
+        ErrorCode::InvalidConfig
     );
-    model.provider = "ollama".into();
-    model.name = " ".into();
-    assert!(model.resolve_provider(&config).is_err());
+    let legacy_custom = canonical.replace(
+        "model = \"openai/model-1\"",
+        "model = { provider = 'old-custom-profile', name = 'model' }",
+    );
+    fs::write(&path, &legacy_custom).unwrap();
+    let custom = owner.agent(agent.id).unwrap();
+    assert_eq!(custom.spec.model, "old-custom-profile/model");
+    assert!(custom.spec.selected_model().is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), legacy_custom);
+    let mut replacement = custom.spec;
+    replacement.model = "ollama/model".into();
+    assert!(
+        owner
+            .replace_agent(agent.id, custom.revision, replacement)
+            .is_ok()
+    );
+    owner.close().unwrap();
+    fs::remove_dir_all(root).unwrap();
 }

@@ -4,11 +4,7 @@ use ethos_core::{
     home::{Home, Source},
     provider_credentials,
 };
-use ethos_domain::workspace::{
-    WorkspaceId,
-    agent::{AgentSpec, ModelReference},
-    owner::WorkspaceOwner,
-};
+use ethos_domain::workspace::{WorkspaceId, agent::AgentSpec, owner::WorkspaceOwner};
 use std::fs;
 
 #[test]
@@ -24,10 +20,7 @@ fn preparation_resolves_built_ins_requires_keys_and_preserves_snapshots() {
     let definition = workspace
         .create_agent(AgentSpec {
             name: "Assistant".into(),
-            model: ModelReference {
-                provider: "openai".into(),
-                name: "same-model".into(),
-            },
+            model: "openai/same-model".into(),
             options: Default::default(),
             capabilities: vec![],
         })
@@ -56,13 +49,14 @@ fn preparation_resolves_built_ins_requires_keys_and_preserves_snapshots() {
         ErrorCode::ProviderCredentialMissing
     );
     let mut local = definition.clone();
-    local.spec.model.provider = "ollama".into();
+    local.spec.model = "ollama/namespace/same-model:tag".into();
     let prepared = prepare_agent(&home, &config, local).unwrap();
     assert_eq!(
         prepared.provider,
         config.provider(config::ProviderId::Ollama)
     );
     assert!(prepared.credential.is_none());
+    assert_eq!(prepared.model_name, "namespace/same-model:tag");
     let mut invalid = definition.clone();
     invalid.spec.capabilities.push("future".into());
     assert_eq!(
@@ -70,7 +64,7 @@ fn preparation_resolves_built_ins_requires_keys_and_preserves_snapshots() {
         ErrorCode::InvalidRequest
     );
     let mut invalid = definition;
-    invalid.spec.model.provider = "unknown".into();
+    invalid.spec.model = "unknown/same-model".into();
     assert_eq!(
         prepare_agent(&home, &config, invalid).err().unwrap().code,
         ErrorCode::InvalidRequest

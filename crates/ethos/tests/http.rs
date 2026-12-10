@@ -1,8 +1,5 @@
 use ethos_domain::workspace::{
-    WorkspaceId,
-    agent::{AgentSpec, ModelReference},
-    owner::WorkspaceOwner,
-    session::SessionId,
+    WorkspaceId, agent::AgentSpec, owner::WorkspaceOwner, session::SessionId,
 };
 use std::fs;
 use std::io::{Read, Write};
@@ -501,9 +498,7 @@ fn another_client_reads_project_and_session_after_reconnect() {
         "POST",
         &agent_route,
         Some(&authorization),
-        Some(
-            r#"{"name":"Assistant","model":{"provider":"example","name":"model"},"options":{},"capabilities":[]}"#,
-        ),
+        Some(r#"{"name":"Assistant","model":"openai/model","options":{},"capabilities":[]}"#),
     );
     assert_eq!(status, 201);
     let session_route = format!("/v1/workspaces/{workspace_id}/sessions");
@@ -860,7 +855,7 @@ fn agent_create_and_replace_require_valid_inputs_and_revision() {
     wait_ready(&path, &mut owner);
 
     let route = format!("/v1/workspaces/{workspace_id}/agents");
-    let input = r#"{"name":"Assistant","model":{"provider":"example","name":"model"},"options":{},"capabilities":[]}"#;
+    let input = r#"{"name":"Assistant","model":"openai/model","options":{},"capabilities":[]}"#;
     let (status, created, headers) =
         response_with_body(port, "POST", &route, Some(&authorization), Some(input));
     assert_eq!(status, 201);
@@ -869,7 +864,7 @@ fn agent_create_and_replace_require_valid_inputs_and_revision() {
     assert_eq!(header(&headers, "location"), agent_route);
     let revision = header(&headers, "etag").to_owned();
     assert_eq!(get(port, &agent_route, Some(&authorization)).1, created);
-    let replacement = r#"{"name":"Updated","model":{"provider":"example","name":"next"},"options":{"instructions":"Use Canadian spelling.","temperature":0.5,"max_output_tokens":1024},"capabilities":[]}"#;
+    let replacement = r#"{"name":"Updated","model":"openai/next","options":{"instructions":"Use Canadian spelling.","temperature":0.5,"max_output_tokens":1024},"capabilities":[]}"#;
     assert_eq!(
         response_with_body(
             port,
@@ -892,7 +887,7 @@ fn agent_create_and_replace_require_valid_inputs_and_revision() {
     assert_eq!(status, 200);
     assert_eq!(updated["id"], agent_id);
     assert_eq!(updated["name"], "Updated");
-    assert_eq!(updated["model"]["name"], "next");
+    assert_eq!(updated["model"], "openai/next");
     assert_eq!(updated["options"]["instructions"], "Use Canadian spelling.");
     assert_eq!(updated["options"]["temperature"], 0.5);
     assert_eq!(updated["options"]["max_output_tokens"], 1024);
@@ -909,9 +904,9 @@ fn agent_create_and_replace_require_valid_inputs_and_revision() {
     assert_eq!(status, 412);
     assert_eq!(error["error"]["code"], "stale_revision");
     for invalid in [
-        r#"{"name":"A","model":{"provider":"p","name":"m"},"options":{"unknown":1},"capabilities":[]}"#,
-        r#"{"name":"A","model":{"provider":"p","name":"m"},"options":{},"capabilities":[],"id":"client"}"#,
-        r#"{"name":"A","model":{"provider":"p","name":"m","extra":1},"options":{},"capabilities":[]}"#,
+        r#"{"name":"A","model":"openai/m","options":{"unknown":1},"capabilities":[]}"#,
+        r#"{"name":"A","model":"openai/m","options":{},"capabilities":[],"id":"client"}"#,
+        r#"{"name":"A","model":{"provider":"openai","name":"m"},"options":{},"capabilities":[]}"#,
     ] {
         assert_eq!(
             response_with_body(port, "POST", &route, Some(&authorization), Some(invalid)).0,
@@ -919,8 +914,10 @@ fn agent_create_and_replace_require_valid_inputs_and_revision() {
         );
     }
     for invalid in [
-        r#"{"name":"A","model":{"provider":"p","name":"m"},"options":{},"capabilities":["file"]}"#,
-        r#"{"name":"A","model":{"provider":"p","name":"m"},"options":{"temperature":-1},"capabilities":[]}"#,
+        r#"{"name":"A","model":"unknown/m","options":{},"capabilities":[]}"#,
+        r#"{"name":"A","model":"openai/","options":{},"capabilities":[]}"#,
+        r#"{"name":"A","model":"openai/m","options":{},"capabilities":["file"]}"#,
+        r#"{"name":"A","model":"openai/m","options":{"temperature":-1},"capabilities":[]}"#,
     ] {
         assert_eq!(
             response_with_body(port, "POST", &route, Some(&authorization), Some(invalid)).0,
@@ -946,10 +943,7 @@ fn agent_get_is_scoped_to_its_workspace() {
     let agent = first
         .create_agent(AgentSpec {
             name: "Assistant".into(),
-            model: ModelReference {
-                provider: "example".into(),
-                name: "model".into(),
-            },
+            model: "openai/model".into(),
             options: Default::default(),
             capabilities: Vec::new(),
         })
@@ -977,8 +971,7 @@ fn agent_get_is_scoped_to_its_workspace() {
     assert_eq!(body["id"], agent_id.to_string());
     assert_eq!(body["workspace_id"], first_id.to_string());
     assert_eq!(body["name"], "Assistant");
-    assert_eq!(body["model"]["provider"], "example");
-    assert_eq!(body["model"]["name"], "model");
+    assert_eq!(body["model"], "openai/model");
     assert_eq!(body["options"], serde_json::json!({}));
     assert_eq!(body["capabilities"], serde_json::json!([]));
     assert!(
@@ -1034,10 +1027,7 @@ fn agent_list_pages_valid_definitions() {
         workspace
             .create_agent(AgentSpec {
                 name: format!("Assistant {index}"),
-                model: ModelReference {
-                    provider: "example".into(),
-                    name: "model".into(),
-                },
+                model: "openai/model".into(),
                 options: Default::default(),
                 capabilities: Vec::new(),
             })
@@ -1075,11 +1065,7 @@ fn agent_list_pages_valid_definitions() {
             .iter()
             .all(|item| item["workspace_id"] == workspace_id.to_string())
     );
-    assert!(
-        items
-            .iter()
-            .all(|item| item["model"]["provider"] == "example")
-    );
+    assert!(items.iter().all(|item| item["model"] == "openai/model"));
     let cursor = first["next_cursor"].as_str().unwrap();
     assert_eq!(cursor, items[99]["id"]);
     let (status, second) = get(
@@ -1123,10 +1109,7 @@ fn session_create_checks_parent_references_and_default_project() {
     let agent_id = workspace
         .create_agent(AgentSpec {
             name: "Assistant".into(),
-            model: ModelReference {
-                provider: "example".into(),
-                name: "model".into(),
-            },
+            model: "openai/model".into(),
             options: Default::default(),
             capabilities: Vec::new(),
         })
@@ -1228,10 +1211,7 @@ fn session_get_exposes_project_selection_and_revision() {
     let agent_id = workspace
         .create_agent(AgentSpec {
             name: "Assistant".into(),
-            model: ModelReference {
-                provider: "example".into(),
-                name: "model".into(),
-            },
+            model: "openai/model".into(),
             options: Default::default(),
             capabilities: Vec::new(),
         })
@@ -1380,10 +1360,7 @@ fn session_list_pages_over_one_hundred_rows() {
     let agent_id = workspace
         .create_agent(AgentSpec {
             name: "Assistant".into(),
-            model: ModelReference {
-                provider: "example".into(),
-                name: "model".into(),
-            },
+            model: "openai/model".into(),
             options: Default::default(),
             capabilities: Vec::new(),
         })
@@ -1707,10 +1684,7 @@ fn session_fault_home(
     let agent_id = workspace
         .create_agent(AgentSpec {
             name: "Assistant".into(),
-            model: ModelReference {
-                provider: "example".into(),
-                name: "model".into(),
-            },
+            model: "openai/model".into(),
             options: Default::default(),
             capabilities: Vec::new(),
         })
