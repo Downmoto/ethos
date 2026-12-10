@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use url::Url;
 
 /// The provider implementations available in this build.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderId {
     OpenAi,

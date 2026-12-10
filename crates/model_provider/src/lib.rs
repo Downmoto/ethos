@@ -4,6 +4,7 @@
 //! provider error classification. Transport implementation follows the model
 //! catalogue and limit-resolution slice.
 
+pub mod metadata;
 pub mod provider;
 
 use serde::{Deserialize, Serialize};
@@ -13,12 +14,14 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     InvalidConfig,
+    InvalidMetadata,
 }
 
 impl ErrorCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::InvalidConfig => "invalid_config",
+            Self::InvalidMetadata => "invalid_metadata",
         }
     }
 }
