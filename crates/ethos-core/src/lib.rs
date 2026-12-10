@@ -4,6 +4,7 @@ pub mod config;
 pub mod health;
 pub mod home;
 pub mod lifecycle;
+pub mod metadata_cache;
 pub mod provider_credentials;
 pub mod state;
 pub mod token;

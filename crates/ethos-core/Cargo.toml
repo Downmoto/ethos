@@ -10,6 +10,7 @@ model_provider = { path = "../model_provider" }
 getrandom = "0.4.3"
 sha2 = "0.11.2"
 serde = { version = "1.0", default-features = false, features = ["derive", "std"] }
+serde_json = "1.0"
 toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
 rusqlite = { version = "0.37", default-features = false, features = ["bundled"] }
 uuid = { version = "1.18", default-features = false, features = ["v4"] }

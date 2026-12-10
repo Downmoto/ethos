@@ -3,7 +3,7 @@ use model_provider::{metadata::Metadata, provider::ProviderId};
 // Fixtures downloaded separately from:
 // https://raw.githubusercontent.com/BerriAI/litellm/3df52807dd44fbbd37f3faf129c94dc7c8b0d913/model_prices_and_context_window.json
 // The small fixture contains selected, unmodified records from that revision.
-// Keep fixtures and their adjacent LITELLM-LICENSE together. Tests never fetch them.
+// The upstream notice is in the crate's LITELLM-LICENSE. Tests never fetch fixtures.
 #[test]
 fn normalises_representative_litellm_records() {
     let metadata = Metadata::parse(include_bytes!("fixtures/litellm-sample.json")).unwrap();

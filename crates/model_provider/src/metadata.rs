@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 pub mod download;
 
 pub const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
+pub const LITELLM_LICENCE: &str = include_str!("../LITELLM-LICENSE");
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelMetadata {

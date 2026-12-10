@@ -333,6 +333,7 @@ dependencies = [
  "model_provider",
  "rusqlite",
  "serde",
+ "serde_json",
  "sha2",
  "toml",
  "uuid",
