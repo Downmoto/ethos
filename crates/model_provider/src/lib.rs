@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 pub enum ErrorCode {
     InvalidConfig,
     InvalidMetadata,
+    MetadataUnavailable,
 }
 
 impl ErrorCode {
@@ -22,6 +23,7 @@ impl ErrorCode {
         match self {
             Self::InvalidConfig => "invalid_config",
             Self::InvalidMetadata => "invalid_metadata",
+            Self::MetadataUnavailable => "metadata_unavailable",
         }
     }
 }
