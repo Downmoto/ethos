@@ -18,6 +18,8 @@ use std::{
     path::PathBuf,
 };
 
+pub mod provider;
+
 // A JSON string can encode one document byte as six bytes (a Unicode escape).
 const MAX_CACHE_BYTES: usize = MAX_DOCUMENT_BYTES * 6 + 16 * 1024;
 
@@ -126,7 +128,7 @@ impl CachedMetadata {
     }
 }
 
-fn cache_path(home: &Home, create: bool) -> Result<Option<PathBuf>, Error> {
+fn cache_path(home: &Home, name: &str, create: bool) -> Result<Option<PathBuf>, Error> {
     validate_private_path(&home.path, false)?;
     for directory in [
         home.path.join("cache"),
@@ -153,13 +155,21 @@ fn cache_path(home: &Home, create: bool) -> Result<Option<PathBuf>, Error> {
             Err(error) => return Err(storage_error(error)),
         }
     }
-    Ok(Some(home.path.join("cache/model-metadata/litellm.json")))
+    Ok(Some(home.path.join("cache/model-metadata").join(name)))
 }
 
 /// Missing storage is distinct from unsafe paths or an invalid cache.
 /// The service reports errors and falls back to an empty snapshot when needed.
 pub fn load(home: &Home) -> Result<Option<CachedMetadata>, Error> {
-    let Some(path) = cache_path(home, false)? else {
+    let Some(bytes) = read_cache(home, "litellm.json", MAX_CACHE_BYTES)? else {
+        return Ok(None);
+    };
+    let envelope = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    CachedMetadata::validate(envelope).map(Some)
+}
+
+fn read_cache(home: &Home, name: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, Error> {
+    let Some(path) = cache_path(home, name, false)? else {
         return Ok(None);
     };
     match fs::symlink_metadata(&path) {
@@ -172,24 +182,27 @@ pub fn load(home: &Home) -> Result<Option<CachedMetadata>, Error> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(storage_error)?;
-    if file.metadata().map_err(storage_error)?.len() > MAX_CACHE_BYTES as u64 {
+    if file.metadata().map_err(storage_error)?.len() > max_bytes as u64 {
         return Err(invalid());
     }
     let mut bytes = Vec::new();
-    file.take((MAX_CACHE_BYTES + 1) as u64)
+    file.take((max_bytes + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(storage_error)?;
-    if bytes.len() > MAX_CACHE_BYTES {
+    if bytes.len() > max_bytes {
         return Err(invalid());
     }
-    let envelope = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-    CachedMetadata::validate(envelope).map(Some)
+    Ok(Some(bytes))
 }
 
 /// Atomically replaces the whole envelope, including its document and validator.
 /// The service publishes a new active snapshot only after this succeeds.
 pub fn save(home: &Home, cache: &CachedMetadata) -> Result<(), Error> {
-    let path = cache_path(home, true)?.unwrap();
+    write_cache(home, "litellm.json", &cache.envelope)
+}
+
+fn write_cache(home: &Home, name: &str, envelope: &impl Serialize) -> Result<(), Error> {
+    let path = cache_path(home, name, true)?.unwrap();
     match fs::symlink_metadata(&path) {
         Ok(_) => validate_private_path(&path, true)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
@@ -206,7 +219,7 @@ pub fn save(home: &Home, cache: &CachedMetadata) -> Result<(), Error> {
             .open(&temporary)
             .map_err(storage_error)?;
         let mut file = BufWriter::new(file);
-        serde_json::to_writer(&mut file, &cache.envelope)
+        serde_json::to_writer(&mut file, envelope)
             .map_err(|_| Error::new(ErrorCode::Unavailable, "model metadata cache write failed"))?;
         file.flush().map_err(storage_error)?;
         file.get_ref().sync_all().map_err(storage_error)?;
@@ -250,7 +263,7 @@ mod tests {
         assert!(!home.path.join("cache").exists());
         let first = CachedMetadata::new(DOCUMENT.to_vec(), Some("W/\"one\"".into()), 100).unwrap();
         save(&home, &first).unwrap();
-        let path = cache_path(&home, false).unwrap().unwrap();
+        let path = cache_path(&home, "litellm.json", false).unwrap().unwrap();
         let stored: Envelope = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(stored.document.as_bytes(), DOCUMENT);
         assert_eq!(stored.source, SOURCE);
@@ -300,7 +313,7 @@ mod tests {
         let home = home();
         let cache = CachedMetadata::new(DOCUMENT.to_vec(), None, 100).unwrap();
         save(&home, &cache).unwrap();
-        let path = cache_path(&home, false).unwrap().unwrap();
+        let path = cache_path(&home, "litellm.json", false).unwrap().unwrap();
         let original = serde_json::to_value(&cache.envelope).unwrap();
         for (field, value) in [
             ("version", serde_json::json!(2)),
@@ -342,7 +355,7 @@ mod tests {
         let home = home();
         let cache = CachedMetadata::new(DOCUMENT.to_vec(), None, 100).unwrap();
         save(&home, &cache).unwrap();
-        let path = cache_path(&home, false).unwrap().unwrap();
+        let path = cache_path(&home, "litellm.json", false).unwrap().unwrap();
         let original = fs::read(&path).unwrap();
         let backup = path.with_extension("saved");
         fs::rename(&path, &backup).unwrap();
