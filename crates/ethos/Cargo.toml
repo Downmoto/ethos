@@ -12,6 +12,7 @@ test-fixtures = []
 base64 = "=0.23.1"
 ethos-core = { path = "../ethos-core" }
 ethos-domain = { path = "../ethos-domain" }
+model_provider = { path = "../model_provider" }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
 clap = { version = "4.5", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 tokio = { version = "1.47", default-features = false, features = ["rt-multi-thread", "net", "signal", "sync", "time", "macros", "io-util"] }

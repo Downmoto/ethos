@@ -3,6 +3,7 @@
 use crate::{
     api::ApiService,
     control::{self, Control},
+    metadata_service::MetadataService,
     service_catalog,
     workspace_service::WorkspaceService,
 };
@@ -89,6 +90,10 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
         owner.prior.run_generation + 1,
     );
     let credential = ActiveCredential::new(state::api_credential_hash(&owner.home.state_path())?);
+    let startup_grace = Duration::from_secs(u64::from(owner.config.config.shutdown.grace_seconds));
+    let startup_deadline = Instant::now() + startup_grace;
+    let (metadata, metadata_handle) =
+        MetadataService::new(owner.home.path.clone(), startup_deadline);
     let mut control = Control::new(owner.home.control_path(), credential.clone());
     let (workspace, workspace_handle) = WorkspaceService::new(owner.home.workspaces_path());
     let (api, api_handle) = ApiService::new(
@@ -98,17 +103,17 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
     );
     let services = Arc::new(Mutex::new(Registry::new(service_catalog::registered(
         control.clone(),
+        metadata,
         workspace,
         api,
     )?)?));
-    let startup_grace = Duration::from_secs(u64::from(owner.config.config.shutdown.grace_seconds));
     let startup_services = Arc::clone(&services);
     let interrupted = !owner.prior.clean_shutdown;
     let mut startup = tokio::task::spawn_blocking(move || {
         startup_services
             .lock()
             .unwrap()
-            .start_all(interrupted, Instant::now() + startup_grace)
+            .start_all(interrupted, startup_deadline)
     });
     let mut serving = Box::pin(control.serve(&health, &services, &mut owner.config, &owner.home));
     let mut api_task = tokio::spawn(api_handle.serve(health.clone()));
@@ -120,6 +125,7 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
                 .and_then(|started| started)
                 .and_then(|mut causes| {
                     causes.extend(workspace_handle.causes());
+                    causes.extend(metadata_handle.causes());
                     health.publish_ready(causes)
                 })
             {
@@ -156,6 +162,7 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
         StartupEvent::Failed(error) => (Err(error), None),
     };
     drop(serving);
+    metadata_handle.cancel();
     let deadline = startup_deadline.unwrap_or_else(|| {
         Instant::now() + Duration::from_secs(u64::from(owner.config.config.shutdown.grace_seconds))
     });

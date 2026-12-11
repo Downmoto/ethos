@@ -1,13 +1,42 @@
 //! Process fault fixtures compiled only with the `test-fixtures` feature.
 
 use crate::{
-    api::ApiService, control::Control, production_services, workspace_service::WorkspaceService,
+    api::ApiService, control::Control, metadata_service::MetadataService, production_services,
+    workspace_service::WorkspaceService,
 };
 use ethos_core::{
     Error, ErrorCode,
     lifecycle::{Service, ServiceSpec, StopOutcome},
 };
 use std::time::{Duration, Instant};
+
+/// Process fixtures exercise lifecycle faults without contacting upstream.
+pub async fn metadata_download(
+    etag: Option<String>,
+) -> Result<model_provider::metadata::download::Download, Error> {
+    use model_provider::metadata::{Metadata, download::Download};
+    match std::env::var("ETHOS_TEST_METADATA").as_deref() {
+        Ok("offline") => {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "metadata offline fixture",
+            ));
+        }
+        Ok("slow") => return std::future::pending().await,
+        _ => (),
+    }
+    if etag.as_deref() == Some("\"fixture\"") {
+        return Ok(Download::NotModified);
+    }
+    let document = br#"{"fixture":{"litellm_provider":"openai","mode":"chat"}}"#.to_vec();
+    let metadata = Metadata::parse(&document)
+        .map_err(|error| Error::new(ErrorCode::Unavailable, error.message))?;
+    Ok(Download::Updated {
+        document,
+        metadata,
+        etag: Some("\"fixture\"".into()),
+    })
+}
 
 pub fn after_lock() {
     if matches!(
@@ -29,10 +58,11 @@ pub fn before_clean_commit() {
 
 pub fn registered(
     control: Control,
+    metadata: MetadataService,
     workspace: WorkspaceService,
     api: ApiService,
 ) -> Result<Vec<Box<dyn Service>>, Error> {
-    let mut services = production_services::registered(control, workspace, api)?;
+    let mut services = production_services::registered(control, metadata, workspace, api)?;
     match std::env::var("ETHOS_TEST_FAULT") {
         Ok(value) if value == "after_dirty_commit" => std::process::abort(),
         Ok(value) if value == "during_stop" => services.push(Box::new(FaultService::DuringStop)),

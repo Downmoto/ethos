@@ -316,6 +316,7 @@ dependencies = [
  "clap",
  "ethos-core",
  "ethos-domain",
+ "model_provider",
  "rusqlite",
  "serde",
  "serde_json",

@@ -1,0 +1,440 @@
+//! Instance lifecycle ownership of the runtime metadata snapshot and refresh work.
+
+use ethos_core::{
+    Error, ErrorCode,
+    home::{Home, Source},
+    lifecycle::{Service, ServiceCause, ServiceSpec, StopOutcome},
+    metadata_cache::{self, CachedMetadata},
+};
+use model_provider::metadata::download::Download;
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::watch;
+
+pub const NAME: &str = "model_metadata";
+
+#[derive(Default)]
+struct Snapshot {
+    cached: Option<Arc<CachedMetadata>>,
+    failure: Option<ErrorCode>,
+}
+
+#[derive(Clone)]
+pub struct MetadataHandle(Arc<Mutex<Snapshot>>, watch::Sender<bool>);
+
+impl MetadataHandle {
+    pub fn cancel(&self) {
+        self.1.send_replace(true);
+    }
+    pub fn causes(&self) -> Vec<ServiceCause> {
+        self.0
+            .lock()
+            .unwrap()
+            .failure
+            .map(|code| ServiceCause {
+                service: NAME,
+                code,
+                resource_id: None,
+            })
+            .into_iter()
+            .collect()
+    }
+}
+
+pub struct MetadataService {
+    home: PathBuf,
+    runtime: tokio::runtime::Handle,
+    deadline: Instant,
+    snapshot: MetadataHandle,
+    finished: Option<mpsc::Receiver<()>>,
+    started: bool,
+}
+
+impl MetadataService {
+    pub fn new(home: PathBuf, deadline: Instant) -> (Self, MetadataHandle) {
+        let (cancel, _) = watch::channel(false);
+        let snapshot = MetadataHandle(Arc::new(Mutex::new(Snapshot::default())), cancel);
+        (
+            Self {
+                home,
+                runtime: tokio::runtime::Handle::current(),
+                deadline,
+                snapshot: snapshot.clone(),
+                finished: None,
+                started: false,
+            },
+            snapshot,
+        )
+    }
+}
+
+impl Service for MetadataService {
+    fn spec(&self) -> ServiceSpec {
+        ServiceSpec {
+            name: NAME,
+            dependencies: &["control"],
+            // Dependents require this service to initialise. Refresh failures keep
+            // startup available with cached or empty metadata and degraded health.
+            critical: true,
+        }
+    }
+
+    fn start(&mut self) -> Result<(), Error> {
+        let (ready, readiness) = mpsc::channel();
+        let (finished, completion) = mpsc::channel();
+        self.finished = Some(completion);
+        let path = self.home.clone();
+        let snapshot = self.snapshot.clone();
+        let cancel = self.snapshot.1.subscribe();
+        // Leave half the remaining startup budget for persistence and dependents.
+        let refresh_deadline = Instant::now()
+            + (self.deadline.saturating_duration_since(Instant::now()) / 2)
+                .min(Duration::from_secs(15));
+        self.runtime.spawn(async move {
+            initialise(path, &snapshot, cancel, refresh_deadline, download).await;
+            let _ = ready.send(());
+            let _ = finished.send(());
+        });
+        readiness
+            .recv_timeout(self.deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::DeadlineExpired,
+                    "metadata startup did not finish before its deadline",
+                )
+            })?;
+        self.started = true;
+        Ok(())
+    }
+
+    fn recover(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn health(&self) -> Result<(), Error> {
+        if self.started {
+            Ok(())
+        } else {
+            Err(worker_error())
+        }
+    }
+
+    fn stop(&mut self, deadline: Instant) -> Result<StopOutcome, Error> {
+        self.snapshot.cancel();
+        if let Some(finished) = self.finished.as_ref() {
+            match finished.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(()) => {
+                    self.finished.take();
+                }
+                Err(_) => return Ok(StopOutcome::Unknown),
+            }
+        }
+        self.started = false;
+        Ok(StopOutcome::Completed)
+    }
+}
+
+fn worker_error() -> Error {
+    Error::new(ErrorCode::Unavailable, "model metadata worker failed")
+}
+
+fn report(snapshot: &MetadataHandle, error: Error) {
+    tracing::warn!(code = %error.code, message = %error.message, "model metadata unavailable or stale");
+    snapshot.0.lock().unwrap().failure = Some(error.code);
+}
+
+async fn download(etag: Option<String>) -> Result<Download, Error> {
+    #[cfg(feature = "test-fixtures")]
+    {
+        crate::fixtures::metadata_download(etag).await
+    }
+    #[cfg(not(feature = "test-fixtures"))]
+    {
+        model_provider::metadata::download::MetadataClient::new()
+            .map_err(|error| Error::new(ErrorCode::Unavailable, error.message))?
+            .fetch(etag.as_deref())
+            .await
+            .map_err(|error| Error::new(ErrorCode::Unavailable, error.message))
+    }
+}
+
+async fn initialise<F: Future<Output = Result<Download, Error>>>(
+    home: PathBuf,
+    snapshot: &MetadataHandle,
+    cancel: watch::Receiver<bool>,
+    deadline: Instant,
+    fetch: impl FnOnce(Option<String>) -> F,
+) {
+    let path = home.clone();
+    match tokio::task::spawn_blocking(move || {
+        metadata_cache::load(&Home {
+            path,
+            source: Source::Argument,
+        })
+    })
+    .await
+    {
+        Ok(Ok(cached)) => snapshot.0.lock().unwrap().cached = cached.map(Arc::new),
+        Ok(Err(error)) => report(snapshot, error),
+        Err(_) => report(snapshot, worker_error()),
+    }
+    let etag = snapshot
+        .0
+        .lock()
+        .unwrap()
+        .cached
+        .as_ref()
+        .and_then(|cached| cached.etag().map(str::to_owned));
+    refresh(&home, snapshot, cancel, deadline, fetch(etag)).await;
+}
+
+async fn refresh(
+    home: &Path,
+    snapshot: &MetadataHandle,
+    mut cancel: watch::Receiver<bool>,
+    deadline: Instant,
+    download: impl Future<Output = Result<Download, Error>>,
+) {
+    let result = if *cancel.borrow() {
+        Err(worker_error())
+    } else {
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => Err(worker_error()),
+            result = tokio::time::timeout_at(deadline.into(), download) => result.unwrap_or_else(|_| Err(Error::new(ErrorCode::Unavailable, "model metadata refresh timed out"))),
+        }
+    };
+    let cached = snapshot.0.lock().unwrap().cached.clone();
+    let home = home.to_path_buf();
+    let result = match result {
+        Ok(download) => tokio::task::spawn_blocking(move || {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| worker_error())?
+                .as_secs();
+            let candidate = match download {
+                Download::Updated { document, etag, .. } => {
+                    CachedMetadata::new(document, etag, now)?
+                }
+                Download::NotModified => cached.ok_or_else(worker_error)?.revalidated(now)?,
+            };
+            metadata_cache::save(
+                &Home {
+                    path: home,
+                    source: Source::Argument,
+                },
+                &candidate,
+            )?;
+            Ok(candidate)
+        })
+        .await
+        .unwrap_or_else(|_| Err(worker_error())),
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(cached) => {
+            tracing::info!(revision = cached.revision(), "model metadata refreshed");
+            *snapshot.0.lock().unwrap() = Snapshot {
+                cached: Some(Arc::new(cached)),
+                failure: None,
+            };
+        }
+        Err(error) => report(snapshot, error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethos_core::health::{Health, State};
+    use std::fs;
+
+    fn home() -> Home {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home = Home {
+            path: std::env::temp_dir().join(format!(
+                "ethos-metadata-service-{}-{nonce}-{sequence}",
+                std::process::id()
+            )),
+            source: Source::Argument,
+        };
+        home.initialise().unwrap();
+        home
+    }
+
+    fn updated() -> Download {
+        let document = br#"{"example":{"litellm_provider":"openai","mode":"chat"}}"#.to_vec();
+        let metadata = model_provider::metadata::Metadata::parse(&document).unwrap();
+        Download::Updated {
+            document,
+            metadata,
+            etag: Some("\"one\"".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn publishes_persisted_metadata_and_retains_it_after_failed_refresh() {
+        let home = home();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (_, handle) = MetadataService::new(home.path.clone(), deadline);
+        initialise(
+            home.path.clone(),
+            &handle,
+            handle.1.subscribe(),
+            deadline,
+            |etag| async move {
+                assert!(etag.is_none());
+                Ok(updated())
+            },
+        )
+        .await;
+        assert!(handle.causes().is_empty());
+        let original = handle.0.lock().unwrap().cached.clone().unwrap();
+        assert_eq!(
+            original.revision(),
+            metadata_cache::load(&home).unwrap().unwrap().revision()
+        );
+        initialise(
+            home.path.clone(),
+            &handle,
+            handle.1.subscribe(),
+            deadline,
+            |etag| async move {
+                assert_eq!(etag.as_deref(), Some("\"one\""));
+                Err(worker_error())
+            },
+        )
+        .await;
+        assert_eq!(handle.causes()[0].code, ErrorCode::Unavailable);
+        assert_eq!(
+            handle.0.lock().unwrap().cached.as_ref().unwrap().revision(),
+            original.revision()
+        );
+        initialise(
+            home.path.clone(),
+            &handle,
+            handle.1.subscribe(),
+            deadline,
+            |_| async { Ok(Download::NotModified) },
+        )
+        .await;
+        assert!(handle.causes().is_empty());
+        assert_eq!(
+            handle.0.lock().unwrap().cached.as_ref().unwrap().revision(),
+            original.revision()
+        );
+        assert_eq!(original.etag(), Some("\"one\""));
+        fs::remove_dir_all(home.path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_or_timed_out_refresh_without_cache_keeps_readiness() {
+        let home = home();
+        let deadline = Instant::now() + Duration::from_millis(30);
+        let (_, handle) = MetadataService::new(home.path.clone(), deadline);
+        initialise(
+            home.path.clone(),
+            &handle,
+            handle.1.subscribe(),
+            deadline,
+            |_| std::future::pending(),
+        )
+        .await;
+        assert!(handle.0.lock().unwrap().cached.is_none());
+        assert!(!home.path.join("cache").exists());
+        let health = Health::new("fixture".into(), 1);
+        health.publish_ready(handle.causes()).unwrap();
+        assert!(health.status().ready);
+        assert_eq!(health.status().state, State::Degraded);
+        fs::remove_dir_all(home.path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn corrupt_cache_and_failed_persistence_never_publish_a_candidate() {
+        let home = home();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (_, handle) = MetadataService::new(home.path.clone(), deadline);
+        initialise(
+            home.path.clone(),
+            &handle,
+            handle.1.subscribe(),
+            deadline,
+            |_| async { Ok(updated()) },
+        )
+        .await;
+        let path = home.path.join("cache/model-metadata/litellm.json");
+        fs::write(&path, b"{broken").unwrap();
+        let (_, handle) = MetadataService::new(home.path.clone(), deadline);
+        initialise(
+            home.path.clone(),
+            &handle,
+            handle.1.subscribe(),
+            deadline,
+            |etag| async move {
+                assert!(etag.is_none());
+                Err(worker_error())
+            },
+        )
+        .await;
+        assert!(handle.0.lock().unwrap().cached.is_none());
+        assert!(!handle.causes().is_empty());
+        assert_eq!(fs::read(&path).unwrap(), b"{broken");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        refresh(&home.path, &handle, handle.1.subscribe(), deadline, async {
+            Ok(updated())
+        })
+        .await;
+        assert!(handle.0.lock().unwrap().cached.is_none());
+        assert!(!handle.causes().is_empty());
+        assert!(path.is_dir());
+        fs::remove_dir_all(home.path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancels_in_flight_downloads_and_preserves_unknown_stop_outcomes() {
+        let home = home();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut service, handle) = MetadataService::new(home.path.clone(), deadline);
+        let (entered, receiving) = tokio::sync::oneshot::channel();
+        let snapshot = handle.clone();
+        let path = home.path.clone();
+        let work = tokio::spawn(async move {
+            initialise(
+                path,
+                &snapshot,
+                snapshot.1.subscribe(),
+                deadline,
+                |_| async {
+                    entered.send(()).unwrap();
+                    std::future::pending().await
+                },
+            )
+            .await;
+        });
+        receiving.await.unwrap();
+        handle.cancel();
+        tokio::time::timeout(Duration::from_secs(1), work)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(handle.0.lock().unwrap().cached.is_none());
+
+        let (finished, completion) = mpsc::channel();
+        service.finished = Some(completion);
+        assert_eq!(service.stop(Instant::now()).unwrap(), StopOutcome::Unknown);
+        assert_eq!(service.stop(Instant::now()).unwrap(), StopOutcome::Unknown);
+        finished.send(()).unwrap();
+        assert_eq!(service.stop(deadline).unwrap(), StopOutcome::Completed);
+        fs::remove_dir_all(home.path).unwrap();
+    }
+}

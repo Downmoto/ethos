@@ -7,6 +7,7 @@ mod daemon;
 #[cfg(feature = "test-fixtures")]
 #[path = "../tests/support/fixtures.rs"]
 mod fixtures;
+mod metadata_service;
 mod production_services;
 mod workspace_service;
 #[cfg(feature = "test-fixtures")]
