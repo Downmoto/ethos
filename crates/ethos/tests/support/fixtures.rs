@@ -8,14 +8,32 @@ use ethos_core::{
     Error, ErrorCode,
     lifecycle::{Service, ServiceSpec, StopOutcome},
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+static METADATA_DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
 
 /// Process fixtures exercise lifecycle faults without contacting upstream.
 pub async fn metadata_download(
     etag: Option<String>,
 ) -> Result<model_provider::metadata::download::Download, Error> {
     use model_provider::metadata::{Metadata, download::Download};
-    match std::env::var("ETHOS_TEST_METADATA").as_deref() {
+    let call = METADATA_DOWNLOADS.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Ok(path) = std::env::var("ETHOS_TEST_METADATA_REQUESTS") {
+        use std::io::Write;
+        writeln!(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap(),
+            "{}",
+            etag.as_deref().unwrap_or("none")
+        )
+        .unwrap();
+    }
+    let behaviour = std::env::var("ETHOS_TEST_METADATA");
+    match behaviour.as_deref() {
         Ok("offline") => {
             return Err(Error::new(
                 ErrorCode::Unavailable,
@@ -23,19 +41,56 @@ pub async fn metadata_download(
             ));
         }
         Ok("slow") => return std::future::pending().await,
+        Ok("reload-sequence") if call == 2 => {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "metadata offline fixture",
+            ));
+        }
+        Ok("reload-slow") if call > 1 => return std::future::pending().await,
+        Ok("reload-delayed") if call > 1 => tokio::time::sleep(Duration::from_millis(100)).await,
         _ => (),
     }
     if etag.as_deref() == Some("\"fixture\"") {
         return Ok(Download::NotModified);
     }
-    let document = br#"{"fixture":{"litellm_provider":"openai","mode":"chat"}}"#.to_vec();
+    let changed = matches!(
+        behaviour.as_deref(),
+        Ok("reload-sequence" | "save-block" | "reload-delayed")
+    ) && call > 1;
+    let document = if changed {
+        br#"{"fixture":{"litellm_provider":"openai","mode":"chat","max_input_tokens":4096}}"#
+            .to_vec()
+    } else {
+        br#"{"fixture":{"litellm_provider":"openai","mode":"chat"}}"#.to_vec()
+    };
     let metadata = Metadata::parse(&document)
         .map_err(|error| Error::new(ErrorCode::Unavailable, error.message))?;
     Ok(Download::Updated {
         document,
         metadata,
-        etag: Some("\"fixture\"".into()),
+        etag: Some(
+            if changed {
+                "\"fixture-2\""
+            } else {
+                "\"fixture\""
+            }
+            .into(),
+        ),
     })
+}
+
+pub fn before_metadata_save() {
+    if std::env::var("ETHOS_TEST_METADATA").as_deref() == Ok("save-block")
+        && METADATA_DOWNLOADS.load(Ordering::Relaxed) > 1
+    {
+        std::fs::write(
+            std::env::var("ETHOS_TEST_METADATA_SIGNAL").unwrap(),
+            b"entered",
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_secs(10));
+    }
 }
 
 pub fn after_lock() {

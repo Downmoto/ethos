@@ -171,6 +171,28 @@ impl Health {
     pub fn increment_config_generation(&self) {
         self.0.lock().unwrap().config_generation += 1;
     }
+
+    /// Replaces a service-wide cause while preserving resource causes and admission state.
+    pub fn set_service_cause(&self, service: &'static str, code: Option<ErrorCode>) {
+        let mut inner = self.0.lock().unwrap();
+        inner
+            .degraded
+            .retain(|cause| cause.service != service || cause.resource_id.is_some());
+        if let Some(code) = code {
+            inner.degraded.push(ServiceCause {
+                service,
+                code,
+                resource_id: None,
+            });
+        }
+        if matches!(inner.state, State::Ready | State::Degraded) {
+            inner.state = if inner.degraded.is_empty() {
+                State::Ready
+            } else {
+                State::Degraded
+            };
+        }
+    }
 }
 
 impl Drop for Admission {
@@ -189,6 +211,33 @@ fn invalid_transition(state: State) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refreshed_service_causes_preserve_other_causes_and_maintenance() {
+        let health = Health::new("instance".into(), 1);
+        let workspace = ServiceCause {
+            service: "workspace_registry",
+            code: ErrorCode::Unavailable,
+            resource_id: Some("one".into()),
+        };
+        health.publish_ready(vec![workspace.clone()]).unwrap();
+        health.set_service_cause("model_metadata", Some(ErrorCode::Unavailable));
+        assert_eq!(health.status().degraded.len(), 2);
+        health.set_service_cause("model_metadata", None);
+        assert_eq!(health.status().degraded, vec![workspace]);
+        assert_eq!(health.status().state, State::Degraded);
+        health.enter_maintenance().unwrap();
+        health.set_service_cause("model_metadata", Some(ErrorCode::Unavailable));
+        health.set_service_cause("model_metadata", None);
+        assert_eq!(health.status().state, State::Maintenance);
+
+        let healthy = Health::new("other".into(), 1);
+        healthy.publish_ready(Vec::new()).unwrap();
+        healthy.set_service_cause("model_metadata", Some(ErrorCode::Unavailable));
+        assert_eq!(healthy.status().state, State::Degraded);
+        healthy.set_service_cause("model_metadata", None);
+        assert_eq!(healthy.status().state, State::Ready);
+    }
 
     #[test]
     fn maintenance_closes_admission_but_preserves_admitted_work() {

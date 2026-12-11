@@ -106,7 +106,15 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
                     )
                 })?;
             match operation {
-                Operation::Reload => println!("config generation: {}", status["config_generation"]),
+                Operation::Reload => {
+                    println!("config generation: {}", status["config_generation"]);
+                    println!(
+                        "metadata revision: {}",
+                        status["model_metadata"]["revision"]
+                            .as_str()
+                            .unwrap_or("none")
+                    );
+                }
                 Operation::Stop => println!("stopped"),
                 _ => println!("{}", status["state"].as_str().unwrap_or("unknown")),
             }

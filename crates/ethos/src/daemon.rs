@@ -94,7 +94,11 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
     let startup_deadline = Instant::now() + startup_grace;
     let (metadata, metadata_handle) =
         MetadataService::new(owner.home.path.clone(), startup_deadline);
-    let mut control = Control::new(owner.home.control_path(), credential.clone());
+    let mut control = Control::new(
+        owner.home.control_path(),
+        credential.clone(),
+        metadata_handle.clone(),
+    );
     let (workspace, workspace_handle) = WorkspaceService::new(owner.home.workspaces_path());
     let (api, api_handle) = ApiService::new(
         owner.config.config.api.listen,

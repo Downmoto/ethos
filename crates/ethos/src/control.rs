@@ -4,6 +4,7 @@ mod client;
 
 pub use client::request;
 
+use crate::metadata_service::{self, MetadataHandle};
 use ethos_core::{
     Error, ErrorCode,
     config::{self, ResolvedConfig},
@@ -69,18 +70,26 @@ pub struct Control {
     started: Arc<Notify>,
     credential: ActiveCredential,
     credential_work: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    metadata: MetadataHandle,
 }
 
 impl Control {
     /// Creates the service without binding its socket.
-    pub fn new(path: PathBuf, credential: ActiveCredential) -> Self {
+    pub fn new(path: PathBuf, credential: ActiveCredential, metadata: MetadataHandle) -> Self {
         Self {
             path,
             listener: Arc::new(Mutex::new(None)),
             started: Arc::new(Notify::new()),
             credential,
             credential_work: Arc::new(Mutex::new(None)),
+            metadata,
         }
+    }
+
+    fn status(&self, health: &Health) -> serde_json::Value {
+        let mut status = serde_json::json!(health.status());
+        status["model_metadata"] = self.metadata.diagnostics();
+        status
     }
 
     async fn change_credential(
@@ -250,13 +259,13 @@ async fn handle(
         match serde_json::from_slice::<Request>(&bytes) {
             Ok(Request { v: 1, op }) => {
                 let result: Result<serde_json::Value, Error> = match op {
-                    Operation::Status => Ok(serde_json::json!(health.status())),
+                    Operation::Status => Ok(control.status(health)),
                     Operation::ConfigShow => Ok(config_data(active)),
                     _ if health.status().state == State::Starting => Err(Error::new(
                         ErrorCode::Unavailable,
                         "instance startup is still in progress",
                     )),
-                    Operation::Reload => reload(active, home, health),
+                    Operation::Reload => reload(active, home, health, control).await,
                     operation @ (Operation::ApiTokenCreate
                     | Operation::ApiTokenRotate
                     | Operation::ProviderCredentialSet { .. }
@@ -347,10 +356,11 @@ pub async fn finish_stop(
     stream.shutdown().await.map_err(control_io)
 }
 
-fn reload(
+async fn reload(
     active: &mut ResolvedConfig,
     home: &Home,
     health: &Health,
+    control: &Control,
 ) -> Result<serde_json::Value, Error> {
     // Validate the whole candidate before changing the active snapshot.
     let candidate = config::load_with_sources(&home.config_path())?;
@@ -370,7 +380,24 @@ fn reload(
     }
     *active = candidate;
     health.increment_config_generation();
-    Ok(serde_json::json!(health.status()))
+    let refreshed = control.metadata.refresh().await;
+    health.set_service_cause(
+        metadata_service::NAME,
+        refreshed.as_ref().err().map(|error| error.code),
+    );
+    if let Err(error) = refreshed {
+        let diagnostics = control.metadata.diagnostics();
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            format!(
+                "configuration applied (generation {}); metadata refresh failed; retained metadata revision: {}; {}",
+                health.status().config_generation,
+                diagnostics["revision"].as_str().unwrap_or("none"),
+                error.message,
+            ),
+        ));
+    }
+    Ok(control.status(health))
 }
 
 /// Encodes effective values and their sources for both live and stopped CLI reads.
@@ -445,7 +472,11 @@ mod tests {
             source: Source::Argument,
         };
         home.initialise().unwrap();
-        let control = Control::new(home.control_path(), ActiveCredential::new(None));
+        let (_, metadata) = crate::metadata_service::MetadataService::new(
+            home.path.clone(),
+            Instant::now() + Duration::from_secs(5),
+        );
+        let control = Control::new(home.control_path(), ActiveCredential::new(None), metadata);
         let mut registry = Registry::new(vec![Box::new(control.clone())]).unwrap();
         registry
             .start_all(false, Instant::now() + Duration::from_secs(5))
@@ -522,7 +553,11 @@ mod tests {
             source: Source::Argument,
         };
         home.initialise().unwrap();
-        let mut control = Control::new(home.control_path(), ActiveCredential::new(None));
+        let (_, metadata) = crate::metadata_service::MetadataService::new(
+            home.path.clone(),
+            Instant::now() + Duration::from_secs(5),
+        );
+        let mut control = Control::new(home.control_path(), ActiveCredential::new(None), metadata);
         let mut registry =
             Registry::new(vec![Box::new(control.clone()), Box::new(Uncertain)]).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
