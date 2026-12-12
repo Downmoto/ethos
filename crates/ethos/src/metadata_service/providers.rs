@@ -55,26 +55,21 @@ impl Discovery {
                 "model name must not be empty",
             ));
         }
-        let mut provider_record = None;
-        let mut discovery_error = None;
-        if let Provider::Ollama(ollama) = provider {
-            let source = Provider::Ollama(ollama.clone())
-                .url()
-                .map_err(|_| worker_error())?
-                .to_string();
+        if let Provider::Ollama(ollama) = &provider {
+            let source = provider.url().map_err(|_| worker_error())?;
             let seen = snapshot
                 .state
                 .lock()
                 .unwrap()
                 .providers
                 .get(&model)
-                .is_some_and(|record| record.source == source);
+                .is_some_and(|record| record.source == source.as_str());
             if !seen {
                 let selected = Self {
-                    ollama,
+                    ollama: ollama.clone(),
                     ..self.clone()
                 };
-                if let Err(error) = selected
+                let _ = selected
                     .refresh_model(
                         snapshot,
                         &model,
@@ -82,33 +77,20 @@ impl Discovery {
                         cancel,
                         deadline,
                     )
-                    .await
-                {
-                    snapshot
-                        .state
-                        .lock()
-                        .unwrap()
-                        .providers
-                        .entry(model.clone())
-                        .or_insert(ProviderSnapshot {
-                            source,
-                            cached: None,
-                            failure: None,
-                        })
-                        .failure = Some(error.code);
-                }
-            }
-            if let Some(record) = snapshot.state.lock().unwrap().providers.get(&model) {
-                provider_record = record.cached.clone();
-                discovery_error = record.failure;
+                    .await;
             }
         }
         let state = snapshot.state.lock().unwrap();
+        let record = if matches!(provider, Provider::Ollama(_)) {
+            state.providers.get(&model)
+        } else {
+            None
+        };
         Ok(ModelMetadataSnapshot {
             catalogue: state.cached.clone(),
             catalogue_error: state.failure,
-            provider: provider_record,
-            discovery_error,
+            provider: record.and_then(|record| record.cached.clone()),
+            discovery_error: record.and_then(|record| record.failure),
         })
     }
 
@@ -150,10 +132,6 @@ impl Discovery {
             _ = cancel.changed() => return Err(worker_error()),
             result = tokio::time::timeout_at(deadline.into(), self.saved_models()) => result.map_err(|_| worker_error())??,
         };
-        let source = Provider::Ollama(self.ollama.clone())
-            .url()
-            .map_err(|_| worker_error())?
-            .to_string();
         // Removed references stop contributing health warnings; files remain cached.
         if !failed {
             snapshot
@@ -180,18 +158,6 @@ impl Discovery {
             if let Err(error) = result {
                 failed = true;
                 tracing::warn!(code = %error.code, "saved model discovery failed; cached metadata retained");
-                snapshot
-                    .state
-                    .lock()
-                    .unwrap()
-                    .providers
-                    .entry(model)
-                    .or_insert(ProviderSnapshot {
-                        source: source.clone(),
-                        cached: None,
-                        failure: None,
-                    })
-                    .failure = Some(error.code);
             }
             if *cancel.borrow() {
                 break;
@@ -212,22 +178,12 @@ impl Discovery {
         snapshot: &MetadataHandle,
         model: &str,
         key: CredentialSource,
-        mut cancel: watch::Receiver<bool>,
+        cancel: watch::Receiver<bool>,
         deadline: Instant,
     ) -> Result<(), Error> {
         let home = self.home.clone();
         let provider = Provider::Ollama(self.ollama.clone());
         let source = provider.url().map_err(|_| worker_error())?.to_string();
-        {
-            let mut state = snapshot.state.lock().unwrap();
-            if state
-                .providers
-                .get(model)
-                .is_some_and(|record| record.source != source)
-            {
-                state.providers.remove(model);
-            }
-        }
         let name = model.to_owned();
         let loaded = tokio::task::spawn_blocking(move || {
             cache::load(
@@ -239,24 +195,51 @@ impl Discovery {
                 &name,
             )
         })
-        .await
-        .map_err(|_| worker_error())?;
-        match loaded {
-            Ok(Some(cached)) => {
-                snapshot.state.lock().unwrap().providers.insert(
-                    model.to_owned(),
-                    ProviderSnapshot {
-                        source: cached.source().to_owned(),
-                        cached: Some(Arc::new(cached)),
-                        failure: None,
-                    },
-                );
+        .await;
+        let (cached, result) = match loaded {
+            Ok(loaded) => {
+                let cached = loaded.unwrap_or_else(|error| {
+                    tracing::warn!(code = %error.code, "saved model cache could not be loaded");
+                    None
+                });
+                let result = self.discover_and_save(model, key, cancel, deadline).await;
+                (cached, result)
             }
-            Ok(None) => (),
+            Err(_) => (None, Err(worker_error())),
+        };
+        let mut state = snapshot.state.lock().unwrap();
+        let (cached, result) = match result {
+            Ok(fresh) => (Some(Arc::new(fresh)), Ok(())),
             Err(error) => {
-                tracing::warn!(code = %error.code, "saved model cache could not be loaded");
+                let retained = cached.map(Arc::new).or_else(|| {
+                    state
+                        .providers
+                        .get(model)
+                        .filter(|previous| previous.source == source)
+                        .and_then(|previous| previous.cached.clone())
+                });
+                (retained, Err(error))
             }
-        }
+        };
+        let failure = result.as_ref().err().map(|error| error.code);
+        state.providers.insert(
+            model.to_owned(),
+            ProviderSnapshot {
+                source,
+                cached,
+                failure,
+            },
+        );
+        result
+    }
+
+    async fn discover_and_save(
+        &self,
+        model: &str,
+        key: CredentialSource,
+        mut cancel: watch::Receiver<bool>,
+        deadline: Instant,
+    ) -> Result<CachedProviderMetadata, Error> {
         if *cancel.borrow() || Instant::now() >= deadline {
             return Err(worker_error());
         }
@@ -295,7 +278,7 @@ impl Discovery {
         };
         let home = self.home.clone();
         let provider = self.ollama.clone();
-        let cached = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(|_| worker_error())?
@@ -311,15 +294,6 @@ impl Discovery {
             Ok::<_, Error>(candidate)
         })
         .await
-        .map_err(|_| worker_error())??;
-        snapshot.state.lock().unwrap().providers.insert(
-            model.to_owned(),
-            ProviderSnapshot {
-                source: cached.source().to_owned(),
-                cached: Some(Arc::new(cached)),
-                failure: None,
-            },
-        );
-        Ok(())
+        .map_err(|_| worker_error())?
     }
 }

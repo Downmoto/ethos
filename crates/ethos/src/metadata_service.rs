@@ -535,6 +535,18 @@ mod tests {
                 prepared.metadata.discovery_error
             );
         }
+        let changed_connection =
+            model_provider::provider::Provider::Ollama(model_provider::provider::OllamaProvider {
+                base_url: "http://127.0.0.1:11435/v1".into(),
+                ..Default::default()
+            });
+        let other = handle
+            .client
+            .resolve(changed_connection, "missing/model".into(), None)
+            .await
+            .unwrap();
+        assert!(other.provider.is_none());
+        assert_eq!(other.discovery_error, Some(ErrorCode::Unavailable));
         assert_eq!(health.status().state, State::Degraded);
         health.begin_stop().unwrap();
         handle.cancel();
