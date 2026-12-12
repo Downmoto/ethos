@@ -98,6 +98,7 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
         startup_deadline,
         owner.config.config.ollama.clone(),
         workspace_handle.clone(),
+        health.clone(),
     );
     let mut control = Control::new(
         owner.home.control_path(),

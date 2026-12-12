@@ -6,9 +6,10 @@
 //! and the context manager in the milestone sequence.
 
 use ethos_core::{
-    Error,
+    Error, ErrorCode,
     config::Config,
     home::Home,
+    metadata::{MetadataClient, ModelMetadataSnapshot},
     provider_credentials::{self, Credential},
 };
 use ethos_domain::workspace::agent::AgentDefinition;
@@ -21,24 +22,45 @@ pub struct PreparedAgent {
     pub provider: Provider,
     pub model_name: String,
     pub credential: Option<Credential>,
+    pub metadata: ModelMetadataSnapshot,
 }
 
 /// Resolves an agent under instance ownership. This performs no durable admission
-/// or provider call. Model-specific settings and limits join this step in slice 2.
-pub fn prepare_agent(
+/// or generation call. Discovery runs through the metadata coordinator outside
+/// workspace work; failed discovery retains cached or empty metadata for budgeting.
+pub async fn prepare_agent(
     home: &Home,
     config: &Config,
     definition: AgentDefinition,
+    metadata: &MetadataClient,
 ) -> Result<PreparedAgent, Error> {
     definition.spec.validate()?;
     let (id, model_name) = definition.spec.selected_model()?;
     let model_name = model_name.to_owned();
     let provider = config.provider(id);
-    let credential = provider_credentials::for_provider(home, &provider)?;
+    let credential_home = Home {
+        path: home.path.clone(),
+        source: home.source,
+    };
+    let credential_provider = provider.clone();
+    let credential = tokio::task::spawn_blocking(move || {
+        provider_credentials::for_provider(&credential_home, &credential_provider)
+    })
+    .await
+    .map_err(|_| Error::new(ErrorCode::Unavailable, "provider credential capture failed"))??;
+    let discovery_key = if id == model_provider::provider::ProviderId::Ollama {
+        credential.clone()
+    } else {
+        None
+    };
+    let metadata = metadata
+        .resolve(provider.clone(), model_name.clone(), discovery_key)
+        .await?;
     Ok(PreparedAgent {
         definition,
         provider,
         model_name,
         credential,
+        metadata,
     })
 }

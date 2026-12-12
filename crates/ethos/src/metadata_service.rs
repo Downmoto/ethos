@@ -2,8 +2,10 @@
 
 use ethos_core::{
     Error, ErrorCode,
+    health::Health,
     home::{Home, Source},
     lifecycle::{Service, ServiceCause, ServiceSpec, StopOutcome},
+    metadata::{MetadataClient, MetadataRequest},
     metadata_cache::{self, CachedMetadata},
 };
 use model_provider::metadata::download::Download;
@@ -13,7 +15,7 @@ use std::{
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 
 mod providers;
 
@@ -31,7 +33,8 @@ struct Snapshot {
 pub struct MetadataHandle {
     state: Arc<Mutex<Snapshot>>,
     cancel: watch::Sender<bool>,
-    requests: tokio::sync::mpsc::Sender<oneshot::Sender<Result<(), Error>>>,
+    pub client: MetadataClient,
+    health: Health,
 }
 
 impl MetadataHandle {
@@ -40,12 +43,7 @@ impl MetadataHandle {
         if *self.cancel.borrow() {
             return Err(worker_error());
         }
-        let (reply, result) = oneshot::channel();
-        self.requests
-            .send(reply)
-            .await
-            .map_err(|_| worker_error())?;
-        result.await.map_err(|_| worker_error())?
+        self.client.refresh().await
     }
 
     pub fn diagnostics(&self) -> serde_json::Value {
@@ -82,6 +80,7 @@ impl MetadataHandle {
         state
             .failure
             .or(state.provider_failure)
+            .or_else(|| state.providers.values().find_map(|record| record.failure))
             .map(|code| ServiceCause {
                 service: NAME,
                 code,
@@ -97,7 +96,7 @@ pub struct MetadataService {
     runtime: tokio::runtime::Handle,
     deadline: Instant,
     snapshot: MetadataHandle,
-    requests: Option<tokio::sync::mpsc::Receiver<oneshot::Sender<Result<(), Error>>>>,
+    requests: Option<tokio::sync::mpsc::Receiver<MetadataRequest>>,
     finished: Option<mpsc::Receiver<()>>,
     started: bool,
     discovery: providers::Discovery,
@@ -109,13 +108,15 @@ impl MetadataService {
         deadline: Instant,
         ollama: model_provider::provider::OllamaProvider,
         workspaces: crate::workspace_service::WorkspaceHandle,
+        health: Health,
     ) -> (Self, MetadataHandle) {
         let (cancel, _) = watch::channel(false);
-        let (requests, receiver) = tokio::sync::mpsc::channel(1);
+        let (client, receiver) = MetadataClient::channel();
         let snapshot = MetadataHandle {
             state: Arc::new(Mutex::new(Snapshot::default())),
             cancel,
-            requests,
+            client,
+            health,
         };
         (
             Self {
@@ -140,7 +141,13 @@ impl MetadataService {
     pub fn for_test(home: PathBuf, deadline: Instant) -> (Self, MetadataHandle) {
         let (_, workspaces) =
             crate::workspace_service::WorkspaceService::new(home.join("workspaces"));
-        Self::new(home, deadline, Default::default(), workspaces)
+        Self::new(
+            home,
+            deadline,
+            Default::default(),
+            workspaces,
+            Health::new("test".into(), 1),
+        )
     }
 }
 
@@ -180,8 +187,15 @@ impl Service for MetadataService {
                     biased;
                     _ = cancel.changed() => break,
                     request = requests.recv() => {
-                        let Some(reply) = request else { break; };
+                        let Some(request) = request else { break; };
                         let deadline = Instant::now() + Duration::from_secs(15);
+                        match request {
+                        MetadataRequest::Resolve { provider, model, credential, reply } => {
+                            let result = discovery.resolve(&snapshot, provider, model, credential, cancel.clone(), deadline).await;
+                            snapshot.health.set_service_cause(NAME, snapshot.causes().first().map(|cause| cause.code));
+                            let _ = reply.send(result);
+                        },
+                        MetadataRequest::Refresh(reply) => {
                         let (catalogue, providers) = tokio::join!(
                             refresh(&path, &snapshot, cancel.clone(), deadline, download(None)),
                             discovery.refresh_saved(&snapshot, cancel.clone(), deadline),
@@ -193,7 +207,10 @@ impl Service for MetadataService {
                             (Ok(()), Err(error)) => Err(Error::new(ErrorCode::Unavailable, format!("catalogue refreshed; provider refresh failed: {}", error.message))),
                             (Err(catalogue), Err(providers)) => Err(Error::new(ErrorCode::Unavailable, format!("catalogue refresh failed: {}; provider refresh failed: {}", catalogue.message, providers.message))),
                         };
+                        snapshot.health.set_service_cause(NAME, snapshot.causes().first().map(|cause| cause.code));
                         let _ = reply.send(result);
+                        },
+                        }
                     }
                 }
             }
@@ -358,6 +375,143 @@ mod tests {
     use ethos_core::health::{Health, State};
     use std::fs;
 
+    #[cfg(feature = "test-fixtures")]
+    #[tokio::test]
+    async fn first_preparation_coalesces_discovery_and_retains_request_snapshots() {
+        use crate::workspace_service::WorkspaceService;
+        use ethos_core::metadata_cache::provider::{
+            self as provider_cache, CachedProviderMetadata,
+        };
+        use ethos_domain::workspace::{agent::AgentSpec, owner::WorkspaceOwner};
+        use model_provider::provider::OllamaMetadata;
+        let home = home();
+        let _lock = home.lock().unwrap();
+        let owner = WorkspaceOwner::create(&home.workspaces_path(), "one").unwrap();
+        let id = owner.manifest().id;
+        owner.close().unwrap();
+        let config = ethos_core::config::load(&home.config_path()).unwrap();
+        let health = Health::new("first-use".into(), 1);
+        let (mut workspaces, workspace_handle) = WorkspaceService::new(home.workspaces_path());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut service, handle) = MetadataService::new(
+            home.path.clone(),
+            deadline,
+            config.ollama.clone(),
+            workspace_handle.clone(),
+            health.clone(),
+        );
+        let (mut service, mut workspaces) = tokio::task::spawn_blocking(move || {
+            workspaces.start().unwrap();
+            service.start().unwrap();
+            (service, workspaces)
+        })
+        .await
+        .unwrap();
+        health.publish_ready(handle.causes()).unwrap();
+        let cell = workspace_handle
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .unwrap()
+            .cell
+            .unwrap();
+        let definition = cell
+            .run(|owner| {
+                owner.create_agent(AgentSpec {
+                    name: "new".into(),
+                    model: "ollama/namespace/model:tag".into(),
+                    options: Default::default(),
+                    capabilities: Vec::new(),
+                })
+            })
+            .await
+            .unwrap();
+        let (first, concurrent) = tokio::join!(
+            are::prepare_agent(&home, &config, definition.clone(), &handle.client),
+            are::prepare_agent(&home, &config, definition.clone(), &handle.client),
+        );
+        let first = first.unwrap();
+        let concurrent = concurrent.unwrap();
+        let original = first.metadata.provider.as_ref().unwrap();
+        assert_eq!(original.metadata().observed_context_tokens, Some(4096));
+        assert!(Arc::ptr_eq(
+            original,
+            concurrent.metadata.provider.as_ref().unwrap()
+        ));
+        handle.refresh().await.unwrap();
+        let later = are::prepare_agent(&home, &config, definition, &handle.client)
+            .await
+            .unwrap();
+        assert_eq!(
+            later
+                .metadata
+                .provider
+                .unwrap()
+                .metadata()
+                .observed_context_tokens,
+            Some(2048)
+        );
+        assert_eq!(original.metadata().observed_context_tokens, Some(4096));
+
+        let cached = CachedProviderMetadata::new(
+            &config.ollama,
+            OllamaMetadata {
+                model: "missing/model".into(),
+                native_context_tokens: Some(65536),
+                configured_context_tokens: None,
+                observed_context_tokens: Some(512),
+                capabilities: None,
+            },
+            100,
+        )
+        .unwrap();
+        provider_cache::save(&home, &cached).unwrap();
+        for model in ["missing/model", "missing/empty"] {
+            let name = model.to_owned();
+            let definition = cell
+                .run(move |owner| {
+                    owner.create_agent(AgentSpec {
+                        name: "unknown".into(),
+                        model: format!("ollama/{name}"),
+                        options: Default::default(),
+                        capabilities: Vec::new(),
+                    })
+                })
+                .await
+                .unwrap();
+            let prepared = are::prepare_agent(&home, &config, definition.clone(), &handle.client)
+                .await
+                .unwrap();
+            assert_eq!(
+                prepared.metadata.discovery_error,
+                Some(ErrorCode::Unavailable)
+            );
+            assert_eq!(
+                prepared.metadata.provider.is_some(),
+                model == "missing/model"
+            );
+            let repeated = are::prepare_agent(&home, &config, definition, &handle.client)
+                .await
+                .unwrap();
+            assert_eq!(
+                repeated.metadata.discovery_error,
+                prepared.metadata.discovery_error
+            );
+        }
+        assert_eq!(health.status().state, State::Degraded);
+        health.begin_stop().unwrap();
+        handle.cancel();
+        tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            assert_eq!(service.stop(deadline).unwrap(), StopOutcome::Completed);
+            assert_eq!(workspaces.stop(deadline).unwrap(), StopOutcome::Completed);
+        })
+        .await
+        .unwrap();
+        fs::remove_dir_all(home.path).unwrap();
+    }
+
     #[tokio::test]
     async fn status_bounds_details_without_changing_exact_model_keys() {
         let home = home();
@@ -366,6 +520,7 @@ mod tests {
             handle.state.lock().unwrap().providers.insert(
                 format!("{index:03}{}", "x".repeat(50000)),
                 providers::ProviderSnapshot {
+                    source: "http://127.0.0.1:11434/v1".into(),
                     cached: None,
                     failure: Some(ErrorCode::Unavailable),
                 },

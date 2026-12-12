@@ -15,6 +15,7 @@ pub const MAX_BYTES: usize = 16 * 1024;
 
 /// An admitted turn retains its own credential snapshot across rotation/removal.
 /// Deliberately omits Debug to prevent accidental logging.
+#[derive(Clone)]
 pub struct Credential(Vec<u8>);
 
 impl Credential {

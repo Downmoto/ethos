@@ -9,6 +9,10 @@ license.workspace = true
 ethos-core = { path = "../ethos-core" }
 ethos-domain = { path = "../ethos-domain" }
 model_provider = { path = "../model_provider" }
+tokio = { version = "1.47", default-features = false, features = ["rt"] }
+
+[dev-dependencies]
+tokio = { version = "1.47", default-features = false, features = ["rt", "macros"] }
 
 [lints]
 workspace = true

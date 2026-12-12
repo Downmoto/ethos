@@ -24,6 +24,7 @@ dependencies = [
  "ethos-core",
  "ethos-domain",
  "model_provider",
+ "tokio",
 ]
 
 [[package]]
@@ -311,6 +312,7 @@ dependencies = [
 name = "ethos"
 version = "0.1.0"
 dependencies = [
+ "are",
  "axum",
  "base64",
  "clap",
@@ -336,6 +338,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tokio",
  "toml",
  "uuid",
 ]

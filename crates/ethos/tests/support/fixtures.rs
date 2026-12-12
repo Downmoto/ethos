@@ -23,6 +23,12 @@ pub async fn ollama_discovery(
     }
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     let call = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    if model.starts_with("missing/") {
+        return Err(model_provider::Error::new(
+            model_provider::ErrorCode::MetadataUnavailable,
+            "missing model fixture",
+        ));
+    }
     if let Ok(path) = std::env::var("ETHOS_TEST_OLLAMA_REQUESTS") {
         use std::io::Write;
         writeln!(
@@ -55,7 +61,7 @@ pub async fn ollama_discovery(
         model: model.into(),
         native_context_tokens: Some(131072),
         configured_context_tokens: Some(8192),
-        observed_context_tokens: Some(if call > 2 { 2048 } else { 4096 }),
+        observed_context_tokens: Some(if call > 1 { 2048 } else { 4096 }),
         capabilities: Some(vec!["completion".into()]),
     })
 }
