@@ -13,9 +13,10 @@ pub async fn ollama_discovery(
     provider: &model_provider::provider::OllamaProvider,
     model: &str,
     credential: Option<&[u8]>,
+    deadline: Instant,
 ) -> Result<model_provider::metadata::ProviderMetadata, model_provider::Error> {
     if std::env::var("ETHOS_TEST_OLLAMA").as_deref() == Ok("real") {
-        return provider.discover(model, credential).await;
+        return provider.discover_until(model, credential, deadline).await;
     }
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     let call = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -50,7 +51,13 @@ pub async fn ollama_discovery(
                 "Ollama offline fixture",
             ));
         }
-        Ok("slow") => return std::future::pending().await,
+        Ok("slow") => {
+            tokio::time::sleep_until(deadline.into()).await;
+            return Err(model_provider::Error::new(
+                model_provider::ErrorCode::MetadataUnavailable,
+                "Ollama discovery timed out",
+            ));
+        }
         _ => (),
     }
     Ok(model_provider::metadata::ProviderMetadata {
@@ -127,6 +134,18 @@ pub async fn metadata_download(
 }
 
 pub fn before_metadata_save() {
+    if std::env::var("ETHOS_TEST_METADATA").as_deref() == Ok("startup-save-block")
+        && METADATA_DOWNLOADS.load(Ordering::Relaxed) == 1
+    {
+        let signal =
+            std::path::PathBuf::from(std::env::var_os("ETHOS_TEST_METADATA_SIGNAL").unwrap());
+        std::fs::write(&signal, b"entered").unwrap();
+        let release = signal.with_extension("release");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !release.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     if std::env::var("ETHOS_TEST_METADATA").as_deref() == Ok("save-block")
         && METADATA_DOWNLOADS.load(Ordering::Relaxed) > 1
     {

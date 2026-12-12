@@ -3,7 +3,7 @@
 use super::malformed;
 use crate::Error;
 
-const MAX_EVENT_BYTES: usize = 256 * 1024;
+pub(super) const MAX_EVENT_BYTES: usize = 256 * 1024;
 
 #[derive(Default)]
 pub(super) struct Decoder {

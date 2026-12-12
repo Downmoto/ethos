@@ -41,7 +41,7 @@ pub async fn prepare_agent(
     metadata: &MetadataClient,
 ) -> Result<PreparedAgent, Error> {
     definition.spec.validate()?;
-    let (id, model_name) = definition.spec.selected_model()?;
+    let (id, model_name) = definition.selected_model()?;
     let model_name = model_name.to_owned();
     let provider = config.config.provider(id);
     let credential_home = Home {

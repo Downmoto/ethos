@@ -4,7 +4,7 @@ mod client;
 
 pub use client::request;
 
-use crate::metadata_service::{self, MetadataHandle};
+use crate::metadata_service::MetadataHandle;
 use ethos_core::{
     Error, ErrorCode,
     config::{self, ResolvedConfig},
@@ -391,10 +391,6 @@ async fn reload(
     *active = candidate;
     health.increment_config_generation();
     let refreshed = control.metadata.refresh().await;
-    health.set_service_cause(
-        metadata_service::NAME,
-        refreshed.as_ref().err().map(|error| error.code),
-    );
     if let Err(error) = refreshed {
         let diagnostics = control.metadata.diagnostics();
         return Err(Error::new(

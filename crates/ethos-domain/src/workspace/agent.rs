@@ -85,6 +85,7 @@ pub struct AgentDefinition {
     pub id: AgentId,
     pub spec: AgentSpec,
     pub revision: FileRevision,
+    legacy_provider: Option<String>,
 }
 
 /// An agent file that could not be read, with an ID when its name is valid.
@@ -121,6 +122,16 @@ enum StoredModel {
 }
 
 impl AgentDefinition {
+    /// Resolve the original provider ID for a legacy file before interpreting its display string.
+    pub fn selected_model(&self) -> Result<(ethos_core::config::ProviderId, &str), Error> {
+        if let Some(provider) = &self.legacy_provider {
+            provider
+                .parse::<ethos_core::config::ProviderId>()
+                .map_err(|error| Error::new(ErrorCode::InvalidRequest, error.message))?;
+        }
+        self.spec.selected_model()
+    }
+
     fn parse(bytes: &[u8], workspace_id: WorkspaceId, expected_id: AgentId) -> Result<Self, Error> {
         let text = std::str::from_utf8(bytes)
             .map_err(|_| Error::new(ErrorCode::InvalidConfig, "agent file is not UTF-8"))?;
@@ -130,16 +141,16 @@ impl AgentDefinition {
             .id
             .parse()
             .map_err(|_| Error::new(ErrorCode::InvalidConfig, "agent file has an invalid ID"))?;
-        let (model, legacy) = match raw.model {
-            StoredModel::Name(model) => (model, false),
+        let (model, legacy_provider) = match raw.model {
+            StoredModel::Name(model) => (model, None),
             StoredModel::Legacy { provider, name } => {
-                if provider.contains('/') {
+                if provider.trim().is_empty() || name.trim().is_empty() {
                     return Err(Error::new(
                         ErrorCode::InvalidConfig,
-                        "invalid legacy provider ID",
+                        "invalid legacy agent model",
                     ));
                 }
-                (format!("{provider}/{name}"), true)
+                (format!("{provider}/{name}"), Some(provider))
             }
         };
         let spec = AgentSpec {
@@ -148,9 +159,8 @@ impl AgentDefinition {
             options: raw.options,
             capabilities: raw.capabilities,
         };
-        let validation = if legacy {
+        let validation = if legacy_provider.is_some() {
             spec.validate_fields()
-                .and_then(|()| spec.model_parts().map(|_| ()))
         } else {
             spec.validate()
         };
@@ -165,6 +175,7 @@ impl AgentDefinition {
             id,
             spec,
             revision: FileRevision::of(bytes),
+            legacy_provider,
         })
     }
 
@@ -205,6 +216,7 @@ impl AgentDefinition {
             id,
             spec,
             revision: FileRevision::of(&bytes),
+            legacy_provider: None,
         })
     }
 
@@ -225,6 +237,7 @@ impl AgentDefinition {
             id,
             spec,
             revision,
+            legacy_provider: None,
         })
     }
 
@@ -274,18 +287,6 @@ impl AgentDefinition {
 }
 
 impl AgentSpec {
-    fn model_parts(&self) -> Result<(&str, &str), Error> {
-        self.model
-            .split_once('/')
-            .filter(|(provider, name)| !provider.trim().is_empty() && !name.trim().is_empty())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::InvalidRequest,
-                    "model must be provider/model with a nonempty model name",
-                )
-            })
-    }
-
     /// Selects a built-in provider while preserving its complete opaque model name.
     pub fn selected_model(&self) -> Result<(ethos_core::config::ProviderId, &str), Error> {
         ethos_core::config::selected_model(&self.model)

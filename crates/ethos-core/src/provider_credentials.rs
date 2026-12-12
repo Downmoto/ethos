@@ -123,6 +123,12 @@ fn validate_bytes(bytes: &[u8]) -> Result<(), Error> {
             "provider credential must contain 1 through 16384 bytes",
         ));
     }
+    if !model_provider::provider::valid_bearer_token(bytes) {
+        return Err(Error::new(
+            ErrorCode::InvalidRequest,
+            "provider credential must contain only printable ASCII without whitespace",
+        ));
+    }
     Ok(())
 }
 
@@ -216,6 +222,16 @@ mod tests {
         assert!(read(&home, "primary").unwrap().is_none());
         set(&home, "primary", b"first-secret").unwrap();
         let snapshot = read(&home, "primary").unwrap().unwrap();
+        for invalid in [b"invalid key".as_slice(), b"invalid-key\n", b"invalid-\xff"] {
+            assert_eq!(
+                set(&home, "primary", invalid).unwrap_err().code,
+                ErrorCode::InvalidRequest
+            );
+            assert_eq!(
+                read(&home, "primary").unwrap().unwrap().as_bytes(),
+                b"first-secret"
+            );
+        }
         set(&home, "primary", b"second-secret").unwrap();
         assert_eq!(snapshot.as_bytes(), b"first-secret");
         assert_eq!(

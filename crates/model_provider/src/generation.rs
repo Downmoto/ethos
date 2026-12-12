@@ -68,6 +68,8 @@ pub struct Usage {
 pub enum GenerationEvent {
     Text(String),
     Refusal(String),
+    /// Provider thinking for inspection, separate from assistant text.
+    Reasoning(String),
     ToolCall(FunctionDelta),
     Finish(FinishReason),
     Usage(Usage),

@@ -88,7 +88,7 @@ fn input_ceilings_keep_their_semantics_and_match_exact_provider_and_name() {
           "unbounded":{"id":"unbounded","type":"chat","limit":{"context":0},"api":{"chat-completions":{}}}
         }},
         "ollama":{"id":"ollama","models":{
-          "namespace/model:tag":{"id":"namespace/model:tag","type":"chat","limit":{"input":2048},"api":{"chat-completions":{}},"cost":{"text":{"input":{"price":0}}}}
+          "namespace/model:tag":{"id":"namespace/model:tag","type":"chat","limit":{"input":2048},"api":{"ollama-chat":{}},"cost":{"text":{"input":{"price":0}}}}
         }}
     }"#,
     );
@@ -131,7 +131,7 @@ fn input_ceilings_keep_their_semantics_and_match_exact_provider_and_name() {
 #[test]
 fn provider_caps_remain_assumptions_and_choose_the_tighter_compatible_budget() {
     let mut snapshot = catalogue(
-        r#"{"ollama":{"id":"ollama","models":{"model":{"id":"model","type":"chat","limit":{"context":65536,"input":32768,"output":8192},"api":{"chat-completions":{}}}}}}"#,
+        r#"{"ollama":{"id":"ollama","models":{"model":{"id":"model","type":"chat","limit":{"context":65536,"input":32768,"output":8192},"api":{"ollama-chat":{}}}}}}"#,
     );
     snapshot.provider = Some(hints("model", 131072, Some(8192), Some(4096)));
     let provider = Provider::Ollama(Default::default());

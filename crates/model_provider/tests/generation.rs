@@ -100,16 +100,21 @@ const STOP: &[u8] = b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_rea
 
 #[tokio::test]
 async fn sends_the_exact_prepared_body_for_each_provider_and_preserves_function_shapes() {
-    for (openai, field, absent) in [
-        (true, "max_completion_tokens", "max_tokens"),
-        (false, "max_tokens", "max_completion_tokens"),
-    ] {
-        let (address, server) = serve(
-            "200 OK",
+    for (openai, content_type, frame, path) in [
+        (
+            true,
             "text/event-stream; charset=utf-8",
-            vec![STOP.to_vec()],
-        )
-        .await;
+            STOP,
+            "/proxy%20prefix/v1/chat/completions",
+        ),
+        (
+            false,
+            "application/x-ndjson",
+            b"{\"message\":{\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\"}\n".as_slice(),
+            "/proxy%20prefix/api/chat",
+        ),
+    ] {
+        let (address, server) = serve("200 OK", content_type, vec![frame.to_vec()]).await;
         let provider = provider(address, openai, 5);
         let mut request = request();
         request.temperature = Some(0.25);
@@ -149,7 +154,7 @@ async fn sends_the_exact_prepared_body_for_each_provider_and_preserves_function_
         );
 
         let (headers, body) = server.await.unwrap();
-        assert!(headers.starts_with("POST /proxy%20prefix/v1/chat/completions HTTP/1.1"));
+        assert!(headers.starts_with(&format!("POST {path} HTTP/1.1")));
         assert_eq!(
             headers.contains("authorization: Bearer fixture-key"),
             openai
@@ -158,15 +163,20 @@ async fn sends_the_exact_prepared_body_for_each_provider_and_preserves_function_
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["model"], request.model);
         assert_eq!(body["stream"], true);
-        assert_eq!(body["stream_options"]["include_usage"], true);
-        assert_eq!(body[field], 32);
-        assert!(body.get(absent).is_none());
-        assert_eq!(body["temperature"], 0.25);
+        let arguments = &body["messages"][2]["tool_calls"][0]["function"]["arguments"];
+        if openai {
+            assert_eq!(body["stream_options"]["include_usage"], true);
+            assert_eq!(body["max_completion_tokens"], 32);
+            assert_eq!(body["temperature"], 0.25);
+            assert_eq!(arguments, "{ \"q\": 1 }");
+        } else {
+            assert_eq!(body["truncate"], false);
+            assert_eq!(body["shift"], false);
+            assert_eq!(body["options"]["num_predict"], 32);
+            assert_eq!(body["options"]["temperature"], 0.25);
+            assert_eq!(arguments, &json!({"q": 1}));
+        }
         assert_eq!(body["messages"][0]["role"], "system");
-        assert_eq!(
-            body["messages"][2]["tool_calls"][0]["function"]["arguments"],
-            "{ \"q\": 1 }"
-        );
         assert_eq!(body["messages"][3]["tool_call_id"], "call-1");
         assert_eq!(body["tools"][0]["function"]["parameters"]["type"], "object");
     }
@@ -191,8 +201,8 @@ async fn reads_split_utf8_interleaved_functions_and_the_usage_trailer() {
         vec![body[..split].to_vec(), body[split..].to_vec()],
     )
     .await;
-    let mut stream = provider(address, false, 5)
-        .generate(&request(), None)
+    let mut stream = provider(address, true, 5)
+        .generate(&request(), Some(b"fixture-key"))
         .await
         .unwrap();
     let received = events(&mut stream).await;
@@ -250,7 +260,7 @@ async fn incomplete_or_invalid_streams_preserve_partial_output_without_completin
     ] {
         let body = [partial.as_slice(), suffix].concat();
         let (address, server) = serve("200 OK", "text/event-stream", vec![body]).await;
-        let mut stream = provider(address, false, 5).generate(&request(), None).await.unwrap();
+        let mut stream = provider(address, true, 5).generate(&request(), Some(b"fixture-key")).await.unwrap();
         assert_eq!(stream.next_event().await.unwrap(), Some(GenerationEvent::Text("partial".into())));
         if let Some(reason) = finish {
             assert_eq!(stream.next_event().await.unwrap(), Some(GenerationEvent::Finish(reason)));
@@ -285,7 +295,10 @@ async fn classifies_http_errors_without_echoing_provider_bodies() {
     ] {
         let (address, server) =
             serve(status, "application/json", vec![body.as_bytes().to_vec()]).await;
-        let Err(error) = provider(address, false, 5).generate(&request(), None).await else {
+        let Err(error) = provider(address, true, 5)
+            .generate(&request(), Some(b"fixture-key"))
+            .await
+        else {
             panic!("expected provider failure");
         };
         assert_eq!(error.code, expected);
@@ -308,8 +321,8 @@ async fn a_stalled_stream_times_out_and_dropping_a_stream_disconnects() {
             let mut byte = [0];
             assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
         });
-        let mut stream = provider(address, false, 1)
-            .generate(&request(), None)
+        let mut stream = provider(address, true, 1)
+            .generate(&request(), Some(b"fixture-key"))
             .await
             .unwrap();
         if !cancel {
@@ -345,6 +358,128 @@ async fn rejects_invalid_input_and_credentials_before_connecting() {
 }
 
 #[tokio::test]
+async fn decodes_ollama_reasoning_text_tools_and_terminal_usage() {
+    let body = concat!(
+        r#"{"message":{"thinking":"réflexion","content":""},"done":false}"#, "\n",
+        r#"{"message":{"content":"visible","tool_calls":[{"id":"a","function":{"index":0,"name":"lookup","arguments":{"q":1}}}]},"done":false}"#, "\n",
+        r#"{"message":{"content":""},"done":true,"done_reason":"stop","prompt_eval_count":8,"eval_count":3}"#, "\n",
+    ).as_bytes();
+    let split = body.iter().position(|byte| *byte == 0xa9).unwrap();
+    let (address, server) = serve(
+        "200 OK",
+        "application/x-ndjson",
+        vec![body[..split].to_vec(), body[split..].to_vec()],
+    )
+    .await;
+    let mut stream = provider(address, false, 5)
+        .generate(&request(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        events(&mut stream).await,
+        [
+            GenerationEvent::Reasoning("réflexion".into()),
+            GenerationEvent::Text("visible".into()),
+            GenerationEvent::ToolCall(model_provider::generation::FunctionDelta {
+                index: 0,
+                id: Some("a".into()),
+                name: Some("lookup".into()),
+                arguments: Some(r#"{"q":1}"#.into())
+            }),
+            GenerationEvent::Finish(FinishReason::Stop),
+            GenerationEvent::Usage(Usage {
+                input_tokens: 8,
+                output_tokens: 3,
+                cached_input_tokens: None,
+                reasoning_output_tokens: None,
+            }),
+            GenerationEvent::Done,
+        ]
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn ollama_reports_overflow_and_requires_a_complete_terminal_frame() {
+    const ERROR: &[u8] = b"{\"error\":\"input length exceeds maximum context length: private\"}\n";
+    let mut request = request();
+    request.messages.extend([
+        Message::Assistant {
+            content: Some("Earlier reply".into()),
+            tool_calls: Vec::new(),
+        },
+        Message::User("New request".into()),
+    ]);
+    let (address, server) =
+        serve("400 Bad Request", "application/json", vec![ERROR.to_vec()]).await;
+    let Err(error) = provider(address, false, 5).generate(&request, None).await else {
+        panic!("expected overflow");
+    };
+    assert_eq!(error.code, ErrorCode::ContextOverflow);
+    assert!(!error.message.contains("private"));
+    let (_, body) = server.await.unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["truncate"], false);
+    assert_eq!(body["messages"].as_array().unwrap().len(), 3);
+
+    for (suffix, expected) in [
+        (ERROR, ErrorCode::ContextOverflow),
+        (b"".as_slice(), ErrorCode::Interrupted),
+        (b"{invalid}\n".as_slice(), ErrorCode::MalformedStream),
+    ] {
+        let body = [
+            b"{\"message\":{\"content\":\"partial\"},\"done\":false}\n".as_slice(),
+            suffix,
+        ]
+        .concat();
+        let (address, server) = serve("200 OK", "application/x-ndjson", vec![body]).await;
+        let mut stream = provider(address, false, 5)
+            .generate(&request, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.next_event().await.unwrap(),
+            Some(GenerationEvent::Text("partial".into()))
+        );
+        assert_eq!(stream.next_event().await.unwrap_err().code, expected);
+        assert!(stream.next_event().await.unwrap().is_none());
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires ETHOS_TEST_OLLAMA_MODEL and ETHOS_TEST_OLLAMA_CONTEXT_TOKENS"]
+async fn live_ollama_rejects_oversized_history() {
+    let mut request = request();
+    request.model = std::env::var("ETHOS_TEST_OLLAMA_MODEL").unwrap();
+    let window: usize = std::env::var("ETHOS_TEST_OLLAMA_CONTEXT_TOKENS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=262144).contains(&window));
+    request.messages = vec![
+        Message::User(" hello world".repeat(window)),
+        Message::Assistant {
+            content: Some("Acknowledged".into()),
+            tool_calls: Vec::new(),
+        },
+        Message::User("Reply with the word hello.".into()),
+    ];
+    let provider = Provider::Ollama(Default::default());
+    let error = match provider.generate(&request, None).await {
+        Err(error) => error,
+        Ok(mut stream) => loop {
+            match stream.next_event().await {
+                Err(error) => break error,
+                Ok(Some(GenerationEvent::Done) | None) => panic!("oversized history completed"),
+                Ok(Some(_)) => (),
+            }
+        },
+    };
+    assert_eq!(error.code, ErrorCode::ContextOverflow);
+}
+
+#[tokio::test]
 #[ignore = "requires ETHOS_TEST_OPENAI_MODEL and OPENAI_API_KEY to make a live request"]
 async fn live_openai_contract() {
     let model = std::env::var("ETHOS_TEST_OPENAI_MODEL").unwrap();
@@ -372,6 +507,11 @@ async fn verify_live(provider: Provider, model: String, credential: Option<&[u8]
     let mut stream = provider.generate(&request, credential).await.unwrap();
     let received = events(&mut stream).await;
     assert_eq!(received.last(), Some(&GenerationEvent::Done));
+    assert!(
+        received
+            .iter()
+            .any(|event| matches!(event, GenerationEvent::Text(text) if !text.trim().is_empty()))
+    );
     assert!(
         received
             .iter()

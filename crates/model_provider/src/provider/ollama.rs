@@ -129,13 +129,22 @@ async fn response_bytes(request: reqwest::RequestBuilder) -> Result<Vec<u8>, Err
     Ok(bytes)
 }
 
+pub(super) fn api_endpoint(base: &url::Url, endpoint: &str) -> url::Url {
+    let mut url = base.clone();
+    let path = base.path().trim_end_matches('/');
+    let prefix = path.strip_suffix("/v1").unwrap_or(path);
+    url.set_path(&format!("{prefix}/api/{endpoint}"));
+    url
+}
+
 impl OllamaProvider {
     /// Reads metadata without loading a model or submitting generation work.
-    /// The optional /api/ps observation never replaces successful /api/show data.
-    pub async fn discover(
+    /// The optional /api/ps observation uses the time left after /api/show.
+    pub async fn discover_until(
         &self,
         model: &str,
         credential: Option<&[u8]>,
+        deadline: std::time::Instant,
     ) -> Result<ProviderMetadata, Error> {
         if model.trim().is_empty() {
             return Err(invalid());
@@ -143,21 +152,20 @@ impl OllamaProvider {
         let provider = Provider::Ollama(self.clone());
         let client = provider.http_client()?;
         let base = provider.url()?;
-        let path = base.path().trim_end_matches('/');
-        let prefix = path.strip_suffix("/v1").unwrap_or(path);
         let credential = credential
             .map(|bytes| {
-                std::str::from_utf8(bytes).map_err(|_| {
-                    Error::new(
+                if super::valid_bearer_token(bytes) {
+                    Ok(std::str::from_utf8(bytes).expect("validated ASCII"))
+                } else {
+                    Err(Error::new(
                         ErrorCode::InvalidConfig,
-                        "invalid Ollama credential encoding",
-                    )
-                })
+                        "invalid Ollama credential",
+                    ))
+                }
             })
             .transpose()?;
         let request = |endpoint: &str, show: bool| -> Result<reqwest::RequestBuilder, Error> {
-            let mut url = base.clone();
-            url.set_path(&format!("{prefix}/api/{endpoint}"));
+            let url = api_endpoint(&base, endpoint);
             provider.validate_origin(&url)?;
             let request = if show {
                 client
@@ -166,8 +174,13 @@ impl OllamaProvider {
             } else {
                 client.get(url)
             };
-            let request =
-                request.timeout(Duration::from_secs(u64::from(self.timeout_seconds.min(5))));
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(unavailable());
+            }
+            let request = request.timeout(
+                remaining.min(Duration::from_secs(u64::from(self.timeout_seconds.min(5)))),
+            );
             Ok(if let Some(credential) = credential {
                 request.bearer_auth(credential)
             } else {
@@ -176,7 +189,9 @@ impl OllamaProvider {
         };
         let document = response_bytes(request("show", true)?).await?;
         let mut metadata = parse_show(model, &document)?;
-        if let Ok(document) = response_bytes(request("ps", false)?).await {
+        if let Ok(observation) = request("ps", false)
+            && let Ok(document) = response_bytes(observation).await
+        {
             metadata.observed_context_tokens = observed_context(model, &document).ok().flatten();
         }
         Ok(metadata)

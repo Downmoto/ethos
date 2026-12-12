@@ -1,6 +1,6 @@
-//! Translate framed Chat Completions replies into provider-neutral events.
+//! Read bounded provider streams and emit provider-neutral events.
 
-use super::{WireError, failure, malformed, sse};
+use super::{ProviderId, WireError, failure, malformed, ollama, sse};
 use crate::{
     Error, ErrorCode,
     generation::{FinishReason, FunctionDelta, GenerationEvent, Usage},
@@ -15,18 +15,26 @@ use std::collections::VecDeque;
 pub struct Generation {
     response: Option<Response>,
     chunk: std::vec::IntoIter<u8>,
-    decoder: sse::Decoder,
+    decoder: Decoder,
     pending: VecDeque<GenerationEvent>,
     finished: bool,
     usage_seen: bool,
 }
 
+enum Decoder {
+    Sse(sse::Decoder),
+    Ndjson(Vec<u8>),
+}
+
 impl Generation {
-    pub(super) fn new(response: Response) -> Self {
+    pub(super) fn new(response: Response, provider: ProviderId) -> Self {
         Self {
             response: Some(response),
             chunk: Vec::new().into_iter(),
-            decoder: sse::Decoder::default(),
+            decoder: match provider {
+                ProviderId::OpenAi => Decoder::Sse(sse::Decoder::default()),
+                ProviderId::Ollama => Decoder::Ndjson(Vec::new()),
+            },
             pending: VecDeque::new(),
             finished: false,
             usage_seen: false,
@@ -52,8 +60,22 @@ impl Generation {
                 return Ok(event);
             }
             if let Some(byte) = self.chunk.next() {
-                if let Some(frame) = self.decoder.push(byte)? {
-                    self.decode(&frame)?;
+                match &mut self.decoder {
+                    Decoder::Sse(decoder) => {
+                        if let Some(frame) = decoder.push(byte)? {
+                            self.decode_sse(&frame)?;
+                        }
+                    }
+                    Decoder::Ndjson(line) if byte == b'\n' => {
+                        ollama::decode(line, &mut self.pending)?;
+                        line.clear();
+                    }
+                    Decoder::Ndjson(line) => {
+                        if line.len() == sse::MAX_EVENT_BYTES {
+                            return Err(malformed());
+                        }
+                        line.push(byte);
+                    }
                 }
                 continue;
             }
@@ -75,7 +97,7 @@ impl Generation {
         }
     }
 
-    fn decode(&mut self, frame: &[u8]) -> Result<(), Error> {
+    fn decode_sse(&mut self, frame: &[u8]) -> Result<(), Error> {
         if frame == b"[DONE]" {
             if !self.finished {
                 return Err(malformed());
@@ -108,17 +130,13 @@ impl Generation {
         {
             return Err(malformed());
         }
-        let finish = match choice.finish_reason {
-            Some(reason) => Some(match reason.as_str() {
-                "stop" => FinishReason::Stop,
-                "length" => FinishReason::Length,
-                "tool_calls" => FinishReason::ToolCalls,
-                "content_filter" => FinishReason::ContentFilter,
-                "function_call" | "" => return Err(malformed()),
-                _ => FinishReason::Other(reason),
-            }),
-            None => None,
-        };
+        let finish = choice.finish_reason.map(finish_reason).transpose()?;
+        self.pending.extend(
+            delta
+                .reasoning
+                .filter(|text| !text.is_empty())
+                .map(GenerationEvent::Reasoning),
+        );
         self.pending.extend(
             delta
                 .content
@@ -154,6 +172,17 @@ impl Generation {
     }
 }
 
+pub(super) fn finish_reason(reason: String) -> Result<FinishReason, Error> {
+    Ok(match reason.as_str() {
+        "stop" => FinishReason::Stop,
+        "length" => FinishReason::Length,
+        "tool_calls" => FinishReason::ToolCalls,
+        "content_filter" => FinishReason::ContentFilter,
+        "function_call" | "" => return Err(malformed()),
+        _ => FinishReason::Other(reason),
+    })
+}
+
 #[derive(Deserialize)]
 struct WireChunk {
     choices: Option<Vec<Choice>>,
@@ -170,6 +199,7 @@ struct Choice {
 
 #[derive(Deserialize)]
 struct Delta {
+    reasoning: Option<String>,
     content: Option<String>,
     refusal: Option<String>,
     tool_calls: Option<Vec<WireToolCall>>,

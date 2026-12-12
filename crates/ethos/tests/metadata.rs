@@ -689,3 +689,45 @@ fn startup_uses_cached_or_empty_metadata_and_cancels_http_on_shutdown() {
     assert_eq!(stopped["clean_shutdown"], true);
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn slow_initial_cache_write_allows_readiness_and_publishes_after_persistence() {
+    let home = init_home();
+    let config = home.join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        text.replace("grace_seconds = 30", "grace_seconds = 2"),
+    )
+    .unwrap();
+    let mut owner = start(&home, "startup-save-block");
+    let initial = wait_ready(&home, &mut owner);
+    let cache = home.join("cache/model-metadata/models.dev.json");
+    assert_eq!(initial["state"], "degraded");
+    assert_eq!(initial["model_metadata"]["startup_refresh_pending"], true);
+    assert!(!cache.exists());
+    let fallback = inspect(&home, "openai/fixture");
+    assert_eq!(fallback["limits"]["fallback"]["tokens"], 128000);
+    assert_eq!(
+        fallback["limits"]["catalogue_refresh_error"],
+        "deadline_expired"
+    );
+    assert!(!cache.exists());
+
+    fs::write(home.join("metadata-save-entered.release"), b"release").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let current = status(&home);
+        if current["state"] == "ready" {
+            assert_eq!(current["model_metadata"]["startup_refresh_pending"], false);
+            assert!(current["model_metadata"]["revision"].is_string());
+            assert!(cache.is_file());
+            break;
+        }
+        assert!(Instant::now() < deadline, "{current}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(invoke(&home, &["stop"]).status.success());
+    wait_exit(&mut owner);
+    fs::remove_dir_all(home).unwrap();
+}
