@@ -4,7 +4,6 @@ use crate::{
     api::ApiService,
     control::{self, Control},
     metadata_service::MetadataService,
-    service_catalog,
     workspace_service::WorkspaceService,
 };
 use ethos_core::{
@@ -35,7 +34,7 @@ impl Owner {
         home.validate()?;
         let lock = home.lock()?;
         #[cfg(feature = "test-fixtures")]
-        service_catalog::after_lock();
+        crate::fixtures::after_lock();
         let config = config::load_with_sources(&home.config_path())?;
         let prior = state::begin_run(&home.state_path())?;
         Ok(Self {
@@ -110,12 +109,15 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
         credential,
         workspace_handle.clone(),
     );
-    let services = Arc::new(Mutex::new(Registry::new(service_catalog::registered(
-        control.clone(),
-        metadata,
-        workspace,
-        api,
-    )?)?));
+    let services: Vec<Box<dyn Service>> = vec![
+        Box::new(control.clone()),
+        Box::new(metadata),
+        Box::new(workspace),
+        Box::new(api),
+    ];
+    #[cfg(feature = "test-fixtures")]
+    let services = crate::fixtures::with_faults(services)?;
+    let services = Arc::new(Mutex::new(Registry::new(services)?));
     let startup_services = Arc::clone(&services);
     let interrupted = !owner.prior.clean_shutdown;
     let mut startup = tokio::task::spawn_blocking(move || {
@@ -254,7 +256,7 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
         ))
     } else {
         #[cfg(feature = "test-fixtures")]
-        service_catalog::before_clean_commit();
+        crate::fixtures::before_clean_commit();
         state::finish_run(&owner.home.state_path(), deadline)
     };
     health.finish_stop(result.is_ok())?;

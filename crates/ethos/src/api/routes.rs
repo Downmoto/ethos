@@ -75,6 +75,12 @@ struct ApiFailure {
     code: &'static str,
 }
 
+impl ApiFailure {
+    const fn new(status: StatusCode, code: &'static str) -> Self {
+        Self { status, code }
+    }
+}
+
 impl IntoResponse for ApiFailure {
     fn into_response(self) -> Response {
         api_error(self.status, self.code)
@@ -134,7 +140,7 @@ async fn health_route(State(state): State<ApiState>) -> Json<serde_json::Value> 
     Json(json!({"api_version": 1, "status": state.health.status()}))
 }
 
-fn file_response(body: serde_json::Value, revision: FileRevision) -> Response {
+fn revision_response(body: serde_json::Value, revision: impl std::fmt::Display) -> Response {
     let mut response = Json(body).into_response();
     response.headers_mut().insert(
         ETAG,
@@ -194,15 +200,15 @@ fn admit(health: &Health) -> Result<Admission, ApiFailure> {
     }
 }
 
-fn agent_error(error: Error) -> Response {
+fn agent_error(error: Error) -> ApiFailure {
     domain_error(error, "agent_unavailable")
 }
 
-fn session_error(error: Error) -> Response {
+fn session_error(error: Error) -> ApiFailure {
     domain_error(error, "session_unavailable")
 }
 
-fn project_error(error: Error) -> Response {
+fn project_error(error: Error) -> ApiFailure {
     domain_error(error, "project_unavailable")
 }
 
@@ -220,28 +226,23 @@ fn json_error(error: JsonRejection) -> ApiFailure {
     }
 }
 
-fn workspace_error(error: Error) -> Response {
+fn workspace_error(error: Error) -> ApiFailure {
     domain_error(error, "workspace_isolated")
 }
 
-fn domain_error(error: Error, damaged_code: &'static str) -> Response {
-    match error.code {
-        ErrorCode::NotFound => api_error(StatusCode::NOT_FOUND, "not_found"),
-        ErrorCode::InvalidRequest => api_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request"),
-        ErrorCode::ContextOverflow => {
-            api_error(StatusCode::UNPROCESSABLE_ENTITY, "context_overflow")
-        }
-        ErrorCode::StaleRevision => api_error(StatusCode::PRECONDITION_FAILED, "stale_revision"),
-        ErrorCode::InvalidConfig => api_error(StatusCode::SERVICE_UNAVAILABLE, damaged_code),
-        ErrorCode::DependencyUnavailable => {
-            api_error(StatusCode::SERVICE_UNAVAILABLE, "workspace_isolated")
-        }
-        ErrorCode::WorkspaceOverloaded => {
-            api_error(StatusCode::SERVICE_UNAVAILABLE, "workspace_overloaded")
-        }
-        ErrorCode::Unavailable => api_error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-        _ => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
-    }
+fn domain_error(error: Error, damaged_code: &'static str) -> ApiFailure {
+    let (status, code) = match error.code {
+        ErrorCode::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+        ErrorCode::InvalidRequest => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_request"),
+        ErrorCode::ContextOverflow => (StatusCode::UNPROCESSABLE_ENTITY, "context_overflow"),
+        ErrorCode::StaleRevision => (StatusCode::PRECONDITION_FAILED, "stale_revision"),
+        ErrorCode::InvalidConfig => (StatusCode::SERVICE_UNAVAILABLE, damaged_code),
+        ErrorCode::DependencyUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "workspace_isolated"),
+        ErrorCode::WorkspaceOverloaded => (StatusCode::SERVICE_UNAVAILABLE, "workspace_overloaded"),
+        ErrorCode::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    };
+    ApiFailure::new(status, code)
 }
 
 async fn authenticate(

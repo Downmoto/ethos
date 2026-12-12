@@ -1,19 +1,17 @@
 //! Dedicated, credential-free transport for the full upstream document.
 
-use super::{MAX_DOCUMENT_BYTES, Metadata};
+use super::MAX_DOCUMENT_BYTES;
 use crate::{Error, ErrorCode};
 use reqwest::{Client, StatusCode, header};
 use std::time::Duration;
 
-pub const SOURCE: &str =
-    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
+pub const SOURCE: &str = "https://models.dev/experimental/v2.0/api.json";
 pub const MAX_ETAG_BYTES: usize = 1024;
 
 pub enum Download {
     NotModified,
     Updated {
         document: Vec<u8>,
-        metadata: Metadata,
         etag: Option<String>,
     },
 }
@@ -46,7 +44,8 @@ impl MetadataClient {
     }
 
     /// Supply the validated cache's ETag at startup; None forces a fresh GET.
-    /// Callers publish only after persisting an Updated result successfully.
+    /// An updated result contains bounded raw bytes. Validate the document and
+    /// persist it before publishing an active snapshot.
     pub async fn fetch(&self, etag: Option<&str>) -> Result<Download, Error> {
         let mut request = self.http.get(&self.source);
         if let Some(etag) = etag {
@@ -84,12 +83,7 @@ impl MetadataClient {
             }
             document.extend_from_slice(&chunk);
         }
-        let metadata = Metadata::parse(&document)?;
-        Ok(Download::Updated {
-            document,
-            metadata,
-            etag,
-        })
+        Ok(Download::Updated { document, etag })
     }
 }
 
@@ -121,8 +115,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn downloads_validates_and_retains_raw_bytes_and_validator() {
-        let body = include_bytes!("../../tests/fixtures/litellm-sample.json");
+    async fn downloads_and_retains_raw_bytes_and_validator() {
+        let body = include_bytes!("../../tests/fixtures/models-dev-sample.json");
         for validator in [Some("W/\"revision-2\""), None] {
             let header = validator
                 .map(|value| format!("ETag: {value}\r\n"))
@@ -134,16 +128,12 @@ mod tests {
             .into_bytes();
             response.extend_from_slice(body);
             let (client, serving) = server(response).await;
-            let Download::Updated {
-                document,
-                metadata,
-                etag,
-            } = client.fetch(Some("\"revision-1\"")).await.unwrap()
+            let Download::Updated { document, etag } =
+                client.fetch(Some("\"revision-1\"")).await.unwrap()
             else {
                 panic!("expected new metadata");
             };
             assert_eq!(document, body);
-            assert_eq!(metadata.models.len(), 3);
             assert_eq!(etag.as_deref(), validator);
             let request = serving.await.unwrap();
             assert!(request.contains("if-none-match: \"revision-1\"\r\n"));
@@ -170,11 +160,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_redirects_remote_errors_invalid_data_and_oversized_responses() {
+    async fn rejects_redirects_remote_errors_and_oversized_responses() {
         for response in [
             "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/secret\r\nContent-Length: 0\r\n\r\n".to_owned(),
             "HTTP/1.1 503 Unavailable\r\nContent-Length: 6\r\n\r\nsecret".to_owned(),
-            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_owned(),
             format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", MAX_DOCUMENT_BYTES + 1),
             format!("HTTP/1.1 200 OK\r\nETag: {}\r\nContent-Length: 0\r\n\r\n", "x".repeat(MAX_ETAG_BYTES + 1)),
         ] {

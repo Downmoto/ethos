@@ -2,8 +2,8 @@
 
 use ethos_core::{Error, ErrorCode, config::ValueSource, metadata::ModelMetadataSnapshot};
 use model_provider::{
-    metadata::ModelMetadata,
-    provider::{OllamaMetadata, Provider, ProviderId},
+    metadata::{ModelMetadata, ProviderMetadata},
+    provider::Provider,
 };
 use serde::Serialize;
 
@@ -11,14 +11,15 @@ use serde::Serialize;
 #[serde(rename_all = "snake_case")]
 pub enum WindowSource {
     Fallback,
-    OllamaNativeCeiling,
-    OllamaConfiguredHint,
-    OllamaLoadedObservation,
+    Catalogue,
+    ProviderNativeCeiling,
+    ProviderConfiguredHint,
+    ProviderObservation,
 }
 
-/// A conservative budgeting assumption, without a guaranteed server window.
+/// The total window used for budgeting, with its source.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct AssumedWindow {
+pub struct ContextWindow {
     pub tokens: u64,
     pub source: WindowSource,
 }
@@ -34,21 +35,21 @@ pub struct FallbackContext {
 pub enum Diagnostic {
     CatalogueEndpointMismatch,
     ProviderMetadataIgnored,
-    InputCeilingAboveAssumedWindow,
-    OutputCeilingAboveAssumedWindow,
-    LoadedContextDiffersFromConfigured,
-    DeprecationNotice { date: String },
+    InputCeilingAboveContextWindow,
+    OutputCeilingAboveContextWindow,
+    ObservedContextDiffersFromConfigured,
+    DeprecationNotice,
 }
 
 /// Selected metadata remains immutable when configuration or discovery changes.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ModelLimits {
-    pub assumed_context_window: Option<AssumedWindow>,
+    pub context_window: Option<ContextWindow>,
     pub input_ceiling_tokens: Option<u64>,
     pub output_ceiling_tokens: Option<u64>,
     pub fallback: Option<FallbackContext>,
-    pub provider_hints: Option<OllamaMetadata>,
-    /// Eligible fields and qualified prices for this exact identity and endpoint.
+    pub provider_hints: Option<ProviderMetadata>,
+    /// Eligible fields and qualified prices for this exact identity and protocol.
     /// Missing prices remain unknown; cost selection follows in the usage ledger.
     pub catalogue_entry: Option<ModelMetadata>,
     pub catalogue_revision: Option<String>,
@@ -84,35 +85,37 @@ pub fn resolve(
     let entry = metadata
         .catalogue
         .as_ref()
-        .and_then(|cache| cache.metadata().find(provider.id(), model));
-    if let Some(date) = entry.and_then(|entry| entry.deprecation_date.as_ref()) {
-        diagnostics.push(Diagnostic::DeprecationNotice { date: date.clone() });
+        .and_then(|cache| cache.metadata().find(provider.id().as_str(), model));
+    if entry.and_then(|entry| entry.status.as_deref()) == Some("deprecated") {
+        diagnostics.push(Diagnostic::DeprecationNotice);
     }
     let catalogue_entry = entry
         .filter(|entry| {
-            let compatible = entry.supported_endpoints.as_ref().is_none_or(|endpoints| {
-                endpoints
-                    .iter()
-                    .any(|endpoint| endpoint == "/v1/chat/completions")
-            });
+            let compatible = entry
+                .protocols
+                .iter()
+                .any(|protocol| protocol == "chat-completions");
             if !compatible {
                 diagnostics.push(Diagnostic::CatalogueEndpointMismatch);
             }
             compatible
         })
         .cloned();
+    let catalogue_window = catalogue_entry
+        .as_ref()
+        .and_then(|entry| entry.limits.context);
     let input_ceiling_tokens = catalogue_entry
         .as_ref()
-        .and_then(|entry| entry.max_input_tokens);
+        .and_then(|entry| entry.limits.input);
     let output_ceiling_tokens = catalogue_entry
         .as_ref()
-        .and_then(|entry| entry.max_output_tokens);
+        .and_then(|entry| entry.limits.output);
     let source = provider
         .url()
         .map_err(|error| Error::new(ErrorCode::InvalidConfig, error.message))?;
     let record = metadata.provider.as_ref().filter(|record| {
         let hints = record.metadata();
-        let valid = provider.id() == ProviderId::Ollama
+        let valid = record.provider_id() == provider.id()
             && hints.model == model
             && record.source() == source.as_str()
             && ![
@@ -127,33 +130,41 @@ pub fn resolve(
         valid
     });
     let provider_hints = record.map(|record| record.metadata().clone());
-    let fallback = input_ceiling_tokens.is_none().then_some(FallbackContext {
-        tokens: fallback_tokens,
-        source: fallback_source,
-    });
-    let mut window = fallback.as_ref().map(|fallback| AssumedWindow {
-        tokens: fallback.tokens,
-        source: WindowSource::Fallback,
-    });
+    let fallback =
+        (catalogue_window.is_none() && input_ceiling_tokens.is_none()).then_some(FallbackContext {
+            tokens: fallback_tokens,
+            source: fallback_source,
+        });
+    let mut window = catalogue_window
+        .map(|tokens| ContextWindow {
+            tokens,
+            source: WindowSource::Catalogue,
+        })
+        .or_else(|| {
+            fallback.as_ref().map(|fallback| ContextWindow {
+                tokens: fallback.tokens,
+                source: WindowSource::Fallback,
+            })
+        });
     if let Some(hints) = &provider_hints {
         for (tokens, source) in [
             (
                 hints.native_context_tokens,
-                WindowSource::OllamaNativeCeiling,
+                WindowSource::ProviderNativeCeiling,
             ),
             (
                 hints.configured_context_tokens,
-                WindowSource::OllamaConfiguredHint,
+                WindowSource::ProviderConfiguredHint,
             ),
             (
                 hints.observed_context_tokens,
-                WindowSource::OllamaLoadedObservation,
+                WindowSource::ProviderObservation,
             ),
         ] {
             if let Some(tokens) = tokens
                 && window.as_ref().is_none_or(|window| tokens < window.tokens)
             {
-                window = Some(AssumedWindow { tokens, source });
+                window = Some(ContextWindow { tokens, source });
             }
         }
         if let (Some(configured), Some(observed)) = (
@@ -161,19 +172,19 @@ pub fn resolve(
             hints.observed_context_tokens,
         ) && configured != observed
         {
-            diagnostics.push(Diagnostic::LoadedContextDiffersFromConfigured);
+            diagnostics.push(Diagnostic::ObservedContextDiffersFromConfigured);
         }
     }
     if let Some(window) = &window {
         if input_ceiling_tokens.is_some_and(|ceiling| ceiling > window.tokens) {
-            diagnostics.push(Diagnostic::InputCeilingAboveAssumedWindow);
+            diagnostics.push(Diagnostic::InputCeilingAboveContextWindow);
         }
         if output_ceiling_tokens.is_some_and(|ceiling| ceiling > window.tokens) {
-            diagnostics.push(Diagnostic::OutputCeilingAboveAssumedWindow);
+            diagnostics.push(Diagnostic::OutputCeilingAboveContextWindow);
         }
     }
     Ok(ModelLimits {
-        assumed_context_window: window,
+        context_window: window,
         input_ceiling_tokens,
         output_ceiling_tokens,
         fallback,

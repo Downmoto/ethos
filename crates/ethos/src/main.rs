@@ -9,12 +9,7 @@ mod daemon;
 mod fixtures;
 mod metadata_service;
 mod model_inspection;
-mod production_services;
 mod workspace_service;
-#[cfg(feature = "test-fixtures")]
-use fixtures as service_catalog;
-#[cfg(not(feature = "test-fixtures"))]
-use production_services as service_catalog;
 
 use clap::Parser;
 use ethos_core::{ErrorCode, config::LogLevel, token::ApiToken};
@@ -91,6 +86,19 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
             command: cli::ModelCommand::Inspect { model },
         } => {
             let report = model_inspection::inspect(&home, &model).await?;
+            if report
+                .get("catalogue_fetched_at")
+                .is_some_and(serde_json::Value::is_null)
+            {
+                let action = if report["state"] == "stopped" {
+                    "Start Ethos with `ethos run` to fetch it."
+                } else {
+                    "Run `ethos reload` to retry the fetch."
+                };
+                eprintln!(
+                    "No usable Models.dev catalogue is available for this instance. {action}"
+                );
+            }
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
             Ok(())
         }

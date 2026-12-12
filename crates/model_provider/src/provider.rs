@@ -6,7 +6,6 @@ use std::net::IpAddr;
 use url::Url;
 
 mod ollama;
-pub use ollama::OllamaMetadata;
 
 /// The provider implementations available in this build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -157,51 +156,53 @@ impl Provider {
 
     /// Returns the validated base URL; adapters must enforce its origin on redirects.
     pub fn url(&self) -> Result<Url, Error> {
-        if self
-            .connection()
-            .0
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b == b'\\')
-        {
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
-                "invalid provider base URL",
-            ));
-        }
-        let url = Url::parse(self.connection().0)
-            .map_err(|_| Error::new(ErrorCode::InvalidConfig, "invalid provider base URL"))?;
-        if !matches!(url.scheme(), "http" | "https")
-            || url.host_str().is_none()
-            || self
-                .connection()
-                .0
-                .split('/')
-                .nth(2)
-                .is_some_and(|authority| authority.contains('@'))
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || url.port() == Some(0)
-        {
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
-                "provider URL must be an HTTP origin and path without credentials, query, or fragment",
-            ));
-        }
-        let loopback = match url.host() {
-            Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip).is_loopback(),
-            Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip).is_loopback(),
-            _ => false,
-        };
-        if url.scheme() == "http" && !loopback && !self.connection().2 {
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
-                "cleartext non-loopback provider requires trusted_local_transport",
-            ));
-        }
-        Ok(url)
+        let (base_url, _, trusted_local_transport) = self.connection();
+        validate_base_url(base_url, trusted_local_transport)
     }
+}
+
+/// Validates the shape and transport policy of a provider base URL.
+pub fn validate_base_url(base_url: &str, trusted_local_transport: bool) -> Result<Url, Error> {
+    if base_url
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b == b'\\')
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidConfig,
+            "invalid provider base URL",
+        ));
+    }
+    let url = Url::parse(base_url)
+        .map_err(|_| Error::new(ErrorCode::InvalidConfig, "invalid provider base URL"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || base_url
+            .split('/')
+            .nth(2)
+            .is_some_and(|authority| authority.contains('@'))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.port() == Some(0)
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidConfig,
+            "provider URL must be an HTTP origin and path without credentials, query, or fragment",
+        ));
+    }
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip).is_loopback(),
+        Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip).is_loopback(),
+        _ => false,
+    };
+    if url.scheme() == "http" && !loopback && !trusted_local_transport {
+        return Err(Error::new(
+            ErrorCode::InvalidConfig,
+            "cleartext non-loopback provider requires trusted_local_transport",
+        ));
+    }
+    Ok(url)
 }
 
 #[cfg(test)]

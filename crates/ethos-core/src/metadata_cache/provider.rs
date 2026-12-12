@@ -1,9 +1,12 @@
 //! Automatic discovery records keyed by built-in provider and exact model name.
-//! Provider metadata remains independent of the downloaded LiteLLM document.
+//! Provider metadata remains independent of the downloaded Models.dev catalogue.
 
 use super::{read_cache, revision, write_cache};
 use crate::{Error, ErrorCode, home::Home};
-use model_provider::provider::{OllamaMetadata, OllamaProvider, Provider, ProviderId};
+use model_provider::{
+    metadata::ProviderMetadata,
+    provider::{Provider, ProviderId, validate_base_url},
+};
 use serde::{Deserialize, Serialize};
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -18,7 +21,7 @@ pub struct CachedProviderMetadata {
     source: String,
     fetched_at: u64,
     revision: String,
-    metadata: OllamaMetadata,
+    metadata: ProviderMetadata,
 }
 
 fn invalid() -> Error {
@@ -36,16 +39,15 @@ fn filename(provider_id: ProviderId, model: &str) -> String {
 
 impl CachedProviderMetadata {
     pub fn new(
-        provider: &OllamaProvider,
-        metadata: OllamaMetadata,
+        provider: &Provider,
+        metadata: ProviderMetadata,
         fetched_at: u64,
     ) -> Result<Self, Error> {
-        let selected = Provider::Ollama(provider.clone());
-        selected.validate().map_err(|_| invalid())?;
-        let source = selected.url().map_err(|_| invalid())?.to_string();
+        provider.validate().map_err(|_| invalid())?;
+        let source = provider.url().map_err(|_| invalid())?.to_string();
         let mut cached = Self {
             version: 1,
-            provider_id: ProviderId::Ollama,
+            provider_id: provider.id(),
             source,
             fetched_at,
             revision: String::new(),
@@ -67,7 +69,6 @@ impl CachedProviderMetadata {
 
     fn validate(&self) -> Result<(), Error> {
         if self.version != 1
-            || self.provider_id != ProviderId::Ollama
             || self.metadata.model.trim().is_empty()
             || [
                 self.metadata.native_context_tokens,
@@ -81,19 +82,21 @@ impl CachedProviderMetadata {
         }
         // The cache accepts the same safe URL shape as provider connections.
         // Cleartext transport policy is checked against current config on lookup.
-        let connection = Provider::Ollama(OllamaProvider {
-            base_url: self.source.clone(),
-            trusted_local_transport: true,
-            ..Default::default()
-        });
-        if connection.url().map_err(|_| invalid())?.as_str() != self.source {
+        if validate_base_url(&self.source, true)
+            .map_err(|_| invalid())?
+            .as_str()
+            != self.source
+        {
             return Err(invalid());
         }
         Ok(())
     }
 
-    pub fn metadata(&self) -> &OllamaMetadata {
+    pub fn metadata(&self) -> &ProviderMetadata {
         &self.metadata
+    }
+    pub fn provider_id(&self) -> ProviderId {
+        self.provider_id
     }
     pub fn source(&self) -> &str {
         &self.source
@@ -114,9 +117,6 @@ pub fn load(
     model: &str,
 ) -> Result<Option<CachedProviderMetadata>, Error> {
     provider.validate().map_err(|_| invalid())?;
-    if provider.id() != ProviderId::Ollama {
-        return Ok(None);
-    }
     let Some(bytes) = read_cache(home, &filename(provider.id(), model), MAX_BYTES)? else {
         return Ok(None);
     };
@@ -145,6 +145,7 @@ pub fn save(home: &Home, cache: &CachedProviderMetadata) -> Result<(), Error> {
 mod tests {
     use super::*;
     use crate::home::Source;
+    use model_provider::provider::OllamaProvider;
     use std::{
         fs,
         os::unix::fs::{PermissionsExt, symlink},
@@ -160,8 +161,8 @@ mod tests {
         home
     }
 
-    fn metadata(model: &str, context: u64) -> OllamaMetadata {
-        OllamaMetadata {
+    fn metadata(model: &str, context: u64) -> ProviderMetadata {
+        ProviderMetadata {
             model: model.into(),
             native_context_tokens: Some(131072),
             configured_context_tokens: Some(8192),
@@ -180,13 +181,19 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let first =
-            CachedProviderMetadata::new(&provider, metadata("namespace/model:tag", 4096), 100)
-                .unwrap();
+        let first = CachedProviderMetadata::new(
+            &Provider::Ollama(provider.clone()),
+            metadata("namespace/model:tag", 4096),
+            100,
+        )
+        .unwrap();
         save(&home, &first).unwrap();
-        let second =
-            CachedProviderMetadata::new(&provider, metadata("namespace/model:tag", 2048), 200)
-                .unwrap();
+        let second = CachedProviderMetadata::new(
+            &Provider::Ollama(provider.clone()),
+            metadata("namespace/model:tag", 2048),
+            200,
+        )
+        .unwrap();
         save(&home, &second).unwrap();
         let loaded = load(&home, &selected, "namespace/model:tag")
             .unwrap()
@@ -197,9 +204,12 @@ mod tests {
         assert_eq!(first.metadata().observed_context_tokens, Some(4096));
         assert_eq!(loaded.source(), "http://127.0.0.1:11434/v1");
         assert_eq!(loaded.fetched_at(), 200);
-        let unchanged =
-            CachedProviderMetadata::new(&provider, metadata("namespace/model:tag", 2048), 300)
-                .unwrap();
+        let unchanged = CachedProviderMetadata::new(
+            &Provider::Ollama(provider.clone()),
+            metadata("namespace/model:tag", 2048),
+            300,
+        )
+        .unwrap();
         assert_eq!(unchanged.revision(), second.revision());
         assert!(load(&home, &selected, "namespace/model").unwrap().is_none());
         assert!(
@@ -220,7 +230,12 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(!home.path.join("cache/model-metadata/litellm.json").exists());
+        assert!(
+            !home
+                .path
+                .join("cache/model-metadata/models.dev.json")
+                .exists()
+        );
         let path = home
             .path
             .join("cache/model-metadata")
@@ -237,9 +252,12 @@ mod tests {
         let home = home();
         let provider = OllamaProvider::default();
         let selected = Provider::Ollama(provider.clone());
-        let cache =
-            CachedProviderMetadata::new(&provider, metadata("../namespace/model:tag", 4096), 100)
-                .unwrap();
+        let cache = CachedProviderMetadata::new(
+            &Provider::Ollama(provider.clone()),
+            metadata("../namespace/model:tag", 4096),
+            100,
+        )
+        .unwrap();
         save(&home, &cache).unwrap();
         let path = home
             .path

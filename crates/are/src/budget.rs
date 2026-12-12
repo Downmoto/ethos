@@ -56,24 +56,23 @@ pub fn resolve<'a>(
 ) -> Result<RequestBudget, Error> {
     validate_options(limits, options)?;
     let required_input_estimate = estimate(required_messages)?;
-    let ceiling = match (
-        limits
-            .assumed_context_window
-            .as_ref()
-            .map(|window| window.tokens),
-        limits.input_ceiling_tokens,
-    ) {
-        (Some(window), Some(input)) => window.min(input),
-        (Some(ceiling), None) | (None, Some(ceiling)) => ceiling,
-        (None, None) => {
-            return Err(Error::new(
+    let total_window = limits.context_window.as_ref().map(|window| window.tokens);
+    let ceiling = total_window
+        .or(limits.input_ceiling_tokens)
+        .ok_or_else(|| {
+            Error::new(
                 ErrorCode::InvalidConfig,
                 "model budget requires a resolved context or input bound",
-            ));
-        }
-    };
-    // Current total windows are assumptions. Also reserve output against a lone
-    // input ceiling as an extra conservative margin without calling it a window.
+            )
+        })?;
+    // A lone input ceiling also reserves output as a conservative margin.
+    // With a total window, the input ceiling applies only to input.
+    if limits
+        .input_ceiling_tokens
+        .is_some_and(|input| required_input_estimate > input)
+    {
+        return Err(overflow());
+    }
     let usable = ceiling
         .checked_sub(SAFETY_MARGIN_TOKENS)
         .ok_or_else(overflow)?;
@@ -106,7 +105,8 @@ pub fn resolve<'a>(
         output_source,
         safety_margin_tokens: SAFETY_MARGIN_TOKENS,
         required_input_estimate,
-        input_budget_tokens: usable - output_tokens,
+        input_budget_tokens: (usable - output_tokens)
+            .min(limits.input_ceiling_tokens.unwrap_or(u64::MAX)),
     })
 }
 
@@ -141,8 +141,8 @@ pub fn validate_options(limits: &ModelLimits, options: &AgentOptions) -> Result<
         && limits
             .catalogue_entry
             .as_ref()
-            .and_then(|entry| entry.capabilities.get("supports_temperature"))
-            == Some(&false)
+            .and_then(|entry| entry.capabilities.temperature)
+            == Some(false)
     {
         return Err(Error::new(
             ErrorCode::InvalidRequest,

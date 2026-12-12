@@ -1,9 +1,5 @@
 //! Process fault fixtures compiled only with the `test-fixtures` feature.
 
-use crate::{
-    api::ApiService, control::Control, metadata_service::MetadataService, production_services,
-    workspace_service::WorkspaceService,
-};
 use ethos_core::{
     Error, ErrorCode,
     lifecycle::{Service, ServiceSpec, StopOutcome},
@@ -17,7 +13,7 @@ pub async fn ollama_discovery(
     provider: &model_provider::provider::OllamaProvider,
     model: &str,
     credential: Option<&[u8]>,
-) -> Result<model_provider::provider::OllamaMetadata, model_provider::Error> {
+) -> Result<model_provider::metadata::ProviderMetadata, model_provider::Error> {
     if std::env::var("ETHOS_TEST_OLLAMA").as_deref() == Ok("real") {
         return provider.discover(model, credential).await;
     }
@@ -57,7 +53,7 @@ pub async fn ollama_discovery(
         Ok("slow") => return std::future::pending().await,
         _ => (),
     }
-    Ok(model_provider::provider::OllamaMetadata {
+    Ok(model_provider::metadata::ProviderMetadata {
         model: model.into(),
         native_context_tokens: Some(131072),
         configured_context_tokens: Some(8192),
@@ -70,7 +66,7 @@ pub async fn ollama_discovery(
 pub async fn metadata_download(
     etag: Option<String>,
 ) -> Result<model_provider::metadata::download::Download, Error> {
-    use model_provider::metadata::{Metadata, download::Download};
+    use model_provider::metadata::download::Download;
     let call = METADATA_DOWNLOADS.fetch_add(1, Ordering::Relaxed) + 1;
     if let Ok(path) = std::env::var("ETHOS_TEST_METADATA_REQUESTS") {
         use std::io::Write;
@@ -112,16 +108,13 @@ pub async fn metadata_download(
         Ok("reload-sequence" | "save-block" | "reload-delayed")
     ) && call > 1;
     let document = if changed {
-        br#"{"fixture":{"litellm_provider":"openai","mode":"chat","max_input_tokens":4096}}"#
+        br#"{"openai":{"id":"openai","models":{"fixture":{"id":"fixture","type":"chat","limit":{"input":4096},"api":{"chat-completions":{}}}}}}"#
             .to_vec()
     } else {
-        br#"{"fixture":{"litellm_provider":"openai","mode":"chat"}}"#.to_vec()
+        br#"{"openai":{"id":"openai","models":{"fixture":{"id":"fixture","type":"chat","api":{"chat-completions":{}}}}}}"#.to_vec()
     };
-    let metadata = Metadata::parse(&document)
-        .map_err(|error| Error::new(ErrorCode::Unavailable, error.message))?;
     Ok(Download::Updated {
         document,
-        metadata,
         etag: Some(
             if changed {
                 "\"fixture-2\""
@@ -164,13 +157,7 @@ pub fn before_clean_commit() {
     }
 }
 
-pub fn registered(
-    control: Control,
-    metadata: MetadataService,
-    workspace: WorkspaceService,
-    api: ApiService,
-) -> Result<Vec<Box<dyn Service>>, Error> {
-    let mut services = production_services::registered(control, metadata, workspace, api)?;
+pub fn with_faults(mut services: Vec<Box<dyn Service>>) -> Result<Vec<Box<dyn Service>>, Error> {
     match std::env::var("ETHOS_TEST_FAULT") {
         Ok(value) if value == "after_dirty_commit" => std::process::abort(),
         Ok(value) if value == "during_stop" => services.push(Box::new(FaultService::DuringStop)),

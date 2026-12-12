@@ -3,49 +3,50 @@ use super::*;
 pub(super) async fn agent_route(
     State(state): State<ApiState>,
     Path((workspace_id, agent_id)): Path<(String, String)>,
-) -> Response {
+) -> Result<Response, ApiFailure> {
     let (Ok(workspace_id), Ok(agent_id)) = (
         workspace_id.parse::<WorkspaceId>(),
         agent_id.parse::<AgentId>(),
     ) else {
-        return api_error(StatusCode::NOT_FOUND, "not_found");
+        return Err(ApiFailure::new(StatusCode::NOT_FOUND, "not_found"));
     };
-    let workspace = match state.workspaces.get(workspace_id) {
-        Ok(workspace) => workspace,
-        Err(error) => return workspace_error(error),
-    };
-    match workspace.run(move |owner| owner.agent(agent_id)).await {
-        Ok(agent) => file_response(agent_json(&agent), agent.revision),
-        Err(error) => agent_error(error),
-    }
+    let workspace = state
+        .workspaces
+        .get(workspace_id)
+        .map_err(workspace_error)?;
+    let agent = workspace
+        .run(move |owner| owner.agent(agent_id))
+        .await
+        .map_err(agent_error)?;
+    Ok(revision_response(agent_json(&agent), agent.revision))
 }
 
 pub(super) async fn agents_route(
     State(state): State<ApiState>,
     Path(workspace_id): Path<String>,
     query: Result<Query<PageQuery>, QueryRejection>,
-) -> Response {
+) -> Result<Response, ApiFailure> {
     let Ok(workspace_id) = workspace_id.parse::<WorkspaceId>() else {
-        return api_error(StatusCode::NOT_FOUND, "not_found");
+        return Err(ApiFailure::new(StatusCode::NOT_FOUND, "not_found"));
     };
     let Ok(Query(query)) = query else {
-        return api_error(StatusCode::BAD_REQUEST, "invalid_query");
+        return Err(ApiFailure::new(StatusCode::BAD_REQUEST, "invalid_query"));
     };
     let cursor = match query.cursor {
         Some(cursor) => match cursor.parse::<AgentId>() {
             Ok(id) => Some(id),
-            Err(_) => return api_error(StatusCode::BAD_REQUEST, "invalid_cursor"),
+            Err(_) => return Err(ApiFailure::new(StatusCode::BAD_REQUEST, "invalid_cursor")),
         },
         None => None,
     };
-    let workspace = match state.workspaces.get(workspace_id) {
-        Ok(workspace) => workspace,
-        Err(error) => return workspace_error(error),
-    };
-    let listing = match workspace.run(|owner| owner.agents()).await {
-        Ok(listing) => listing,
-        Err(error) => return agent_error(error),
-    };
+    let workspace = state
+        .workspaces
+        .get(workspace_id)
+        .map_err(workspace_error)?;
+    let listing = workspace
+        .run(|owner| owner.agents())
+        .await
+        .map_err(agent_error)?;
     let page: Vec<_> = listing
         .items
         .into_iter()
@@ -59,42 +60,34 @@ pub(super) async fn agents_route(
     } else {
         None
     };
-    Json(json!({"items": items, "next_cursor": next_cursor})).into_response()
+    Ok(Json(json!({"items": items, "next_cursor": next_cursor})).into_response())
 }
 
 pub(super) async fn create_agent_route(
     State(state): State<ApiState>,
     Path(workspace_id): Path<String>,
     body: Result<Json<AgentSpec>, JsonRejection>,
-) -> Response {
+) -> Result<Response, ApiFailure> {
     let Ok(workspace_id) = workspace_id.parse::<WorkspaceId>() else {
-        return api_error(StatusCode::NOT_FOUND, "not_found");
+        return Err(ApiFailure::new(StatusCode::NOT_FOUND, "not_found"));
     };
-    let input = match json_body(body) {
-        Ok(input) => input,
-        Err(failure) => return failure.into_response(),
-    };
-    let admission = match admit(&state.health) {
-        Ok(admission) => admission,
-        Err(failure) => return failure.into_response(),
-    };
-    let workspace = match state.workspaces.get(workspace_id) {
-        Ok(workspace) => workspace,
-        Err(error) => return workspace_error(error),
-    };
-    match workspace
+    let input = json_body(body)?;
+    let admission = admit(&state.health)?;
+    let workspace = state
+        .workspaces
+        .get(workspace_id)
+        .map_err(workspace_error)?;
+    let agent = workspace
         .run(move |owner| {
             let _admission = admission;
             owner.create_agent(input)
         })
         .await
-    {
-        Ok(agent) => created_response(
-            file_response(agent_json(&agent), agent.revision),
-            format!("/v1/workspaces/{workspace_id}/agents/{}", agent.id),
-        ),
-        Err(error) => agent_error(error),
-    }
+        .map_err(agent_error)?;
+    Ok(created_response(
+        revision_response(agent_json(&agent), agent.revision),
+        format!("/v1/workspaces/{workspace_id}/agents/{}", agent.id),
+    ))
 }
 
 pub(super) async fn replace_agent_route(
@@ -102,39 +95,28 @@ pub(super) async fn replace_agent_route(
     Path((workspace_id, agent_id)): Path<(String, String)>,
     headers: HeaderMap,
     body: Result<Json<AgentSpec>, JsonRejection>,
-) -> Response {
+) -> Result<Response, ApiFailure> {
     let (Ok(workspace_id), Ok(agent_id)) = (
         workspace_id.parse::<WorkspaceId>(),
         agent_id.parse::<AgentId>(),
     ) else {
-        return api_error(StatusCode::NOT_FOUND, "not_found");
+        return Err(ApiFailure::new(StatusCode::NOT_FOUND, "not_found"));
     };
-    let revision = match required_revision(&headers) {
-        Ok(revision) => revision,
-        Err(failure) => return failure.into_response(),
-    };
-    let input = match json_body(body) {
-        Ok(input) => input,
-        Err(failure) => return failure.into_response(),
-    };
-    let admission = match admit(&state.health) {
-        Ok(admission) => admission,
-        Err(failure) => return failure.into_response(),
-    };
-    let workspace = match state.workspaces.get(workspace_id) {
-        Ok(workspace) => workspace,
-        Err(error) => return workspace_error(error),
-    };
-    match workspace
+    let revision = required_revision(&headers)?;
+    let input = json_body(body)?;
+    let admission = admit(&state.health)?;
+    let workspace = state
+        .workspaces
+        .get(workspace_id)
+        .map_err(workspace_error)?;
+    let agent = workspace
         .run(move |owner| {
             let _admission = admission;
             owner.replace_agent(agent_id, revision, input)
         })
         .await
-    {
-        Ok(agent) => file_response(agent_json(&agent), agent.revision),
-        Err(error) => agent_error(error),
-    }
+        .map_err(agent_error)?;
+    Ok(revision_response(agent_json(&agent), agent.revision))
 }
 
 fn agent_json(agent: &AgentDefinition) -> serde_json::Value {

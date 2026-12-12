@@ -168,42 +168,19 @@ impl Default for Api {
 
 /// Reads and validates a complete configuration file.
 pub fn load(path: &Path) -> Result<Config, Error> {
-    read_config(path).map(|(_, config)| config)
+    load_with_sources(path).map(|resolved| resolved.config)
 }
 
 /// Reads the same validated values and records which defaults were used.
 pub fn load_with_sources(path: &Path) -> Result<ResolvedConfig, Error> {
-    let (text, config) = read_config(path)?;
-    let table: toml::Table = text.parse().map_err(|error: toml::de::Error| {
-        Error::new(
-            ErrorCode::InvalidConfig,
-            format!("{}: {error}", path.display()),
-        )
-    })?;
-    let logging_source = source_of(&table, "logging", "level");
-    let shutdown_source = source_of(&table, "shutdown", "grace_seconds");
-    let api_source = source_of(&table, "api", "listen");
-    let are_fallback_source = source_of(&table, "are", "fallback_context_tokens");
-    Ok(ResolvedConfig {
-        config,
-        logging_source,
-        shutdown_source,
-        api_source,
-        are_fallback_source,
-    })
-}
-
-fn read_config(path: &Path) -> Result<(String, Config), Error> {
     let text = std::fs::read_to_string(path).map_err(|error| {
         Error::new(
             ErrorCode::InvalidConfig,
             format!("{}: {error}", path.display()),
         )
     })?;
-    let config = parse(&text).map_err(|error| {
-        Error::new(error.code, format!("{}: {}", path.display(), error.message))
-    })?;
-    Ok((text, config))
+    parse_with_sources(&text)
+        .map_err(|error| Error::new(error.code, format!("{}: {}", path.display(), error.message)))
 }
 
 fn source_of(table: &toml::Table, section: &str, field: &str) -> ValueSource {
@@ -241,7 +218,7 @@ pub fn restart_fields(active: &Config, candidate: &Config) -> Vec<RestartField> 
     fields
 }
 
-fn parse(text: &str) -> Result<Config, Error> {
+fn parse_with_sources(text: &str) -> Result<ResolvedConfig, Error> {
     // TOML diagnostics can quote source lines containing misplaced credentials.
     let table: toml::Table = toml::from_str(text).map_err(config_syntax_error)?;
     if table.contains_key("providers") || table.contains_key("models") {
@@ -250,6 +227,10 @@ fn parse(text: &str) -> Result<Config, Error> {
             "provider/model registration was removed; select a built-in provider/model and use optional [openai] or [ollama] connection settings",
         ));
     }
+    let logging_source = source_of(&table, "logging", "level");
+    let shutdown_source = source_of(&table, "shutdown", "grace_seconds");
+    let api_source = source_of(&table, "api", "listen");
+    let are_fallback_source = source_of(&table, "are", "fallback_context_tokens");
     let config: Config = table.try_into().map_err(config_syntax_error)?;
     if config.schema_version != 1 {
         return Err(Error::new(
@@ -281,12 +262,22 @@ fn parse(text: &str) -> Result<Config, Error> {
             .validate()
             .map_err(|error| Error::new(ErrorCode::InvalidConfig, error.message))?;
     }
-    Ok(config)
+    Ok(ResolvedConfig {
+        config,
+        logging_source,
+        shutdown_source,
+        api_source,
+        are_fallback_source,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(text: &str) -> Result<Config, Error> {
+        parse_with_sources(text).map(|resolved| resolved.config)
+    }
 
     #[test]
     fn are_fallback_is_positive_live_reloadable_and_source_aware() {

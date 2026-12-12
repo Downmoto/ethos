@@ -4,7 +4,10 @@ use ethos_core::{
     metadata::ModelMetadataSnapshot,
     metadata_cache::{CachedMetadata, provider::CachedProviderMetadata},
 };
-use model_provider::provider::{OllamaMetadata, OllamaProvider, Provider};
+use model_provider::{
+    metadata::ProviderMetadata,
+    provider::{OllamaProvider, Provider},
+};
 use std::sync::Arc;
 
 fn catalogue(document: &str) -> ModelMetadataSnapshot {
@@ -24,8 +27,8 @@ fn hints(
 ) -> Arc<CachedProviderMetadata> {
     Arc::new(
         CachedProviderMetadata::new(
-            &OllamaProvider::default(),
-            OllamaMetadata {
+            &Provider::Ollama(Default::default()),
+            ProviderMetadata {
                 model: model.into(),
                 native_context_tokens: Some(native),
                 configured_context_tokens: configured,
@@ -49,7 +52,7 @@ fn unknown_models_use_an_explicit_default_or_configured_assumption() {
         ValueSource::Default,
     )
     .unwrap();
-    assert_eq!(default.assumed_context_window.unwrap().tokens, 128000);
+    assert_eq!(default.context_window.unwrap().tokens, 128000);
     assert_eq!(default.fallback.unwrap().source, ValueSource::Default);
     assert!(default.catalogue_entry.is_none());
     assert_eq!(default.input_ceiling_tokens, None);
@@ -62,7 +65,7 @@ fn unknown_models_use_an_explicit_default_or_configured_assumption() {
         ValueSource::File,
     )
     .unwrap();
-    assert_eq!(configured.assumed_context_window.unwrap().tokens, 64000);
+    assert_eq!(configured.context_window.unwrap().tokens, 64000);
     assert_eq!(configured.fallback.unwrap().source, ValueSource::File);
     assert!(
         limits::resolve(
@@ -80,9 +83,13 @@ fn unknown_models_use_an_explicit_default_or_configured_assumption() {
 fn input_ceilings_keep_their_semantics_and_match_exact_provider_and_name() {
     let snapshot = catalogue(
         r#"{
-        "same-model":{"litellm_provider":"openai","mode":"chat","max_input_tokens":32768,"max_output_tokens":4096},
-        "ollama/namespace/model:tag":{"litellm_provider":"ollama","mode":"chat","max_input_tokens":2048,"max_tokens":999999,"input_cost_per_token":0},
-        "legacy":{"litellm_provider":"openai","mode":"chat","max_tokens":999999}
+        "openai":{"id":"openai","models":{
+          "same-model":{"id":"same-model","type":"chat","limit":{"input":32768,"output":4096},"api":{"chat-completions":{}}},
+          "unbounded":{"id":"unbounded","type":"chat","limit":{"context":0},"api":{"chat-completions":{}}}
+        }},
+        "ollama":{"id":"ollama","models":{
+          "namespace/model:tag":{"id":"namespace/model:tag","type":"chat","limit":{"input":2048},"api":{"chat-completions":{}},"cost":{"text":{"input":{"price":0}}}}
+        }}
     }"#,
     );
     let openai = Provider::OpenAi(Default::default());
@@ -96,7 +103,7 @@ fn input_ceilings_keep_their_semantics_and_match_exact_provider_and_name() {
     .unwrap();
     assert_eq!(known.input_ceiling_tokens, Some(32768));
     assert_eq!(known.output_ceiling_tokens, Some(4096));
-    assert!(known.assumed_context_window.is_none());
+    assert!(known.context_window.is_none());
     assert!(known.fallback.is_none());
     assert!(known.catalogue_revision.is_some());
     assert!(known.catalogue_entry.unwrap().prices.is_empty());
@@ -109,57 +116,57 @@ fn input_ceilings_keep_their_semantics_and_match_exact_provider_and_name() {
     )
     .unwrap();
     assert_eq!(local.input_ceiling_tokens, Some(2048));
-    assert!(local.assumed_context_window.is_none());
+    assert!(local.context_window.is_none());
     assert_eq!(
-        local.catalogue_entry.unwrap().prices["input_cost_per_token"],
+        local.catalogue_entry.unwrap().prices["text"]["input"]["price"],
         0.0
     );
-    for model in ["namespace/model:tag", "same-Model", "legacy"] {
+    for model in ["namespace/model:tag", "same-Model", "unbounded"] {
         let missing =
             limits::resolve(&openai, model, &snapshot, 128000, ValueSource::Default).unwrap();
-        assert_eq!(missing.assumed_context_window.unwrap().tokens, 128000);
+        assert_eq!(missing.context_window.unwrap().tokens, 128000);
     }
 }
 
 #[test]
 fn provider_caps_remain_assumptions_and_choose_the_tighter_compatible_budget() {
     let mut snapshot = catalogue(
-        r#"{"ollama/model":{"litellm_provider":"ollama","mode":"chat","max_input_tokens":32768,"max_output_tokens":8192}}"#,
+        r#"{"ollama":{"id":"ollama","models":{"model":{"id":"model","type":"chat","limit":{"context":65536,"input":32768,"output":8192},"api":{"chat-completions":{}}}}}}"#,
     );
     snapshot.provider = Some(hints("model", 131072, Some(8192), Some(4096)));
     let provider = Provider::Ollama(Default::default());
     let resolved =
         limits::resolve(&provider, "model", &snapshot, 128000, ValueSource::Default).unwrap();
-    let window = resolved.assumed_context_window.unwrap();
+    let window = resolved.context_window.unwrap();
     assert_eq!(window.tokens, 4096);
-    assert_eq!(window.source, WindowSource::OllamaLoadedObservation);
+    assert_eq!(window.source, WindowSource::ProviderObservation);
     assert_eq!(resolved.input_ceiling_tokens, Some(32768));
     assert_eq!(resolved.output_ceiling_tokens, Some(8192));
     assert!(resolved.fallback.is_none());
     assert!(
         resolved
             .diagnostics
-            .contains(&Diagnostic::InputCeilingAboveAssumedWindow)
+            .contains(&Diagnostic::InputCeilingAboveContextWindow)
     );
     assert!(
         resolved
             .diagnostics
-            .contains(&Diagnostic::OutputCeilingAboveAssumedWindow)
+            .contains(&Diagnostic::OutputCeilingAboveContextWindow)
     );
     assert!(
         resolved
             .diagnostics
-            .contains(&Diagnostic::LoadedContextDiffersFromConfigured)
+            .contains(&Diagnostic::ObservedContextDiffersFromConfigured)
     );
     snapshot.catalogue = None;
     snapshot.provider = Some(hints("model", 2048, None, None));
     let capped =
         limits::resolve(&provider, "model", &snapshot, 128000, ValueSource::Default).unwrap();
-    assert_eq!(capped.assumed_context_window.unwrap().tokens, 2048);
+    assert_eq!(capped.context_window.unwrap().tokens, 2048);
     assert_eq!(capped.fallback.unwrap().tokens, 128000);
     let smaller = limits::resolve(&provider, "model", &snapshot, 1024, ValueSource::File).unwrap();
     assert_eq!(
-        smaller.assumed_context_window.unwrap().source,
+        smaller.context_window.unwrap().source,
         WindowSource::Fallback
     );
     assert_eq!(smaller.fallback.unwrap().source, ValueSource::File);
@@ -184,7 +191,7 @@ fn provider_records_from_another_identity_or_connection_supply_no_bounds() {
     ] {
         let resolved =
             limits::resolve(&provider, model, &snapshot, 128000, ValueSource::Default).unwrap();
-        assert_eq!(resolved.assumed_context_window.unwrap().tokens, 128000);
+        assert_eq!(resolved.context_window.unwrap().tokens, 128000);
         assert!(resolved.provider_hints.is_none());
         assert!(resolved.provider_revision.is_none());
         assert!(
@@ -196,11 +203,39 @@ fn provider_records_from_another_identity_or_connection_supply_no_bounds() {
 }
 
 #[test]
+fn a_provider_observation_uses_the_same_sources_for_any_matching_connection() {
+    let provider = Provider::OpenAi(Default::default());
+    let record = CachedProviderMetadata::new(
+        &provider,
+        ProviderMetadata {
+            model: "model".into(),
+            observed_context_tokens: Some(4096),
+            native_context_tokens: None,
+            configured_context_tokens: None,
+            capabilities: None,
+        },
+        100,
+    )
+    .unwrap();
+    let snapshot = ModelMetadataSnapshot {
+        provider: Some(Arc::new(record)),
+        ..Default::default()
+    };
+    let limits =
+        limits::resolve(&provider, "model", &snapshot, 128000, ValueSource::Default).unwrap();
+    let window = limits.context_window.unwrap();
+    assert_eq!(window.source, WindowSource::ProviderObservation);
+    assert_eq!(window.tokens, 4096);
+}
+
+#[test]
 fn mismatched_endpoints_supply_no_bounds_or_prices_and_deprecation_is_diagnostic() {
     let snapshot = catalogue(
         r#"{
-        "responses":{"litellm_provider":"openai","mode":"chat","supported_endpoints":["/v1/responses"],"max_input_tokens":8192,"input_cost_per_token":1},
-        "deprecated":{"litellm_provider":"openai","mode":"chat","supported_endpoints":["/v1/chat/completions"],"max_input_tokens":4096,"deprecation_date":"2025-01-01"}
+        "openai":{"id":"openai","models":{
+          "responses":{"id":"responses","type":"chat","api":{"responses":{}},"limit":{"input":8192},"cost":{"text":{"input":{"price":1}}}},
+          "deprecated":{"id":"deprecated","type":"chat","api":{"chat-completions":{}},"limit":{"input":4096},"status":"deprecated"}
+        }}
     }"#,
     );
     let provider = Provider::OpenAi(Default::default());
@@ -214,7 +249,7 @@ fn mismatched_endpoints_supply_no_bounds_or_prices_and_deprecation_is_diagnostic
     .unwrap();
     assert!(unsupported.catalogue_entry.is_none());
     assert_eq!(unsupported.input_ceiling_tokens, None);
-    assert_eq!(unsupported.assumed_context_window.unwrap().tokens, 128000);
+    assert_eq!(unsupported.context_window.unwrap().tokens, 128000);
     assert!(
         unsupported
             .diagnostics
@@ -232,13 +267,11 @@ fn mismatched_endpoints_supply_no_bounds_or_prices_and_deprecation_is_diagnostic
     assert!(
         deprecated
             .diagnostics
-            .contains(&Diagnostic::DeprecationNotice {
-                date: "2025-01-01".into()
-            })
+            .contains(&Diagnostic::DeprecationNotice)
     );
     assert!(
         CachedMetadata::new(
-            br#"{"bad":{"litellm_provider":"openai","mode":"chat","max_input_tokens":0}}"#.to_vec(),
+            br#"{"openai":{"id":"openai","models":{"bad":{"id":"bad","type":"chat","limit":{"input":-1}}}}}"#.to_vec(),
             None,
             100
         )

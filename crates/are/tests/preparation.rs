@@ -11,7 +11,7 @@ use std::fs;
 #[tokio::test]
 async fn discovery_uses_the_preparations_credential_and_metadata_snapshot() {
     use ethos_core::metadata_cache::provider::CachedProviderMetadata;
-    use model_provider::provider::{OllamaMetadata, Provider};
+    use model_provider::{metadata::ProviderMetadata, provider::Provider};
     use std::sync::Arc;
     let home = Home {
         path: std::env::temp_dir().join(format!("ethos-prepare-{}", WorkspaceId::generate())),
@@ -32,8 +32,10 @@ async fn discovery_uses_the_preparations_credential_and_metadata_snapshot() {
     provider_credentials::set(&home, "ollama", b"first-token").unwrap();
     let record = Arc::new(
         CachedProviderMetadata::new(
-            &config.config.ollama,
-            OllamaMetadata {
+            &config
+                .config
+                .provider(model_provider::provider::ProviderId::Ollama),
+            ProviderMetadata {
                 model: "namespace/model:tag".into(),
                 native_context_tokens: Some(131072),
                 configured_context_tokens: Some(8192),

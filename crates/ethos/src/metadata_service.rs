@@ -334,9 +334,8 @@ async fn refresh(
                 .map_err(|_| worker_error())?
                 .as_secs();
             let candidate = match download {
-                Download::Updated { document, etag, .. } => {
-                    CachedMetadata::new(document, etag, now)?
-                }
+                Download::Updated { document, etag } => CachedMetadata::new(document, etag, now)
+                    .map_err(|error| Error::new(ErrorCode::Unavailable, error.message))?,
                 Download::NotModified => cached.ok_or_else(worker_error)?.revalidated(now)?,
             };
             #[cfg(feature = "test-fixtures")]
@@ -383,7 +382,7 @@ mod tests {
             self as provider_cache, CachedProviderMetadata,
         };
         use ethos_domain::workspace::{agent::AgentSpec, owner::WorkspaceOwner};
-        use model_provider::provider::OllamaMetadata;
+        use model_provider::metadata::ProviderMetadata;
         let home = home();
         let _lock = home.lock().unwrap();
         let owner = WorkspaceOwner::create(&home.workspaces_path(), "one").unwrap();
@@ -454,14 +453,8 @@ mod tests {
         );
         assert_eq!(original.metadata().observed_context_tokens, Some(4096));
 
-        assert_eq!(
-            first.limits.assumed_context_window.as_ref().unwrap().tokens,
-            4096
-        );
-        assert_eq!(
-            later.limits.assumed_context_window.as_ref().unwrap().tokens,
-            2048
-        );
+        assert_eq!(first.limits.context_window.as_ref().unwrap().tokens, 4096);
+        assert_eq!(later.limits.context_window.as_ref().unwrap().tokens, 2048);
         let text = fs::read_to_string(home.config_path()).unwrap();
         fs::write(
             home.config_path(),
@@ -480,19 +473,18 @@ mod tests {
         let smaller = are::prepare_agent(&home, &changed, definition, &handle.client)
             .await
             .unwrap();
-        assert_eq!(smaller.limits.assumed_context_window.unwrap().tokens, 1024);
+        assert_eq!(smaller.limits.context_window.unwrap().tokens, 1024);
         assert_eq!(
             smaller.limits.fallback.unwrap().source,
             ethos_core::config::ValueSource::File
         );
-        assert_eq!(
-            first.limits.assumed_context_window.as_ref().unwrap().tokens,
-            4096
-        );
+        assert_eq!(first.limits.context_window.as_ref().unwrap().tokens, 4096);
 
         let cached = CachedProviderMetadata::new(
-            &config.config.ollama,
-            OllamaMetadata {
+            &config
+                .config
+                .provider(model_provider::provider::ProviderId::Ollama),
+            ProviderMetadata {
                 model: "missing/model".into(),
                 native_context_tokens: Some(65536),
                 configured_context_tokens: None,
@@ -535,6 +527,18 @@ mod tests {
                 prepared.metadata.discovery_error
             );
         }
+        let changed_connection =
+            model_provider::provider::Provider::Ollama(model_provider::provider::OllamaProvider {
+                base_url: "http://127.0.0.1:11435/v1".into(),
+                ..Default::default()
+            });
+        let other = handle
+            .client
+            .resolve(changed_connection, "missing/model".into(), None)
+            .await
+            .unwrap();
+        assert!(other.provider.is_none());
+        assert_eq!(other.discovery_error, Some(ErrorCode::Unavailable));
         assert_eq!(health.status().state, State::Degraded);
         health.begin_stop().unwrap();
         handle.cancel();
@@ -603,11 +607,9 @@ mod tests {
     }
 
     fn updated() -> Download {
-        let document = br#"{"example":{"litellm_provider":"openai","mode":"chat"}}"#.to_vec();
-        let metadata = model_provider::metadata::Metadata::parse(&document).unwrap();
+        let document = br#"{"openai":{"id":"openai","models":{"example":{"id":"example","type":"chat","api":{"chat-completions":{}}}}}}"#.to_vec();
         Download::Updated {
             document,
-            metadata,
             etag: Some("\"one\"".into()),
         }
     }
@@ -646,6 +648,21 @@ mod tests {
         )
         .await;
         assert_eq!(handle.causes()[0].code, ErrorCode::Unavailable);
+        let error = refresh(
+            &home.path,
+            &handle,
+            handle.cancel.subscribe(),
+            deadline,
+            async {
+                Ok(Download::Updated {
+                    document: b"{}".to_vec(),
+                    etag: Some("\"invalid\"".into()),
+                })
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unavailable);
         assert_eq!(
             handle
                 .state
@@ -657,6 +674,9 @@ mod tests {
                 .revision(),
             original.revision()
         );
+        let persisted = metadata_cache::load(&home).unwrap().unwrap();
+        assert_eq!(persisted.revision(), original.revision());
+        assert_eq!(persisted.etag(), original.etag());
         initialise(
             home.path.clone(),
             &handle,
@@ -716,7 +736,7 @@ mod tests {
             |_| async { Ok(updated()) },
         )
         .await;
-        let path = home.path.join("cache/model-metadata/litellm.json");
+        let path = home.path.join("cache/model-metadata/models.dev.json");
         fs::write(&path, b"{broken").unwrap();
         let (_, handle) = MetadataService::for_test(home.path.clone(), deadline);
         initialise(
