@@ -6,7 +6,6 @@ use std::{
     sync::{Arc, Condvar, Mutex},
     time::Instant,
 };
-use tokio::sync::Semaphore;
 
 const MAX_ACCEPTED_OPERATIONS: usize = 16;
 
@@ -18,7 +17,6 @@ struct WorkState {
 /// One workspace's owner, bounded work, and shutdown tracking.
 pub struct WorkspaceCell {
     owner: Mutex<Option<WorkspaceOwner>>,
-    permits: Arc<Semaphore>,
     state: Mutex<WorkState>,
     drained: Condvar,
 }
@@ -27,7 +25,6 @@ impl WorkspaceCell {
     pub(super) fn new(owner: WorkspaceOwner) -> Self {
         Self {
             owner: Mutex::new(Some(owner)),
-            permits: Arc::new(Semaphore::new(MAX_ACCEPTED_OPERATIONS)),
             state: Mutex::new(WorkState {
                 accepting: true,
                 pending: 0,
@@ -42,24 +39,24 @@ impl WorkspaceCell {
         T: Send + 'static,
         F: FnOnce(&mut WorkspaceOwner) -> Result<T, Error> + Send + 'static,
     {
-        let permit = Arc::clone(&self.permits).try_acquire_owned().map_err(|_| {
-            Error::new(
-                ErrorCode::WorkspaceOverloaded,
-                "workspace operation queue is full",
-            )
-        })?;
-        {
+        let accepted = {
             let mut state = self.state.lock().map_err(|_| poisoned())?;
+            if state.pending == MAX_ACCEPTED_OPERATIONS {
+                return Err(Error::new(
+                    ErrorCode::WorkspaceOverloaded,
+                    "workspace operation queue is full",
+                ));
+            }
             if !state.accepting {
                 return Err(Error::new(ErrorCode::Unavailable, "workspace is closing"));
             }
             state.pending += 1;
-        }
-        let cell = Arc::clone(self);
+            Accepted(Arc::clone(self))
+        };
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let _accepted = Accepted(Arc::clone(&cell));
-            cell.with_owner(operation)
+            // Move the full guard into the task so dropping queued work also releases capacity.
+            let accepted = accepted;
+            accepted.0.with_owner(operation)
         })
         .await
         .map_err(|error| {
@@ -133,7 +130,9 @@ impl Drop for Accepted {
     fn drop(&mut self) {
         let mut state = self.0.state.lock().unwrap();
         state.pending -= 1;
-        self.0.drained.notify_all();
+        if state.pending == 0 {
+            self.0.drained.notify_all();
+        }
     }
 }
 
