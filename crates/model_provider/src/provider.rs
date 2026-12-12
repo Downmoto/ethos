@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use url::Url;
 
+mod chat;
 mod ollama;
+
+pub use chat::{Generation, PreparedGeneration};
 
 /// The provider implementations available in this build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

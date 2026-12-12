@@ -1,9 +1,9 @@
 //! Protocol-neutral model requests and provider adapters.
 //!
 //! This crate owns built-in providers, outbound transport, stream decoding, and
-//! provider error classification. Transport implementation follows the model
-//! catalogue and limit-resolution slice.
+//! provider error classification.
 
+pub mod generation;
 pub mod metadata;
 pub mod provider;
 
@@ -16,6 +16,15 @@ pub enum ErrorCode {
     InvalidConfig,
     InvalidMetadata,
     MetadataUnavailable,
+    Authentication,
+    RateLimit,
+    Timeout,
+    Unavailable,
+    InvalidRequest,
+    ContextOverflow,
+    ModelNotFound,
+    MalformedStream,
+    Interrupted,
 }
 
 impl ErrorCode {
@@ -24,6 +33,15 @@ impl ErrorCode {
             Self::InvalidConfig => "invalid_config",
             Self::InvalidMetadata => "invalid_metadata",
             Self::MetadataUnavailable => "metadata_unavailable",
+            Self::Authentication => "authentication",
+            Self::RateLimit => "rate_limit",
+            Self::Timeout => "timeout",
+            Self::Unavailable => "unavailable",
+            Self::InvalidRequest => "invalid_request",
+            Self::ContextOverflow => "context_overflow",
+            Self::ModelNotFound => "model_not_found",
+            Self::MalformedStream => "malformed_stream",
+            Self::Interrupted => "interrupted",
         }
     }
 }
