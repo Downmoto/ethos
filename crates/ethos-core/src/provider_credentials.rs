@@ -166,7 +166,12 @@ pub fn set(home: &Home, id: &str, bytes: &[u8]) -> Result<(), Error> {
         file.sync_all().map_err(storage_error)?;
         exists(&path)?;
         fs::rename(&temporary, &path).map_err(storage_error)?;
-        sync(parent)
+        sync(parent).map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "provider credential was replaced, but durability could not be confirmed",
+            )
+        })
     })();
     if result.is_err() {
         let _ = fs::remove_file(temporary);
@@ -181,7 +186,12 @@ pub fn remove(home: &Home, id: &str) -> Result<(), Error> {
     };
     if exists(&path)? {
         fs::remove_file(&path).map_err(storage_error)?;
-        sync(path.parent().unwrap())?;
+        sync(path.parent().unwrap()).map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "provider credential was removed, but durability could not be confirmed",
+            )
+        })?;
     }
     Ok(())
 }

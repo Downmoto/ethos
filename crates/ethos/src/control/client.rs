@@ -19,10 +19,8 @@ pub async fn request(
         v: 1,
         op: operation,
     };
-    request_connected(stream, &request)
-        .await
-        .map(Some)
-        .map_err(|error| match (error.code, &request.op) {
+    let response = request_connected(stream, &request).await.map_err(|error| {
+        match (error.code, &request.op) {
             (ErrorCode::Unavailable, Operation::ApiTokenCreate | Operation::ApiTokenRotate) => {
                 Error::new(
                     ErrorCode::Unavailable,
@@ -38,13 +36,12 @@ pub async fn request(
                 "provider credential outcome is uncertain; set or remove it explicitly to recover",
             ),
             _ => error,
-        })
+        }
+    })?;
+    response.result.map(Some)
 }
 
-async fn request_connected(
-    mut stream: UnixStream,
-    request: &Request,
-) -> Result<serde_json::Value, Error> {
+async fn request_connected(mut stream: UnixStream, request: &Request) -> Result<Response, Error> {
     let request = serde_json::to_vec(request).map_err(|_| {
         Error::new(
             ErrorCode::InvalidRequest,
@@ -77,7 +74,7 @@ async fn request_connected(
     parse_response(&bytes)
 }
 
-fn parse_response(bytes: &[u8]) -> Result<serde_json::Value, Error> {
+fn parse_response(bytes: &[u8]) -> Result<Response, Error> {
     let response: Response = serde_json::from_slice(bytes)
         .map_err(|_| Error::new(ErrorCode::Unavailable, "invalid control response"))?;
     if response.v != 1 {
@@ -86,7 +83,7 @@ fn parse_response(bytes: &[u8]) -> Result<serde_json::Value, Error> {
             "unsupported control response version",
         ));
     }
-    response.result
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -113,7 +110,9 @@ mod tests {
                 "invalid control response",
             ),
         ] {
-            let error = parse_response(response).unwrap_err();
+            let Err(error) = parse_response(response) else {
+                panic!("malformed response was accepted");
+            };
             assert_eq!(error.code, ErrorCode::Unavailable);
             assert!(error.message.starts_with(expected), "{}", error.message);
         }
@@ -123,20 +122,26 @@ mod tests {
     fn decodes_success_and_preserves_daemon_errors() {
         let success = Response::new(Ok(serde_json::json!({"state":"ready"})));
         assert_eq!(
-            parse_response(&serde_json::to_vec(&success).unwrap()).unwrap()["state"],
+            parse_response(&serde_json::to_vec(&success).unwrap())
+                .unwrap()
+                .result
+                .unwrap()["state"],
             "ready"
         );
         let failure = Response::new(Err(Error::new(
             ErrorCode::RestartRequired,
             "restart required",
         )));
-        let error = parse_response(&serde_json::to_vec(&failure).unwrap()).unwrap_err();
+        let error = parse_response(&serde_json::to_vec(&failure).unwrap())
+            .unwrap()
+            .result
+            .unwrap_err();
         assert_eq!(error.code, ErrorCode::RestartRequired);
         assert_eq!(error.message, "restart required");
     }
 
     #[tokio::test]
-    async fn lost_token_response_reports_uncertain_outcome() {
+    async fn token_request_distinguishes_a_lost_reply_from_a_reported_failure() {
         let path = std::env::temp_dir().join(format!(
             "ethos-control-client-{}-{}",
             std::process::id(),
@@ -146,21 +151,36 @@ mod tests {
                 .as_nanos()
         ));
         let listener = UnixListener::bind(&path).unwrap();
-        let client_path = path.clone();
-        let client =
-            tokio::spawn(async move { request(&client_path, Operation::ApiTokenRotate).await });
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request_bytes = Vec::new();
-        stream.read_to_end(&mut request_bytes).await.unwrap();
-        let request: serde_json::Value = serde_json::from_slice(&request_bytes).unwrap();
-        assert_eq!(request["op"], "api_token_rotate");
-        drop(stream);
-        let error = client.await.unwrap().unwrap_err();
-        assert_eq!(error.code, ErrorCode::Unavailable);
-        assert_eq!(
-            error.message,
-            "credential outcome is uncertain; rotate explicitly to recover"
-        );
+        for (reply, expected) in [
+            (
+                None,
+                "credential outcome is uncertain; rotate explicitly to recover",
+            ),
+            (
+                Some("credential storage unavailable"),
+                "credential storage unavailable",
+            ),
+        ] {
+            let client_path = path.clone();
+            let client =
+                tokio::spawn(async move { request(&client_path, Operation::ApiTokenRotate).await });
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request_bytes = Vec::new();
+            stream.read_to_end(&mut request_bytes).await.unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&request_bytes).unwrap();
+            assert_eq!(request["op"], "api_token_rotate");
+            if let Some(message) = reply {
+                let response = Response::new(Err(Error::new(ErrorCode::Unavailable, message)));
+                stream
+                    .write_all(&serde_json::to_vec(&response).unwrap())
+                    .await
+                    .unwrap();
+            }
+            drop(stream);
+            let error = client.await.unwrap().unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unavailable);
+            assert_eq!(error.message, expected);
+        }
         drop(listener);
         std::fs::remove_file(path).unwrap();
     }
