@@ -1,9 +1,6 @@
 use ethos_core::ErrorCode;
 use ethos_domain::workspace::{
-    WorkspaceId,
-    agent::{AgentSpec, ModelReference},
-    owner::WorkspaceOwner,
-    registry::WorkspaceRegistry,
+    WorkspaceId, agent::AgentSpec, owner::WorkspaceOwner, registry::WorkspaceRegistry,
 };
 use std::{
     fs,
@@ -164,10 +161,7 @@ async fn concurrent_event_writes_keep_one_sequence_per_session() {
         .run(|owner| {
             let agent = owner.create_agent(AgentSpec {
                 name: "Agent".into(),
-                model: ModelReference {
-                    provider: "example".into(),
-                    name: "model-1".into(),
-                },
+                model: "openai/model-1".into(),
                 options: Default::default(),
                 capabilities: Vec::new(),
             })?;

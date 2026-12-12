@@ -34,12 +34,24 @@ pub enum Command {
         #[command(subcommand)]
         command: ProviderCommand,
     },
+    Model {
+        #[command(subcommand)]
+        command: ModelCommand,
+    },
     Reload,
     Maintenance {
         #[command(subcommand)]
         command: MaintenanceCommand,
     },
     Stop,
+}
+
+#[derive(Subcommand)]
+pub enum ModelCommand {
+    Inspect {
+        #[arg(value_name = "PROVIDER/MODEL")]
+        model: String,
+    },
 }
 
 /// Configuration inspection commands.

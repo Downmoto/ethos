@@ -1,7 +1,9 @@
 //! Strict instance configuration and the sources of effective values.
 
 use crate::{Error, ErrorCode};
-pub use model_provider::profile::ProviderProfile;
+pub use model_provider::provider::{
+    OllamaProvider, OpenAiProvider, Provider, ProviderId, selected_model,
+};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -24,9 +26,32 @@ pub struct Config {
     #[serde(default)]
     /// Restart-class local API listener configuration.
     pub api: Api,
-    /// Restart-class provider profiles; credentials are stored separately.
+    /// Optional restart-class connection settings for the built-in providers.
     #[serde(default)]
-    pub providers: Vec<ProviderProfile>,
+    pub openai: OpenAiProvider,
+    #[serde(default)]
+    pub ollama: OllamaProvider,
+    #[serde(default)]
+    pub are: Are,
+}
+
+impl Config {
+    pub fn provider(&self, id: ProviderId) -> Provider {
+        match id {
+            ProviderId::OpenAi => Provider::OpenAi(self.openai.clone()),
+            ProviderId::Ollama => Provider::Ollama(self.ollama.clone()),
+        }
+    }
+}
+
+fn config_syntax_error(error: toml::de::Error) -> Error {
+    Error::new(
+        ErrorCode::InvalidConfig,
+        format!(
+            "invalid instance TOML at byte {}",
+            error.span().map_or(0, |span| span.start)
+        ),
+    )
 }
 
 /// A configuration snapshot paired with the source of each defaultable value.
@@ -40,6 +65,7 @@ pub struct ResolvedConfig {
     pub shutdown_source: ValueSource,
     /// Source of `api.listen`.
     pub api_source: ValueSource,
+    pub are_fallback_source: ValueSource,
 }
 
 /// Whether a value was explicitly set or supplied by its default.
@@ -68,7 +94,8 @@ pub enum RestartField {
     SchemaVersion,
     LoggingLevel,
     ApiListen,
-    Providers,
+    OpenAi,
+    Ollama,
 }
 
 impl std::fmt::Display for RestartField {
@@ -77,7 +104,8 @@ impl std::fmt::Display for RestartField {
             Self::SchemaVersion => "schema_version",
             Self::LoggingLevel => "logging.level",
             Self::ApiListen => "api.listen",
-            Self::Providers => "providers",
+            Self::OpenAi => "openai",
+            Self::Ollama => "ollama",
         })
     }
 }
@@ -101,6 +129,21 @@ pub struct Shutdown {
 #[serde(default, deny_unknown_fields)]
 pub struct Api {
     pub listen: SocketAddr,
+}
+
+/// Live-reloadable assumptions used when model bounds cannot be established.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Are {
+    pub fallback_context_tokens: u64,
+}
+
+impl Default for Are {
+    fn default() -> Self {
+        Self {
+            fallback_context_tokens: 128000,
+        }
+    }
 }
 
 impl Default for Logging {
@@ -140,11 +183,13 @@ pub fn load_with_sources(path: &Path) -> Result<ResolvedConfig, Error> {
     let logging_source = source_of(&table, "logging", "level");
     let shutdown_source = source_of(&table, "shutdown", "grace_seconds");
     let api_source = source_of(&table, "api", "listen");
+    let are_fallback_source = source_of(&table, "are", "fallback_context_tokens");
     Ok(ResolvedConfig {
         config,
         logging_source,
         shutdown_source,
         api_source,
+        are_fallback_source,
     })
 }
 
@@ -175,7 +220,7 @@ fn source_of(table: &toml::Table, section: &str, field: &str) -> ValueSource {
 
 /// Lists restart-required changes without modifying either snapshot.
 ///
-/// `shutdown.grace_seconds` is omitted because it can be applied by reload.
+/// Shutdown grace and ARE fallback changes can be applied by reload.
 pub fn restart_fields(active: &Config, candidate: &Config) -> Vec<RestartField> {
     let mut fields = Vec::new();
     if active.schema_version != candidate.schema_version {
@@ -187,23 +232,25 @@ pub fn restart_fields(active: &Config, candidate: &Config) -> Vec<RestartField> 
     if active.api.listen != candidate.api.listen {
         fields.push(RestartField::ApiListen);
     }
-    if active.providers != candidate.providers {
-        fields.push(RestartField::Providers);
+    if active.openai != candidate.openai {
+        fields.push(RestartField::OpenAi);
+    }
+    if active.ollama != candidate.ollama {
+        fields.push(RestartField::Ollama);
     }
     fields
 }
 
 fn parse(text: &str) -> Result<Config, Error> {
     // TOML diagnostics can quote source lines containing misplaced credentials.
-    let config: Config = toml::from_str(text).map_err(|e: toml::de::Error| {
-        Error::new(
+    let table: toml::Table = toml::from_str(text).map_err(config_syntax_error)?;
+    if table.contains_key("providers") || table.contains_key("models") {
+        return Err(Error::new(
             ErrorCode::InvalidConfig,
-            format!(
-                "invalid instance TOML at byte {}",
-                e.span().map_or(0, |span| span.start)
-            ),
-        )
-    })?;
+            "provider/model registration was removed; select a built-in provider/model and use optional [openai] or [ollama] connection settings",
+        ));
+    }
+    let config: Config = table.try_into().map_err(config_syntax_error)?;
     if config.schema_version != 1 {
         return Err(Error::new(
             ErrorCode::InvalidConfig,
@@ -216,23 +263,23 @@ fn parse(text: &str) -> Result<Config, Error> {
             "shutdown.grace_seconds must be 1 through 600",
         ));
     }
+    if config.are.fallback_context_tokens == 0 {
+        return Err(Error::new(
+            ErrorCode::InvalidConfig,
+            "are.fallback_context_tokens must be positive",
+        ));
+    }
     if !config.api.listen.ip().is_loopback() || config.api.listen.port() == 0 {
         return Err(Error::new(
             ErrorCode::InvalidConfig,
             "api.listen must be a loopback address with a nonzero port",
         ));
     }
-    let mut ids = std::collections::HashSet::new();
-    for profile in &config.providers {
-        profile
+    for id in [ProviderId::OpenAi, ProviderId::Ollama] {
+        config
+            .provider(id)
             .validate()
             .map_err(|error| Error::new(ErrorCode::InvalidConfig, error.message))?;
-        if !ids.insert(&profile.id) {
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
-                "duplicate provider profile ID",
-            ));
-        }
     }
     Ok(config)
 }
@@ -240,6 +287,39 @@ fn parse(text: &str) -> Result<Config, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn are_fallback_is_positive_live_reloadable_and_source_aware() {
+        let active = parse(INITIAL).unwrap();
+        assert_eq!(active.are.fallback_context_tokens, 128000);
+        let configured = parse("schema_version=1\n[are]\nfallback_context_tokens=64000").unwrap();
+        assert!(restart_fields(&active, &configured).is_empty());
+        assert_eq!(configured.are.fallback_context_tokens, 64000);
+        for field in [
+            "fallback_context_tokens=0",
+            "fallback_context_tokens=-1",
+            "fallback_context_tokens='64000'",
+            "extra=1",
+        ] {
+            assert!(parse(&format!("schema_version=1\n[are]\n{field}")).is_err());
+        }
+        let path = std::env::temp_dir().join(format!("ethos-fallback-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "schema_version=1\n[are]\n").unwrap();
+        assert_eq!(
+            load_with_sources(&path).unwrap().are_fallback_source,
+            ValueSource::Default
+        );
+        std::fs::write(
+            &path,
+            "schema_version=1\n[are]\nfallback_context_tokens=128000",
+        )
+        .unwrap();
+        assert_eq!(
+            load_with_sources(&path).unwrap().are_fallback_source,
+            ValueSource::File
+        );
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn rejects_bad_config() {
@@ -300,32 +380,34 @@ mod tests {
         assert_eq!(config.shutdown.grace_seconds, 30);
         assert_eq!(config.api, Api::default());
         assert_eq!(parse("schema_version = 1\n").unwrap().api, Api::default());
-        assert!(parse(INITIAL).unwrap().providers.is_empty());
+        assert_eq!(parse(INITIAL).unwrap().openai, OpenAiProvider::default());
+        assert_eq!(parse(INITIAL).unwrap().ollama, OllamaProvider::default());
     }
 
     #[test]
-    fn provider_profiles_are_strict_unique_and_restart_required() {
-        let profile = "[[providers]]\nid='openai'\nkind='openai_chat'\nbase_url='https://api.openai.com/v1'\nauth='bearer'\nmetadata='none'\ntimeout_seconds=60\n";
-        let candidate = parse(&format!("schema_version=1\n{profile}")).unwrap();
-        assert_eq!(candidate.providers.len(), 1);
+    fn built_in_connection_settings_are_optional_strict_and_restart_required() {
+        let active = parse(INITIAL).unwrap();
+        let candidate = parse("schema_version=1\n[ollama]\ntimeout_seconds=60").unwrap();
         assert_eq!(
-            restart_fields(&parse(INITIAL).unwrap(), &candidate),
-            [RestartField::Providers]
+            candidate.ollama.base_url,
+            OllamaProvider::default().base_url
         );
-        assert!(parse(&format!("schema_version=1\n{profile}{profile}")).is_err());
-        assert!(parse(&format!("schema_version=1\n{profile}extra=true\n")).is_err());
-        let error = parse(&format!(
-            "schema_version=1\n{profile}api_key='private-test-secret'\n"
-        ))
-        .unwrap_err();
+        assert_eq!(restart_fields(&active, &candidate), [RestartField::Ollama]);
+        for text in [
+            "schema_version=1\n[[providers]]\nid='custom'",
+            "schema_version=1\n[[models]]\nname='custom'",
+        ] {
+            assert!(
+                parse(text)
+                    .unwrap_err()
+                    .message
+                    .contains("registration was removed")
+            );
+        }
+        assert!(parse("schema_version=1\n[openai]\nid='custom'").is_err());
+        assert!(parse("schema_version=1\n[ollama]\ntimeout_seconds=0").is_err());
+        let error = parse("schema_version=1\n[openai]\napi_key='private-test-secret'").unwrap_err();
         assert!(!error.message.contains("private-test-secret"));
-        assert!(
-            parse(&format!(
-                "schema_version=1\n{}",
-                profile.replace("timeout_seconds=60", "timeout_seconds=0")
-            ))
-            .is_err()
-        );
     }
 
     #[test]

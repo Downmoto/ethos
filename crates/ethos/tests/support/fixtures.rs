@@ -1,13 +1,150 @@
 //! Process fault fixtures compiled only with the `test-fixtures` feature.
 
 use crate::{
-    api::ApiService, control::Control, production_services, workspace_service::WorkspaceService,
+    api::ApiService, control::Control, metadata_service::MetadataService, production_services,
+    workspace_service::WorkspaceService,
 };
 use ethos_core::{
     Error, ErrorCode,
     lifecycle::{Service, ServiceSpec, StopOutcome},
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+static METADATA_DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
+
+pub async fn ollama_discovery(
+    provider: &model_provider::provider::OllamaProvider,
+    model: &str,
+    credential: Option<&[u8]>,
+) -> Result<model_provider::provider::OllamaMetadata, model_provider::Error> {
+    if std::env::var("ETHOS_TEST_OLLAMA").as_deref() == Ok("real") {
+        return provider.discover(model, credential).await;
+    }
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    if model.starts_with("missing/") {
+        return Err(model_provider::Error::new(
+            model_provider::ErrorCode::MetadataUnavailable,
+            "missing model fixture",
+        ));
+    }
+    if let Ok(path) = std::env::var("ETHOS_TEST_OLLAMA_REQUESTS") {
+        use std::io::Write;
+        writeln!(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap(),
+            "{model}"
+        )
+        .unwrap();
+    }
+    match std::env::var("ETHOS_TEST_OLLAMA").as_deref() {
+        Ok("offline") => {
+            return Err(model_provider::Error::new(
+                model_provider::ErrorCode::MetadataUnavailable,
+                "Ollama offline fixture",
+            ));
+        }
+        Ok("sequence") if call == 2 => {
+            return Err(model_provider::Error::new(
+                model_provider::ErrorCode::MetadataUnavailable,
+                "Ollama offline fixture",
+            ));
+        }
+        Ok("slow") => return std::future::pending().await,
+        _ => (),
+    }
+    Ok(model_provider::provider::OllamaMetadata {
+        model: model.into(),
+        native_context_tokens: Some(131072),
+        configured_context_tokens: Some(8192),
+        observed_context_tokens: Some(if call > 1 { 2048 } else { 4096 }),
+        capabilities: Some(vec!["completion".into()]),
+    })
+}
+
+/// Process fixtures exercise lifecycle faults without contacting upstream.
+pub async fn metadata_download(
+    etag: Option<String>,
+) -> Result<model_provider::metadata::download::Download, Error> {
+    use model_provider::metadata::{Metadata, download::Download};
+    let call = METADATA_DOWNLOADS.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Ok(path) = std::env::var("ETHOS_TEST_METADATA_REQUESTS") {
+        use std::io::Write;
+        writeln!(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap(),
+            "{}",
+            etag.as_deref().unwrap_or("none")
+        )
+        .unwrap();
+    }
+    let behaviour = std::env::var("ETHOS_TEST_METADATA");
+    match behaviour.as_deref() {
+        Ok("offline") => {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "metadata offline fixture",
+            ));
+        }
+        Ok("slow") => return std::future::pending().await,
+        Ok("reload-sequence") if call == 2 => {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "metadata offline fixture",
+            ));
+        }
+        Ok("reload-slow") if call > 1 => return std::future::pending().await,
+        Ok("reload-delayed") if call > 1 => tokio::time::sleep(Duration::from_millis(100)).await,
+        _ => (),
+    }
+    if etag.as_deref() == Some("\"fixture\"") {
+        return Ok(Download::NotModified);
+    }
+    let changed = matches!(
+        behaviour.as_deref(),
+        Ok("reload-sequence" | "save-block" | "reload-delayed")
+    ) && call > 1;
+    let document = if changed {
+        br#"{"fixture":{"litellm_provider":"openai","mode":"chat","max_input_tokens":4096}}"#
+            .to_vec()
+    } else {
+        br#"{"fixture":{"litellm_provider":"openai","mode":"chat"}}"#.to_vec()
+    };
+    let metadata = Metadata::parse(&document)
+        .map_err(|error| Error::new(ErrorCode::Unavailable, error.message))?;
+    Ok(Download::Updated {
+        document,
+        metadata,
+        etag: Some(
+            if changed {
+                "\"fixture-2\""
+            } else {
+                "\"fixture\""
+            }
+            .into(),
+        ),
+    })
+}
+
+pub fn before_metadata_save() {
+    if std::env::var("ETHOS_TEST_METADATA").as_deref() == Ok("save-block")
+        && METADATA_DOWNLOADS.load(Ordering::Relaxed) > 1
+    {
+        std::fs::write(
+            std::env::var("ETHOS_TEST_METADATA_SIGNAL").unwrap(),
+            b"entered",
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_secs(10));
+    }
+}
 
 pub fn after_lock() {
     if matches!(
@@ -29,10 +166,11 @@ pub fn before_clean_commit() {
 
 pub fn registered(
     control: Control,
+    metadata: MetadataService,
     workspace: WorkspaceService,
     api: ApiService,
 ) -> Result<Vec<Box<dyn Service>>, Error> {
-    let mut services = production_services::registered(control, workspace, api)?;
+    let mut services = production_services::registered(control, metadata, workspace, api)?;
     match std::env::var("ETHOS_TEST_FAULT") {
         Ok(value) if value == "after_dirty_commit" => std::process::abort(),
         Ok(value) if value == "during_stop" => services.push(Box::new(FaultService::DuringStop)),

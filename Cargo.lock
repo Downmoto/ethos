@@ -21,9 +21,13 @@ checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
 name = "are"
 version = "0.1.0"
 dependencies = [
+ "context",
  "ethos-core",
  "ethos-domain",
  "model_provider",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -311,11 +315,13 @@ dependencies = [
 name = "ethos"
 version = "0.1.0"
 dependencies = [
+ "are",
  "axum",
  "base64",
  "clap",
  "ethos-core",
  "ethos-domain",
+ "model_provider",
  "rusqlite",
  "serde",
  "serde_json",
@@ -333,7 +339,9 @@ dependencies = [
  "model_provider",
  "rusqlite",
  "serde",
+ "serde_json",
  "sha2",
+ "tokio",
  "toml",
  "uuid",
 ]
@@ -914,6 +922,7 @@ version = "0.1.0"
 dependencies = [
  "reqwest",
  "serde",
+ "serde_json",
  "tokio",
  "toml",
  "url",

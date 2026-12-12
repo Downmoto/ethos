@@ -4,6 +4,7 @@ mod client;
 
 pub use client::request;
 
+use crate::metadata_service::{self, MetadataHandle};
 use ethos_core::{
     Error, ErrorCode,
     config::{self, ResolvedConfig},
@@ -31,6 +32,7 @@ const MAX_REQUEST: u64 = 64 * 1024;
 pub enum Operation {
     Status,
     ConfigShow,
+    ModelInspect { model: String },
     ApiTokenCreate,
     ApiTokenRotate,
     ProviderCredentialSet { id: String, credential: String },
@@ -69,24 +71,31 @@ pub struct Control {
     started: Arc<Notify>,
     credential: ActiveCredential,
     credential_work: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    metadata: MetadataHandle,
 }
 
 impl Control {
     /// Creates the service without binding its socket.
-    pub fn new(path: PathBuf, credential: ActiveCredential) -> Self {
+    pub fn new(path: PathBuf, credential: ActiveCredential, metadata: MetadataHandle) -> Self {
         Self {
             path,
             listener: Arc::new(Mutex::new(None)),
             started: Arc::new(Notify::new()),
             credential,
             credential_work: Arc::new(Mutex::new(None)),
+            metadata,
         }
+    }
+
+    fn status(&self, health: &Health) -> serde_json::Value {
+        let mut status = serde_json::json!(health.status());
+        status["model_metadata"] = self.metadata.diagnostics();
+        status
     }
 
     async fn change_credential(
         &self,
         path: PathBuf,
-        config: ethos_core::config::Config,
         operation: Operation,
     ) -> Result<serde_json::Value, Error> {
         let credential = self.credential.clone();
@@ -100,7 +109,7 @@ impl Control {
                 Operation::ApiTokenCreate | Operation::ApiTokenRotate => {
                     issue_token(&home.state_path(), &credential, operation)
                 }
-                _ => change_provider_credential(&home, &config, &operation)
+                _ => change_provider_credential(&home, &operation)
                     .map(|()| serde_json::json!({"updated":true})),
             };
             let _ = sender.send(result);
@@ -251,19 +260,28 @@ async fn handle(
         match serde_json::from_slice::<Request>(&bytes) {
             Ok(Request { v: 1, op }) => {
                 let result: Result<serde_json::Value, Error> = match op {
-                    Operation::Status => Ok(serde_json::json!(health.status())),
+                    Operation::Status => Ok(control.status(health)),
                     Operation::ConfigShow => Ok(config_data(active)),
                     _ if health.status().state == State::Starting => Err(Error::new(
                         ErrorCode::Unavailable,
                         "instance startup is still in progress",
                     )),
-                    Operation::Reload => reload(active, home, health),
+                    Operation::Reload => reload(active, home, health, control).await,
+                    Operation::ModelInspect { model } => {
+                        crate::model_inspection::running(
+                            active,
+                            home,
+                            &control.metadata.client,
+                            &model,
+                        )
+                        .await
+                    }
                     operation @ (Operation::ApiTokenCreate
                     | Operation::ApiTokenRotate
                     | Operation::ProviderCredentialSet { .. }
                     | Operation::ProviderCredentialRemove { .. }) => {
                         control
-                            .change_credential(home.path.clone(), active.config.clone(), operation)
+                            .change_credential(home.path.clone(), operation)
                             .await
                     }
                     Operation::MaintenanceEnter => health
@@ -288,31 +306,30 @@ async fn handle(
 }
 
 /// Shared mutation path for a running daemon or a stopped CLI holding the lock.
-pub fn change_provider_credential(
-    home: &Home,
-    config: &ethos_core::config::Config,
-    operation: &Operation,
-) -> Result<(), Error> {
+pub fn change_provider_credential(home: &Home, operation: &Operation) -> Result<(), Error> {
     use base64::prelude::*;
     use ethos_core::provider_credentials;
-    match operation {
-        Operation::ProviderCredentialSet { id, credential } => {
-            if !config.providers.iter().any(|profile| profile.id == *id) {
-                return Err(Error::new(
-                    ErrorCode::NotFound,
-                    "provider is not configured",
-                ));
-            }
-            let bytes = BASE64_STANDARD.decode(credential).map_err(|_| {
+    let (id, credential) = match operation {
+        Operation::ProviderCredentialSet { id, credential } => (id, Some(credential)),
+        Operation::ProviderCredentialRemove { id } => (id, None),
+        _ => {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "expected a provider credential operation",
+            ));
+        }
+    };
+    let provider = id
+        .parse::<ethos_core::config::ProviderId>()
+        .map_err(|error| Error::new(ErrorCode::NotFound, error.message))?;
+    match credential {
+        Some(encoded) => {
+            let bytes = BASE64_STANDARD.decode(encoded).map_err(|_| {
                 Error::new(ErrorCode::InvalidRequest, "invalid credential encoding")
             })?;
-            provider_credentials::set(home, id, &bytes)
+            provider_credentials::set(home, provider.as_str(), &bytes)
         }
-        Operation::ProviderCredentialRemove { id } => provider_credentials::remove(home, id),
-        _ => Err(Error::new(
-            ErrorCode::InvalidRequest,
-            "expected a provider credential operation",
-        )),
+        None => provider_credentials::remove(home, provider.as_str()),
     }
 }
 
@@ -349,10 +366,11 @@ pub async fn finish_stop(
     stream.shutdown().await.map_err(control_io)
 }
 
-fn reload(
+async fn reload(
     active: &mut ResolvedConfig,
     home: &Home,
     health: &Health,
+    control: &Control,
 ) -> Result<serde_json::Value, Error> {
     // Validate the whole candidate before changing the active snapshot.
     let candidate = config::load_with_sources(&home.config_path())?;
@@ -372,7 +390,24 @@ fn reload(
     }
     *active = candidate;
     health.increment_config_generation();
-    Ok(serde_json::json!(health.status()))
+    let refreshed = control.metadata.refresh().await;
+    health.set_service_cause(
+        metadata_service::NAME,
+        refreshed.as_ref().err().map(|error| error.code),
+    );
+    if let Err(error) = refreshed {
+        let diagnostics = control.metadata.diagnostics();
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            format!(
+                "configuration applied (generation {}); metadata refresh incomplete; active catalogue revision: {}; {}",
+                health.status().config_generation,
+                diagnostics["revision"].as_str().unwrap_or("none"),
+                error.message,
+            ),
+        ));
+    }
+    Ok(control.status(health))
 }
 
 /// Encodes effective values and their sources for both live and stopped CLI reads.
@@ -385,7 +420,10 @@ pub fn config_data(active: &ResolvedConfig) -> serde_json::Value {
         "shutdown_source": active.shutdown_source,
         "api_listen": active.config.api.listen.to_string(),
         "api_source": active.api_source,
-        "providers": active.config.providers,
+        "openai": active.config.openai,
+        "ollama": active.config.ollama,
+        "fallback_context_tokens": active.config.are.fallback_context_tokens,
+        "fallback_context_source": active.are_fallback_source,
     })
 }
 
@@ -446,7 +484,11 @@ mod tests {
             source: Source::Argument,
         };
         home.initialise().unwrap();
-        let control = Control::new(home.control_path(), ActiveCredential::new(None));
+        let (_, metadata) = crate::metadata_service::MetadataService::for_test(
+            home.path.clone(),
+            Instant::now() + Duration::from_secs(5),
+        );
+        let control = Control::new(home.control_path(), ActiveCredential::new(None), metadata);
         let mut registry = Registry::new(vec![Box::new(control.clone())]).unwrap();
         registry
             .start_all(false, Instant::now() + Duration::from_secs(5))
@@ -523,7 +565,11 @@ mod tests {
             source: Source::Argument,
         };
         home.initialise().unwrap();
-        let mut control = Control::new(home.control_path(), ActiveCredential::new(None));
+        let (_, metadata) = crate::metadata_service::MetadataService::for_test(
+            home.path.clone(),
+            Instant::now() + Duration::from_secs(5),
+        );
+        let mut control = Control::new(home.control_path(), ActiveCredential::new(None), metadata);
         let mut registry =
             Registry::new(vec![Box::new(control.clone()), Box::new(Uncertain)]).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);

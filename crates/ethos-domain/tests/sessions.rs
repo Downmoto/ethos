@@ -1,10 +1,6 @@
 use ethos_core::ErrorCode;
 use ethos_domain::workspace::{
-    WorkspaceId,
-    agent::{AgentSpec, ModelReference},
-    owner::WorkspaceOwner,
-    project::ProjectId,
-    session::SessionId,
+    WorkspaceId, agent::AgentSpec, owner::WorkspaceOwner, project::ProjectId, session::SessionId,
 };
 use std::{
     fs,
@@ -21,10 +17,7 @@ fn root() -> PathBuf {
 fn agent_spec() -> AgentSpec {
     AgentSpec {
         name: "Agent".into(),
-        model: ModelReference {
-            provider: "example".into(),
-            name: "model-1".into(),
-        },
+        model: "openai/model-1".into(),
         options: Default::default(),
         capabilities: Vec::new(),
     }

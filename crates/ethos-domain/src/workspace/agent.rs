@@ -33,51 +33,18 @@ impl std::fmt::Display for AgentId {
     }
 }
 
-/// Provider profile and exact model identifiers, resolved before turn admission.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModelReference {
-    pub provider: String,
-    pub name: String,
-}
-
-impl ModelReference {
-    /// Resolves this exact profile ID before execution. Saved definitions may
-    /// refer to an unconfigured profile; catalogue resolution checks the model.
-    pub fn resolve_provider<'a>(
-        &self,
-        config: &'a ethos_core::config::Config,
-    ) -> Result<&'a ethos_core::config::ProviderProfile, Error> {
-        if self.name.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::InvalidRequest,
-                "model name must not be empty",
-            ));
-        }
-        config
-            .providers
-            .iter()
-            .find(|profile| profile.id == self.provider)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::InvalidRequest,
-                    "agent provider is not configured",
-                )
-            })
-    }
-}
-
 /// Writable fields of a saved agent.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSpec {
     pub name: String,
-    pub model: ModelReference,
+    pub model: String,
     pub options: AgentOptions,
     pub capabilities: Vec<String>,
 }
 
-/// Text generation options. Omitted values retain the selected model's defaults.
+/// Text generation options. Omitted sampling values retain provider defaults;
+/// the ARE selects a capped output reserve when max_output_tokens is omitted.
 /// Model-specific support and bounds are checked before turn admission.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -140,9 +107,17 @@ struct RawAgentDefinition {
     schema_version: u32,
     id: String,
     name: String,
-    model: ModelReference,
+    model: StoredModel,
     options: AgentOptions,
     capabilities: Vec<String>,
+}
+
+/// Compatibility is confined to reading saved files; public writes use strings.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum StoredModel {
+    Name(String),
+    Legacy { provider: String, name: String },
 }
 
 impl AgentDefinition {
@@ -155,13 +130,31 @@ impl AgentDefinition {
             .id
             .parse()
             .map_err(|_| Error::new(ErrorCode::InvalidConfig, "agent file has an invalid ID"))?;
+        let (model, legacy) = match raw.model {
+            StoredModel::Name(model) => (model, false),
+            StoredModel::Legacy { provider, name } => {
+                if provider.contains('/') {
+                    return Err(Error::new(
+                        ErrorCode::InvalidConfig,
+                        "invalid legacy provider ID",
+                    ));
+                }
+                (format!("{provider}/{name}"), true)
+            }
+        };
         let spec = AgentSpec {
             name: raw.name,
-            model: raw.model,
+            model,
             options: raw.options,
             capabilities: raw.capabilities,
         };
-        if raw.schema_version != 1 || id != expected_id || spec.validate().is_err() {
+        let validation = if legacy {
+            spec.validate_fields()
+                .and_then(|()| spec.model_parts().map(|_| ()))
+        } else {
+            spec.validate()
+        };
+        if raw.schema_version != 1 || id != expected_id || validation.is_err() {
             return Err(Error::new(
                 ErrorCode::InvalidConfig,
                 "invalid agent definition",
@@ -281,15 +274,35 @@ impl AgentDefinition {
 }
 
 impl AgentSpec {
-    /// Validates structural options and zero-capability requirements.
+    fn model_parts(&self) -> Result<(&str, &str), Error> {
+        self.model
+            .split_once('/')
+            .filter(|(provider, name)| !provider.trim().is_empty() && !name.trim().is_empty())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidRequest,
+                    "model must be provider/model with a nonempty model name",
+                )
+            })
+    }
+
+    /// Selects a built-in provider while preserving its complete opaque model name.
+    pub fn selected_model(&self) -> Result<(ethos_core::config::ProviderId, &str), Error> {
+        ethos_core::config::selected_model(&self.model)
+            .map_err(|error| Error::new(ErrorCode::InvalidRequest, error.message))
+    }
+
     pub fn validate(&self) -> Result<(), Error> {
-        if self.name.trim().is_empty()
-            || self.model.provider.trim().is_empty()
-            || self.model.name.trim().is_empty()
-        {
+        self.validate_fields()?;
+        self.selected_model()?;
+        Ok(())
+    }
+
+    fn validate_fields(&self) -> Result<(), Error> {
+        if self.name.trim().is_empty() {
             return Err(Error::new(
                 ErrorCode::InvalidRequest,
-                "agent name, provider, and model must not be empty",
+                "agent name must not be empty",
             ));
         }
         self.options.validate()?;
@@ -306,13 +319,13 @@ impl AgentSpec {
 fn encode(id: AgentId, spec: &AgentSpec) -> Vec<u8> {
     let quoted = |value: &str| toml::Value::String(value.to_owned()).to_string();
     format!(
-        "schema_version = 1\nid = {}\nname = {}\nmodel = {{ provider = {}, name = {} }}\noptions = {}\ncapabilities = []\n",
+        "schema_version = 1\nid = {}\nname = {}\nmodel = {}\noptions = {}\ncapabilities = []\n",
         quoted(&id.to_string()),
         quoted(&spec.name),
-        quoted(&spec.model.provider),
-        quoted(&spec.model.name),
+        quoted(&spec.model),
         toml::Value::try_from(&spec.options).expect("validated agent options serialise to TOML"),
-    ).into_bytes()
+    )
+    .into_bytes()
 }
 
 fn io_error(error: std::io::Error) -> Error {

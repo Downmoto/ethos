@@ -4,6 +4,8 @@ pub mod config;
 pub mod health;
 pub mod home;
 pub mod lifecycle;
+pub mod metadata;
+pub mod metadata_cache;
 pub mod provider_credentials;
 pub mod state;
 pub mod token;
@@ -26,6 +28,7 @@ pub enum ErrorCode {
     DeadlineExpired,
     DependencyUnavailable,
     ProviderCredentialMissing,
+    ContextOverflow,
 }
 
 impl ErrorCode {
@@ -44,6 +47,7 @@ impl ErrorCode {
             Self::DeadlineExpired => "deadline_expired",
             Self::DependencyUnavailable => "dependency_unavailable",
             Self::ProviderCredentialMissing => "provider_credential_missing",
+            Self::ContextOverflow => "context_overflow",
         }
     }
 }

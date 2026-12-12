@@ -7,6 +7,8 @@ mod daemon;
 #[cfg(feature = "test-fixtures")]
 #[path = "../tests/support/fixtures.rs"]
 mod fixtures;
+mod metadata_service;
+mod model_inspection;
 mod production_services;
 mod workspace_service;
 #[cfg(feature = "test-fixtures")]
@@ -34,7 +36,8 @@ async fn main() -> std::process::ExitCode {
                 | ErrorCode::NotFound
                 | ErrorCode::StaleRevision
                 | ErrorCode::InvalidConfig
-                | ErrorCode::RestartRequired => 2,
+                | ErrorCode::RestartRequired
+                | ErrorCode::ContextOverflow => 2,
                 ErrorCode::InstanceBusy
                 | ErrorCode::Unavailable
                 | ErrorCode::ProviderCredentialMissing
@@ -84,6 +87,13 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
         Command::Provider {
             command: cli::ProviderCommand::Credential { command },
         } => change_provider_credential(&home, command).await,
+        Command::Model {
+            command: cli::ModelCommand::Inspect { model },
+        } => {
+            let report = model_inspection::inspect(&home, &model).await?;
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            Ok(())
+        }
         command @ (Command::Maintenance { .. } | Command::Reload | Command::Stop) => {
             let operation = match command {
                 Command::Maintenance {
@@ -105,7 +115,15 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
                     )
                 })?;
             match operation {
-                Operation::Reload => println!("config generation: {}", status["config_generation"]),
+                Operation::Reload => {
+                    println!("config generation: {}", status["config_generation"]);
+                    println!(
+                        "metadata revision: {}",
+                        status["model_metadata"]["revision"]
+                            .as_str()
+                            .unwrap_or("none")
+                    );
+                }
                 Operation::Stop => println!("stopped"),
                 _ => println!("{}", status["state"].as_str().unwrap_or("unknown")),
             }
@@ -189,7 +207,13 @@ async fn show_config(home: &ethos_core::home::Home) -> Result<(), ethos_core::Er
         data["api_listen"].as_str().unwrap(),
         data["api_source"].as_str().unwrap()
     );
-    println!("providers = {}", data["providers"]);
+    println!(
+        "are.fallback_context_tokens = {} ({})",
+        data["fallback_context_tokens"],
+        data["fallback_context_source"].as_str().unwrap()
+    );
+    println!("openai = {}", data["openai"]);
+    println!("ollama = {}", data["ollama"]);
     Ok(())
 }
 
@@ -284,8 +308,8 @@ async fn change_provider_credential(
     {
         home.validate()?;
         let _lock = home.lock().map_err(unreachable_owner)?;
-        let config = ethos_core::config::load(&home.config_path())?;
-        control::change_provider_credential(home, &config, &operation)?;
+        ethos_core::config::load(&home.config_path())?;
+        control::change_provider_credential(home, &operation)?;
     }
     println!("provider credential updated");
     Ok(())

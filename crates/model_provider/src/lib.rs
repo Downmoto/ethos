@@ -1,10 +1,11 @@
 //! Protocol-neutral model requests and provider adapters.
 //!
-//! This crate owns provider profiles, outbound transport, stream decoding, and
+//! This crate owns built-in providers, outbound transport, stream decoding, and
 //! provider error classification. Transport implementation follows the model
 //! catalogue and limit-resolution slice.
 
-pub mod profile;
+pub mod metadata;
+pub mod provider;
 
 use serde::{Deserialize, Serialize};
 
@@ -13,12 +14,16 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     InvalidConfig,
+    InvalidMetadata,
+    MetadataUnavailable,
 }
 
 impl ErrorCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::InvalidConfig => "invalid_config",
+            Self::InvalidMetadata => "invalid_metadata",
+            Self::MetadataUnavailable => "metadata_unavailable",
         }
     }
 }

@@ -6,9 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+context = { path = "../context" }
 ethos-core = { path = "../ethos-core" }
 ethos-domain = { path = "../ethos-domain" }
 model_provider = { path = "../model_provider" }
+tokio = { version = "1.47", default-features = false, features = ["rt"] }
+serde = { version = "1.0", default-features = false, features = ["derive", "std"] }
+
+[dev-dependencies]
+serde_json = "1.0"
+tokio = { version = "1.47", default-features = false, features = ["rt", "macros"] }
 
 [lints]
 workspace = true

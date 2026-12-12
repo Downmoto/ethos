@@ -228,6 +228,9 @@ fn domain_error(error: Error, damaged_code: &'static str) -> Response {
     match error.code {
         ErrorCode::NotFound => api_error(StatusCode::NOT_FOUND, "not_found"),
         ErrorCode::InvalidRequest => api_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request"),
+        ErrorCode::ContextOverflow => {
+            api_error(StatusCode::UNPROCESSABLE_ENTITY, "context_overflow")
+        }
         ErrorCode::StaleRevision => api_error(StatusCode::PRECONDITION_FAILED, "stale_revision"),
         ErrorCode::InvalidConfig => api_error(StatusCode::SERVICE_UNAVAILABLE, damaged_code),
         ErrorCode::DependencyUnavailable => {

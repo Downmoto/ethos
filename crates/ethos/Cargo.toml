@@ -9,9 +9,11 @@ license.workspace = true
 test-fixtures = []
 
 [dependencies]
+are = { path = "../are" }
 base64 = "=0.23.1"
 ethos-core = { path = "../ethos-core" }
 ethos-domain = { path = "../ethos-domain" }
+model_provider = { path = "../model_provider" }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
 clap = { version = "4.5", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 tokio = { version = "1.47", default-features = false, features = ["rt-multi-thread", "net", "signal", "sync", "time", "macros", "io-util"] }
@@ -22,6 +24,27 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 
 [dev-dependencies]
 rusqlite = { version = "0.37", default-features = false, features = ["bundled"] }
+
+# Daemon process tests use deterministic metadata without public network access.
+[[test]]
+name = "api_token"
+required-features = ["test-fixtures"]
+
+[[test]]
+name = "config"
+required-features = ["test-fixtures"]
+
+[[test]]
+name = "http"
+required-features = ["test-fixtures"]
+
+[[test]]
+name = "ownership"
+required-features = ["test-fixtures"]
+
+[[test]]
+name = "workspace"
+required-features = ["test-fixtures"]
 
 [lints]
 workspace = true
