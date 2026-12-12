@@ -66,7 +66,7 @@ pub async fn ollama_discovery(
 pub async fn metadata_download(
     etag: Option<String>,
 ) -> Result<model_provider::metadata::download::Download, Error> {
-    use model_provider::metadata::{Metadata, download::Download};
+    use model_provider::metadata::download::Download;
     let call = METADATA_DOWNLOADS.fetch_add(1, Ordering::Relaxed) + 1;
     if let Ok(path) = std::env::var("ETHOS_TEST_METADATA_REQUESTS") {
         use std::io::Write;
@@ -113,11 +113,8 @@ pub async fn metadata_download(
     } else {
         br#"{"fixture":{"litellm_provider":"openai","mode":"chat"}}"#.to_vec()
     };
-    let metadata = Metadata::parse(&document)
-        .map_err(|error| Error::new(ErrorCode::Unavailable, error.message))?;
     Ok(Download::Updated {
         document,
-        metadata,
         etag: Some(
             if changed {
                 "\"fixture-2\""

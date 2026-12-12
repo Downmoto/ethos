@@ -334,9 +334,8 @@ async fn refresh(
                 .map_err(|_| worker_error())?
                 .as_secs();
             let candidate = match download {
-                Download::Updated { document, etag, .. } => {
-                    CachedMetadata::new(document, etag, now)?
-                }
+                Download::Updated { document, etag } => CachedMetadata::new(document, etag, now)
+                    .map_err(|error| Error::new(ErrorCode::Unavailable, error.message))?,
                 Download::NotModified => cached.ok_or_else(worker_error)?.revalidated(now)?,
             };
             #[cfg(feature = "test-fixtures")]
@@ -616,10 +615,8 @@ mod tests {
 
     fn updated() -> Download {
         let document = br#"{"example":{"litellm_provider":"openai","mode":"chat"}}"#.to_vec();
-        let metadata = model_provider::metadata::Metadata::parse(&document).unwrap();
         Download::Updated {
             document,
-            metadata,
             etag: Some("\"one\"".into()),
         }
     }
@@ -658,6 +655,21 @@ mod tests {
         )
         .await;
         assert_eq!(handle.causes()[0].code, ErrorCode::Unavailable);
+        let error = refresh(
+            &home.path,
+            &handle,
+            handle.cancel.subscribe(),
+            deadline,
+            async {
+                Ok(Download::Updated {
+                    document: b"{}".to_vec(),
+                    etag: Some("\"invalid\"".into()),
+                })
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unavailable);
         assert_eq!(
             handle
                 .state
@@ -669,6 +681,9 @@ mod tests {
                 .revision(),
             original.revision()
         );
+        let persisted = metadata_cache::load(&home).unwrap().unwrap();
+        assert_eq!(persisted.revision(), original.revision());
+        assert_eq!(persisted.etag(), original.etag());
         initialise(
             home.path.clone(),
             &handle,
