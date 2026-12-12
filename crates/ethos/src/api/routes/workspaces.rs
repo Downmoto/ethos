@@ -3,21 +3,18 @@ use super::*;
 pub(super) async fn workspaces_route(
     State(state): State<ApiState>,
     query: Result<Query<PageQuery>, QueryRejection>,
-) -> Response {
+) -> Result<Response, ApiFailure> {
     let Ok(Query(query)) = query else {
-        return api_error(StatusCode::BAD_REQUEST, "invalid_query");
+        return Err(ApiFailure::new(StatusCode::BAD_REQUEST, "invalid_query"));
     };
     let cursor = match query.cursor {
         Some(cursor) => match cursor.parse::<WorkspaceId>() {
             Ok(id) => Some(id),
-            Err(_) => return api_error(StatusCode::BAD_REQUEST, "invalid_cursor"),
+            Err(_) => return Err(ApiFailure::new(StatusCode::BAD_REQUEST, "invalid_cursor")),
         },
         None => None,
     };
-    let entries = match state.workspaces.list() {
-        Ok(entries) => entries,
-        Err(error) => return workspace_error(error),
-    };
+    let entries = state.workspaces.list().map_err(workspace_error)?;
     let page: Vec<_> = entries
         .into_iter()
         .filter(|entry| cursor.is_none_or(|cursor| entry.id > cursor))
@@ -37,7 +34,7 @@ pub(super) async fn workspaces_route(
             Err(error) if error.code == ErrorCode::InvalidConfig => {
                 items.push(json!({"id": id.to_string(), "name": null, "status": "isolated"}));
             }
-            Err(error) => return workspace_error(error),
+            Err(error) => return Err(workspace_error(error)),
         }
     }
     let next_cursor = if has_more {
@@ -45,51 +42,45 @@ pub(super) async fn workspaces_route(
     } else {
         None
     };
-    Json(json!({"items": items, "next_cursor": next_cursor})).into_response()
+    Ok(Json(json!({"items": items, "next_cursor": next_cursor})).into_response())
 }
 
 pub(super) async fn workspace_route(
     State(state): State<ApiState>,
     Path(workspace_id): Path<String>,
-) -> Response {
+) -> Result<Response, ApiFailure> {
     let Ok(id) = workspace_id.parse::<WorkspaceId>() else {
-        return api_error(StatusCode::NOT_FOUND, "not_found");
+        return Err(ApiFailure::new(StatusCode::NOT_FOUND, "not_found"));
     };
-    let workspace = match state.workspaces.get(id) {
-        Ok(workspace) => workspace,
-        Err(error) => return workspace_error(error),
-    };
-    match workspace.run(|owner| owner.current_manifest()).await {
-        Ok(manifest) => file_response(
-            json!({"id": manifest.id.to_string(), "name": manifest.name}),
-            manifest.revision,
-        ),
-        Err(error) => workspace_error(error),
-    }
+    let workspace = state.workspaces.get(id).map_err(workspace_error)?;
+    let manifest = workspace
+        .run(|owner| owner.current_manifest())
+        .await
+        .map_err(workspace_error)?;
+    Ok(revision_response(
+        json!({"id": manifest.id.to_string(), "name": manifest.name}),
+        manifest.revision,
+    ))
 }
 
 pub(super) async fn create_workspace_route(
     State(state): State<ApiState>,
     body: Result<Json<NameInput>, JsonRejection>,
-) -> Response {
-    let body = match json_body(body) {
-        Ok(body) => body,
-        Err(failure) => return failure.into_response(),
-    };
-    let admission = match admit(&state.health) {
-        Ok(admission) => admission,
-        Err(failure) => return failure.into_response(),
-    };
-    match state.workspaces.create(body.name, admission).await {
-        Ok(manifest) => created_response(
-            file_response(
-                json!({"id": manifest.id.to_string(), "name": manifest.name}),
-                manifest.revision,
-            ),
-            format!("/v1/workspaces/{}", manifest.id),
+) -> Result<Response, ApiFailure> {
+    let body = json_body(body)?;
+    let admission = admit(&state.health)?;
+    let manifest = state
+        .workspaces
+        .create(body.name, admission)
+        .await
+        .map_err(workspace_error)?;
+    Ok(created_response(
+        revision_response(
+            json!({"id": manifest.id.to_string(), "name": manifest.name}),
+            manifest.revision,
         ),
-        Err(error) => workspace_error(error),
-    }
+        format!("/v1/workspaces/{}", manifest.id),
+    ))
 }
 
 pub(super) async fn rename_workspace_route(
@@ -97,37 +88,26 @@ pub(super) async fn rename_workspace_route(
     Path(workspace_id): Path<String>,
     headers: HeaderMap,
     body: Result<Json<NameInput>, JsonRejection>,
-) -> Response {
+) -> Result<Response, ApiFailure> {
     let Ok(workspace_id) = workspace_id.parse::<WorkspaceId>() else {
-        return api_error(StatusCode::NOT_FOUND, "not_found");
+        return Err(ApiFailure::new(StatusCode::NOT_FOUND, "not_found"));
     };
-    let revision = match required_revision(&headers) {
-        Ok(revision) => revision,
-        Err(failure) => return failure.into_response(),
-    };
-    let body = match json_body(body) {
-        Ok(body) => body,
-        Err(failure) => return failure.into_response(),
-    };
-    let admission = match admit(&state.health) {
-        Ok(admission) => admission,
-        Err(failure) => return failure.into_response(),
-    };
-    let workspace = match state.workspaces.get(workspace_id) {
-        Ok(workspace) => workspace,
-        Err(error) => return workspace_error(error),
-    };
-    match workspace
+    let revision = required_revision(&headers)?;
+    let body = json_body(body)?;
+    let admission = admit(&state.health)?;
+    let workspace = state
+        .workspaces
+        .get(workspace_id)
+        .map_err(workspace_error)?;
+    let manifest = workspace
         .run(move |owner| {
             let _admission = admission;
             owner.rename_workspace(revision, &body.name)
         })
         .await
-    {
-        Ok(manifest) => file_response(
-            json!({"id": manifest.id.to_string(), "name": manifest.name}),
-            manifest.revision,
-        ),
-        Err(error) => workspace_error(error),
-    }
+        .map_err(workspace_error)?;
+    Ok(revision_response(
+        json!({"id": manifest.id.to_string(), "name": manifest.name}),
+        manifest.revision,
+    ))
 }
