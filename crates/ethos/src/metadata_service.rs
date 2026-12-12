@@ -15,12 +15,16 @@ use std::{
 };
 use tokio::sync::{oneshot, watch};
 
+mod providers;
+
 pub const NAME: &str = "model_metadata";
 
 #[derive(Default)]
 struct Snapshot {
     cached: Option<Arc<CachedMetadata>>,
     failure: Option<ErrorCode>,
+    providers: std::collections::BTreeMap<String, providers::ProviderSnapshot>,
+    provider_failure: Option<ErrorCode>,
 }
 
 #[derive(Clone)]
@@ -52,16 +56,32 @@ impl MetadataHandle {
             "fetched_at": state.cached.as_ref().map(|cached| cached.fetched_at()),
             "validated_at": state.cached.as_ref().map(|cached| cached.validated_at()),
             "refresh_error": state.failure,
+            "provider_refresh_error": state.provider_failure,
+            // Keep status below the control response limit, regardless of cache size.
+            "provider_count": state.providers.len(),
+            "provider_details_truncated": state.providers.len() > 16,
+            "providers": state.providers.iter().take(16).map(|(model, snapshot)| serde_json::json!({
+                "provider_id": "ollama", "model": model.chars().take(256).collect::<String>(),
+                "model_truncated": model.chars().nth(256).is_some(),
+                "revision": snapshot.cached.as_ref().map(|cached| cached.revision()),
+                "fetched_at": snapshot.cached.as_ref().map(|cached| cached.fetched_at()),
+                "metadata": snapshot.cached.as_ref().map(|cached| serde_json::json!({
+                    "native_context_tokens": cached.metadata().native_context_tokens,
+                    "configured_context_tokens": cached.metadata().configured_context_tokens,
+                    "observed_context_tokens": cached.metadata().observed_context_tokens,
+                })),
+                "refresh_error": snapshot.failure,
+            })).collect::<Vec<_>>(),
         })
     }
     pub fn cancel(&self) {
         self.cancel.send_replace(true);
     }
     pub fn causes(&self) -> Vec<ServiceCause> {
-        self.state
-            .lock()
-            .unwrap()
+        let state = self.state.lock().unwrap();
+        state
             .failure
+            .or(state.provider_failure)
             .map(|code| ServiceCause {
                 service: NAME,
                 code,
@@ -80,10 +100,16 @@ pub struct MetadataService {
     requests: Option<tokio::sync::mpsc::Receiver<oneshot::Sender<Result<(), Error>>>>,
     finished: Option<mpsc::Receiver<()>>,
     started: bool,
+    discovery: providers::Discovery,
 }
 
 impl MetadataService {
-    pub fn new(home: PathBuf, deadline: Instant) -> (Self, MetadataHandle) {
+    pub fn new(
+        home: PathBuf,
+        deadline: Instant,
+        ollama: model_provider::provider::OllamaProvider,
+        workspaces: crate::workspace_service::WorkspaceHandle,
+    ) -> (Self, MetadataHandle) {
         let (cancel, _) = watch::channel(false);
         let (requests, receiver) = tokio::sync::mpsc::channel(1);
         let snapshot = MetadataHandle {
@@ -93,6 +119,11 @@ impl MetadataService {
         };
         (
             Self {
+                discovery: providers::Discovery {
+                    home: home.clone(),
+                    ollama,
+                    workspaces,
+                },
                 home,
                 runtime: tokio::runtime::Handle::current(),
                 deadline,
@@ -104,13 +135,20 @@ impl MetadataService {
             snapshot,
         )
     }
+
+    #[cfg(test)]
+    pub fn for_test(home: PathBuf, deadline: Instant) -> (Self, MetadataHandle) {
+        let (_, workspaces) =
+            crate::workspace_service::WorkspaceService::new(home.join("workspaces"));
+        Self::new(home, deadline, Default::default(), workspaces)
+    }
 }
 
 impl Service for MetadataService {
     fn spec(&self) -> ServiceSpec {
         ServiceSpec {
             name: NAME,
-            dependencies: &["control"],
+            dependencies: &["control", crate::workspace_service::NAME],
             // Dependents require this service to initialise. Refresh failures keep
             // startup available with cached or empty metadata and degraded health.
             critical: true,
@@ -125,12 +163,17 @@ impl Service for MetadataService {
         let snapshot = self.snapshot.clone();
         let mut cancel = self.snapshot.cancel.subscribe();
         let mut requests = self.requests.take().ok_or_else(worker_error)?;
+        let discovery = self.discovery.clone();
         // Leave half the remaining startup budget for persistence and dependents.
         let refresh_deadline = Instant::now()
             + (self.deadline.saturating_duration_since(Instant::now()) / 2)
                 .min(Duration::from_secs(15));
         self.runtime.spawn(async move {
-            initialise(path.clone(), &snapshot, cancel.clone(), refresh_deadline, download).await;
+            let (_, result) = tokio::join!(
+                initialise(path.clone(), &snapshot, cancel.clone(), refresh_deadline, download),
+                discovery.refresh_saved(&snapshot, cancel.clone(), refresh_deadline),
+            );
+            snapshot.state.lock().unwrap().provider_failure = result.err().map(|error| error.code);
             let _ = ready.send(());
             while !*cancel.borrow() {
                 tokio::select! {
@@ -138,7 +181,18 @@ impl Service for MetadataService {
                     _ = cancel.changed() => break,
                     request = requests.recv() => {
                         let Some(reply) = request else { break; };
-                        let result = refresh(&path, &snapshot, cancel.clone(), Instant::now() + Duration::from_secs(15), download(None)).await;
+                        let deadline = Instant::now() + Duration::from_secs(15);
+                        let (catalogue, providers) = tokio::join!(
+                            refresh(&path, &snapshot, cancel.clone(), deadline, download(None)),
+                            discovery.refresh_saved(&snapshot, cancel.clone(), deadline),
+                        );
+                        snapshot.state.lock().unwrap().provider_failure = providers.as_ref().err().map(|error| error.code);
+                        let result = match (catalogue, providers) {
+                            (Ok(()), Ok(())) => Ok(()),
+                            (Err(error), Ok(())) => Err(Error::new(ErrorCode::Unavailable, format!("catalogue refresh failed: {}; provider refresh completed", error.message))),
+                            (Ok(()), Err(error)) => Err(Error::new(ErrorCode::Unavailable, format!("catalogue refreshed; provider refresh failed: {}", error.message))),
+                            (Err(catalogue), Err(providers)) => Err(Error::new(ErrorCode::Unavailable, format!("catalogue refresh failed: {}; provider refresh failed: {}", catalogue.message, providers.message))),
+                        };
                         let _ = reply.send(result);
                     }
                 }
@@ -286,10 +340,9 @@ async fn refresh(
     match result {
         Ok(cached) => {
             tracing::info!(revision = cached.revision(), "model metadata refreshed");
-            *snapshot.state.lock().unwrap() = Snapshot {
-                cached: Some(Arc::new(cached)),
-                failure: None,
-            };
+            let mut state = snapshot.state.lock().unwrap();
+            state.cached = Some(Arc::new(cached));
+            state.failure = None;
             Ok(())
         }
         Err(error) => {
@@ -304,6 +357,41 @@ mod tests {
     use super::*;
     use ethos_core::health::{Health, State};
     use std::fs;
+
+    #[tokio::test]
+    async fn status_bounds_details_without_changing_exact_model_keys() {
+        let home = home();
+        let (_, handle) = MetadataService::for_test(home.path.clone(), Instant::now());
+        for index in 0..17 {
+            handle.state.lock().unwrap().providers.insert(
+                format!("{index:03}{}", "x".repeat(50000)),
+                providers::ProviderSnapshot {
+                    cached: None,
+                    failure: Some(ErrorCode::Unavailable),
+                },
+            );
+        }
+        let diagnostics = handle.diagnostics();
+        assert_eq!(diagnostics["provider_count"], 17);
+        assert_eq!(diagnostics["provider_details_truncated"], true);
+        assert_eq!(diagnostics["providers"].as_array().unwrap().len(), 16);
+        assert_eq!(
+            diagnostics["providers"][0]["model"].as_str().unwrap().len(),
+            256
+        );
+        assert_eq!(diagnostics["providers"][0]["model_truncated"], true);
+        assert!(serde_json::to_vec(&diagnostics).unwrap().len() < 32 * 1024);
+        assert!(
+            handle
+                .state
+                .lock()
+                .unwrap()
+                .providers
+                .keys()
+                .all(|name| name.len() == 50003)
+        );
+        fs::remove_dir_all(home.path).unwrap();
+    }
 
     fn home() -> Home {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -337,7 +425,7 @@ mod tests {
     async fn publishes_persisted_metadata_and_retains_it_after_failed_refresh() {
         let home = home();
         let deadline = Instant::now() + Duration::from_secs(5);
-        let (_, handle) = MetadataService::new(home.path.clone(), deadline);
+        let (_, handle) = MetadataService::for_test(home.path.clone(), deadline);
         initialise(
             home.path.clone(),
             &handle,
@@ -406,7 +494,7 @@ mod tests {
     async fn failed_or_timed_out_refresh_without_cache_keeps_readiness() {
         let home = home();
         let deadline = Instant::now() + Duration::from_millis(30);
-        let (_, handle) = MetadataService::new(home.path.clone(), deadline);
+        let (_, handle) = MetadataService::for_test(home.path.clone(), deadline);
         initialise(
             home.path.clone(),
             &handle,
@@ -428,7 +516,7 @@ mod tests {
     async fn corrupt_cache_and_failed_persistence_never_publish_a_candidate() {
         let home = home();
         let deadline = Instant::now() + Duration::from_secs(5);
-        let (_, handle) = MetadataService::new(home.path.clone(), deadline);
+        let (_, handle) = MetadataService::for_test(home.path.clone(), deadline);
         initialise(
             home.path.clone(),
             &handle,
@@ -439,7 +527,7 @@ mod tests {
         .await;
         let path = home.path.join("cache/model-metadata/litellm.json");
         fs::write(&path, b"{broken").unwrap();
-        let (_, handle) = MetadataService::new(home.path.clone(), deadline);
+        let (_, handle) = MetadataService::for_test(home.path.clone(), deadline);
         initialise(
             home.path.clone(),
             &handle,
@@ -475,7 +563,7 @@ mod tests {
     async fn cancels_in_flight_downloads_and_preserves_unknown_stop_outcomes() {
         let home = home();
         let deadline = Instant::now() + Duration::from_secs(5);
-        let (mut service, handle) = MetadataService::new(home.path.clone(), deadline);
+        let (mut service, handle) = MetadataService::for_test(home.path.clone(), deadline);
         let (entered, receiving) = tokio::sync::oneshot::channel();
         let snapshot = handle.clone();
         let path = home.path.clone();

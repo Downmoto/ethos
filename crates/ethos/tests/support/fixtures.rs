@@ -13,6 +13,53 @@ use std::time::{Duration, Instant};
 
 static METADATA_DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
 
+pub async fn ollama_discovery(
+    provider: &model_provider::provider::OllamaProvider,
+    model: &str,
+    credential: Option<&[u8]>,
+) -> Result<model_provider::provider::OllamaMetadata, model_provider::Error> {
+    if std::env::var("ETHOS_TEST_OLLAMA").as_deref() == Ok("real") {
+        return provider.discover(model, credential).await;
+    }
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Ok(path) = std::env::var("ETHOS_TEST_OLLAMA_REQUESTS") {
+        use std::io::Write;
+        writeln!(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap(),
+            "{model}"
+        )
+        .unwrap();
+    }
+    match std::env::var("ETHOS_TEST_OLLAMA").as_deref() {
+        Ok("offline") => {
+            return Err(model_provider::Error::new(
+                model_provider::ErrorCode::MetadataUnavailable,
+                "Ollama offline fixture",
+            ));
+        }
+        Ok("sequence") if call == 2 => {
+            return Err(model_provider::Error::new(
+                model_provider::ErrorCode::MetadataUnavailable,
+                "Ollama offline fixture",
+            ));
+        }
+        Ok("slow") => return std::future::pending().await,
+        _ => (),
+    }
+    Ok(model_provider::provider::OllamaMetadata {
+        model: model.into(),
+        native_context_tokens: Some(131072),
+        configured_context_tokens: Some(8192),
+        observed_context_tokens: Some(if call > 2 { 2048 } else { 4096 }),
+        capabilities: Some(vec!["completion".into()]),
+    })
+}
+
 /// Process fixtures exercise lifecycle faults without contacting upstream.
 pub async fn metadata_download(
     etag: Option<String>,

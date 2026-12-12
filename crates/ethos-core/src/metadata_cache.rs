@@ -1,4 +1,4 @@
-//! Instance-owned metadata persistence. The daemon serialises access under its lock.
+//! Instance-owned metadata persistence under the instance lock.
 //! Run this filesystem work on blocking workers, outside synchronous lifecycle hooks.
 
 use crate::{
@@ -140,19 +140,24 @@ fn cache_path(home: &Home, name: &str, create: bool) -> Result<Option<PathBuf>, 
                 if !create {
                     return Ok(None);
                 }
-                fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(&directory)
-                    .map_err(storage_error)?;
+                match fs::DirBuilder::new().mode(0o700).create(&directory) {
+                    Ok(()) => (),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+                    Err(error) => return Err(storage_error(error)),
+                }
                 validate_private_path(&directory, false)?;
-                File::open(&directory)
-                    .and_then(|file| file.sync_all())
-                    .map_err(storage_error)?;
-                File::open(directory.parent().unwrap())
-                    .and_then(|file| file.sync_all())
-                    .map_err(storage_error)?;
             }
             Err(error) => return Err(storage_error(error)),
+        }
+        if create {
+            // Another record writer may have just created these directories.
+            // Sync their parent entries before acknowledging any durable record.
+            File::open(&directory)
+                .and_then(|file| file.sync_all())
+                .map_err(storage_error)?;
+            File::open(directory.parent().unwrap())
+                .and_then(|file| file.sync_all())
+                .map_err(storage_error)?;
         }
     }
     Ok(Some(home.path.join("cache/model-metadata").join(name)))

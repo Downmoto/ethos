@@ -390,7 +390,7 @@ async fn reload(
         return Err(Error::new(
             ErrorCode::Unavailable,
             format!(
-                "configuration applied (generation {}); metadata refresh failed; retained metadata revision: {}; {}",
+                "configuration applied (generation {}); metadata refresh incomplete; active catalogue revision: {}; {}",
                 health.status().config_generation,
                 diagnostics["revision"].as_str().unwrap_or("none"),
                 error.message,
@@ -472,7 +472,7 @@ mod tests {
             source: Source::Argument,
         };
         home.initialise().unwrap();
-        let (_, metadata) = crate::metadata_service::MetadataService::new(
+        let (_, metadata) = crate::metadata_service::MetadataService::for_test(
             home.path.clone(),
             Instant::now() + Duration::from_secs(5),
         );
@@ -553,7 +553,7 @@ mod tests {
             source: Source::Argument,
         };
         home.initialise().unwrap();
-        let (_, metadata) = crate::metadata_service::MetadataService::new(
+        let (_, metadata) = crate::metadata_service::MetadataService::for_test(
             home.path.clone(),
             Instant::now() + Duration::from_secs(5),
         );

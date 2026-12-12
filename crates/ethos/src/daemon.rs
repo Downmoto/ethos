@@ -92,14 +92,18 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
     let credential = ActiveCredential::new(state::api_credential_hash(&owner.home.state_path())?);
     let startup_grace = Duration::from_secs(u64::from(owner.config.config.shutdown.grace_seconds));
     let startup_deadline = Instant::now() + startup_grace;
-    let (metadata, metadata_handle) =
-        MetadataService::new(owner.home.path.clone(), startup_deadline);
+    let (workspace, workspace_handle) = WorkspaceService::new(owner.home.workspaces_path());
+    let (metadata, metadata_handle) = MetadataService::new(
+        owner.home.path.clone(),
+        startup_deadline,
+        owner.config.config.ollama.clone(),
+        workspace_handle.clone(),
+    );
     let mut control = Control::new(
         owner.home.control_path(),
         credential.clone(),
         metadata_handle.clone(),
     );
-    let (workspace, workspace_handle) = WorkspaceService::new(owner.home.workspaces_path());
     let (api, api_handle) = ApiService::new(
         owner.config.config.api.listen,
         credential,

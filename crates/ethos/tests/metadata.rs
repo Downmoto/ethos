@@ -36,6 +36,11 @@ fn start(home: &Path, behaviour: &str) -> Running {
             .arg("run")
             .env("ETHOS_TEST_METADATA", behaviour)
             .env(
+                "ETHOS_TEST_OLLAMA",
+                behaviour.strip_prefix("discovery-").unwrap_or("valid"),
+            )
+            .env("ETHOS_TEST_OLLAMA_REQUESTS", home.join("provider-requests"))
+            .env(
                 "ETHOS_TEST_METADATA_REQUESTS",
                 home.join("metadata-requests"),
             )
@@ -61,6 +66,125 @@ fn init_home() -> std::path::PathBuf {
     assert!(invoke(&home, &["init"]).status.success());
     network::assign_api_port(&home);
     home
+}
+
+fn save_model_references(home: &Path) {
+    use ethos_domain::workspace::{agent::AgentSpec, owner::WorkspaceOwner};
+    for name in ["one", "two"] {
+        let mut workspace = WorkspaceOwner::create(&home.join("workspaces"), name).unwrap();
+        for (name, model) in [
+            ("local", "ollama/namespace/model:tag"),
+            ("same", "ollama/namespace/model:tag"),
+            ("remote", "openai/unknown-model"),
+        ] {
+            workspace
+                .create_agent(AgentSpec {
+                    name: name.into(),
+                    model: model.into(),
+                    options: Default::default(),
+                    capabilities: Vec::new(),
+                })
+                .unwrap();
+        }
+        workspace.close().unwrap();
+    }
+}
+
+#[test]
+fn saved_models_are_deduplicated_refreshed_and_retained_after_failed_discovery() {
+    let home = init_home();
+    save_model_references(&home);
+    let mut owner = start(&home, "discovery-sequence");
+    let original = wait_ready(&home, &mut owner);
+    let providers = original["model_metadata"]["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0]["model"], "namespace/model:tag");
+    assert_eq!(providers[0]["metadata"]["observed_context_tokens"], 4096);
+    assert_eq!(
+        fs::read_to_string(home.join("provider-requests")).unwrap(),
+        "namespace/model:tag\n"
+    );
+
+    let partial = invoke(&home, &["reload"]);
+    assert_eq!(partial.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&partial.stderr)
+            .contains("catalogue refreshed; provider refresh failed")
+    );
+    let stale = status(&home);
+    assert_eq!(stale["state"], "degraded");
+    assert!(stale["model_metadata"]["refresh_error"].is_null());
+    assert_eq!(
+        stale["model_metadata"]["providers"][0]["revision"],
+        providers[0]["revision"]
+    );
+    assert_eq!(
+        stale["model_metadata"]["providers"][0]["refresh_error"],
+        "unavailable"
+    );
+
+    assert!(invoke(&home, &["reload"]).status.success());
+    let changed = status(&home);
+    assert_eq!(changed["state"], "ready");
+    assert_eq!(
+        changed["model_metadata"]["providers"][0]["metadata"]["observed_context_tokens"],
+        2048
+    );
+    assert_ne!(
+        changed["model_metadata"]["providers"][0]["revision"],
+        providers[0]["revision"]
+    );
+    assert!(invoke(&home, &["stop"]).status.success());
+    wait_exit(&mut owner);
+
+    let mut owner = start(&home, "discovery-offline");
+    let offline = wait_ready(&home, &mut owner);
+    assert_eq!(offline["state"], "degraded");
+    assert_eq!(
+        offline["model_metadata"]["providers"][0]["revision"],
+        changed["model_metadata"]["providers"][0]["revision"]
+    );
+    assert!(invoke(&home, &["stop"]).status.success());
+    wait_exit(&mut owner);
+    fs::remove_file(home.join("provider-requests")).unwrap();
+
+    let mut owner = start(&home, "discovery-slow");
+    wait_for(&home, || home.join("provider-requests").exists());
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &owner.0.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    wait_exit(&mut owner);
+    assert_eq!(status(&home)["clean_shutdown"], true);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn catalogue_and_provider_failures_are_independent_without_prior_caches() {
+    for behaviour in ["offline", "discovery-offline"] {
+        let home = init_home();
+        save_model_references(&home);
+        let mut owner = start(&home, behaviour);
+        let state = wait_ready(&home, &mut owner);
+        assert_eq!(state["state"], "degraded");
+        let metadata = &state["model_metadata"];
+        if behaviour == "offline" {
+            assert!(metadata["revision"].is_null());
+            assert_eq!(metadata["refresh_error"], "unavailable");
+            assert!(metadata["providers"][0]["revision"].is_string());
+            assert!(metadata["provider_refresh_error"].is_null());
+        } else {
+            assert!(metadata["revision"].is_string());
+            assert!(metadata["providers"][0]["revision"].is_null());
+            assert_eq!(metadata["provider_refresh_error"], "unavailable");
+        }
+        assert!(invoke(&home, &["stop"]).status.success());
+        wait_exit(&mut owner);
+        fs::remove_dir_all(home).unwrap();
+    }
 }
 
 fn status(home: &Path) -> serde_json::Value {
@@ -307,7 +431,7 @@ fn startup_uses_cached_or_empty_metadata_and_cancels_http_on_shutdown() {
     assert!(!path.exists());
     let partial = invoke(&home, &["reload"]);
     assert_eq!(partial.status.code(), Some(3));
-    assert!(String::from_utf8_lossy(&partial.stderr).contains("retained metadata revision: none"));
+    assert!(String::from_utf8_lossy(&partial.stderr).contains("active catalogue revision: none"));
     assert_eq!(status(&home)["ready"], true);
     assert!(invoke(&home, &["stop"]).status.success());
     wait_exit(&mut owner);
