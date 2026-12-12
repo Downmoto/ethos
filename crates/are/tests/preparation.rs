@@ -19,7 +19,7 @@ async fn discovery_uses_the_preparations_credential_and_metadata_snapshot() {
     };
     home.initialise().unwrap();
     let _lock = home.lock().unwrap();
-    let config = config::load(&home.config_path()).unwrap();
+    let config = config::load_with_sources(&home.config_path()).unwrap();
     let mut workspace = WorkspaceOwner::create(&home.workspaces_path(), "one").unwrap();
     let definition = workspace
         .create_agent(AgentSpec {
@@ -32,7 +32,7 @@ async fn discovery_uses_the_preparations_credential_and_metadata_snapshot() {
     provider_credentials::set(&home, "ollama", b"first-token").unwrap();
     let record = Arc::new(
         CachedProviderMetadata::new(
-            &config.ollama,
+            &config.config.ollama,
             OllamaMetadata {
                 model: "namespace/model:tag".into(),
                 native_context_tokens: Some(131072),
@@ -57,7 +57,7 @@ async fn discovery_uses_the_preparations_credential_and_metadata_snapshot() {
             else {
                 panic!("expected resolution");
             };
-            assert_eq!(provider, Provider::Ollama(config.ollama.clone()));
+            assert_eq!(provider, Provider::Ollama(config.config.ollama.clone()));
             assert_eq!(model, "namespace/model:tag");
             assert_eq!(credential.unwrap().as_bytes(), b"first-token");
             provider_credentials::set(&home, "ollama", b"second-token").unwrap();
@@ -115,7 +115,7 @@ async fn preparation_resolves_built_ins_requires_keys_and_preserves_snapshots() 
     };
     home.initialise().unwrap();
     let _lock = home.lock().unwrap();
-    let config = config::load(&home.config_path()).unwrap();
+    let config = config::load_with_sources(&home.config_path()).unwrap();
     let mut workspace = WorkspaceOwner::create(&home.workspaces_path(), "Research").unwrap();
     let definition = workspace
         .create_agent(AgentSpec {
@@ -140,7 +140,7 @@ async fn preparation_resolves_built_ins_requires_keys_and_preserves_snapshots() 
     assert_eq!(prepared.definition, definition);
     assert_eq!(
         prepared.provider,
-        config.provider(config::ProviderId::OpenAi)
+        config.config.provider(config::ProviderId::OpenAi)
     );
     provider_credentials::remove(&home, "openai").unwrap();
     assert_eq!(prepared.credential.unwrap().as_bytes(), b"test-private-key");
@@ -159,7 +159,7 @@ async fn preparation_resolves_built_ins_requires_keys_and_preserves_snapshots() 
         .unwrap();
     assert_eq!(
         prepared.provider,
-        config.provider(config::ProviderId::Ollama)
+        config.config.provider(config::ProviderId::Ollama)
     );
     assert!(prepared.credential.is_none());
     assert_eq!(prepared.model_name, "namespace/same-model:tag");

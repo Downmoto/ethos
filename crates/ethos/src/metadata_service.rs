@@ -389,14 +389,14 @@ mod tests {
         let owner = WorkspaceOwner::create(&home.workspaces_path(), "one").unwrap();
         let id = owner.manifest().id;
         owner.close().unwrap();
-        let config = ethos_core::config::load(&home.config_path()).unwrap();
+        let config = ethos_core::config::load_with_sources(&home.config_path()).unwrap();
         let health = Health::new("first-use".into(), 1);
         let (mut workspaces, workspace_handle) = WorkspaceService::new(home.workspaces_path());
         let deadline = Instant::now() + Duration::from_secs(5);
         let (mut service, handle) = MetadataService::new(
             home.path.clone(),
             deadline,
-            config.ollama.clone(),
+            config.config.ollama.clone(),
             workspace_handle.clone(),
             health.clone(),
         );
@@ -454,8 +454,44 @@ mod tests {
         );
         assert_eq!(original.metadata().observed_context_tokens, Some(4096));
 
+        assert_eq!(
+            first.limits.assumed_context_window.as_ref().unwrap().tokens,
+            4096
+        );
+        assert_eq!(
+            later.limits.assumed_context_window.as_ref().unwrap().tokens,
+            2048
+        );
+        let text = fs::read_to_string(home.config_path()).unwrap();
+        fs::write(
+            home.config_path(),
+            format!("{text}\n[are]\nfallback_context_tokens=1024\n"),
+        )
+        .unwrap();
+        let changed = ethos_core::config::load_with_sources(&home.config_path()).unwrap();
+        let definition = cell
+            .run(|owner| owner.agents())
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .next()
+            .unwrap();
+        let smaller = are::prepare_agent(&home, &changed, definition, &handle.client)
+            .await
+            .unwrap();
+        assert_eq!(smaller.limits.assumed_context_window.unwrap().tokens, 1024);
+        assert_eq!(
+            smaller.limits.fallback.unwrap().source,
+            ethos_core::config::ValueSource::File
+        );
+        assert_eq!(
+            first.limits.assumed_context_window.as_ref().unwrap().tokens,
+            4096
+        );
+
         let cached = CachedProviderMetadata::new(
-            &config.ollama,
+            &config.config.ollama,
             OllamaMetadata {
                 model: "missing/model".into(),
                 native_context_tokens: Some(65536),

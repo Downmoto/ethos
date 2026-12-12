@@ -68,6 +68,49 @@ fn init_home() -> std::path::PathBuf {
     home
 }
 
+#[test]
+fn fallback_configuration_reloads_with_source_and_preserves_valid_active_values() {
+    let home = init_home();
+    let mut owner = start(&home, "valid");
+    wait_ready(&home, &mut owner);
+    assert!(
+        String::from_utf8_lossy(&invoke(&home, &["config", "show"]).stdout)
+            .contains("are.fallback_context_tokens = 128000 (default)")
+    );
+    let path = home.join("config.toml");
+    let initial = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        format!("{initial}\n[are]\nfallback_context_tokens=64000\n"),
+    )
+    .unwrap();
+    assert!(invoke(&home, &["reload"]).status.success());
+    assert!(
+        String::from_utf8_lossy(&invoke(&home, &["config", "show"]).stdout)
+            .contains("are.fallback_context_tokens = 64000 (file)")
+    );
+    fs::write(
+        &path,
+        format!("{initial}\n[are]\nfallback_context_tokens=0\n"),
+    )
+    .unwrap();
+    assert_eq!(invoke(&home, &["reload"]).status.code(), Some(2));
+    assert_eq!(status(&home)["config_generation"], 1);
+    assert!(
+        String::from_utf8_lossy(&invoke(&home, &["config", "show"]).stdout)
+            .contains("are.fallback_context_tokens = 64000 (file)")
+    );
+    fs::write(&path, format!("{initial}\n[are]\n")).unwrap();
+    assert!(invoke(&home, &["reload"]).status.success());
+    assert!(
+        String::from_utf8_lossy(&invoke(&home, &["config", "show"]).stdout)
+            .contains("are.fallback_context_tokens = 128000 (default)")
+    );
+    assert!(invoke(&home, &["stop"]).status.success());
+    wait_exit(&mut owner);
+    fs::remove_dir_all(home).unwrap();
+}
+
 fn save_model_references(home: &Path) {
     use ethos_domain::workspace::{agent::AgentSpec, owner::WorkspaceOwner};
     for name in ["one", "two"] {

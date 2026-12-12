@@ -198,6 +198,11 @@ async fn show_config(home: &ethos_core::home::Home) -> Result<(), ethos_core::Er
         data["api_listen"].as_str().unwrap(),
         data["api_source"].as_str().unwrap()
     );
+    println!(
+        "are.fallback_context_tokens = {} ({})",
+        data["fallback_context_tokens"],
+        data["fallback_context_source"].as_str().unwrap()
+    );
     println!("openai = {}", data["openai"]);
     println!("ollama = {}", data["ollama"]);
     Ok(())

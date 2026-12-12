@@ -412,6 +412,8 @@ pub fn config_data(active: &ResolvedConfig) -> serde_json::Value {
         "api_source": active.api_source,
         "openai": active.config.openai,
         "ollama": active.config.ollama,
+        "fallback_context_tokens": active.config.are.fallback_context_tokens,
+        "fallback_context_source": active.are_fallback_source,
     })
 }
 

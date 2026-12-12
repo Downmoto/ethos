@@ -24,6 +24,7 @@ dependencies = [
  "ethos-core",
  "ethos-domain",
  "model_provider",
+ "serde",
  "tokio",
 ]
 

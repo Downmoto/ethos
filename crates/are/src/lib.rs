@@ -7,13 +7,15 @@
 
 use ethos_core::{
     Error, ErrorCode,
-    config::Config,
+    config::ResolvedConfig,
     home::Home,
     metadata::{MetadataClient, ModelMetadataSnapshot},
     provider_credentials::{self, Credential},
 };
 use ethos_domain::workspace::agent::AgentDefinition;
 use model_provider::provider::Provider;
+
+pub mod limits;
 
 /// Validated definition and instance configuration captured before admission.
 /// Deliberately omits Debug because it owns a credential snapshot.
@@ -22,7 +24,10 @@ pub struct PreparedAgent {
     pub provider: Provider,
     pub model_name: String,
     pub credential: Option<Credential>,
+    /// Metadata for this preparation; subsequent provider requests resolve anew.
     pub metadata: ModelMetadataSnapshot,
+    /// Bounds captured from this preparation's metadata and configuration.
+    pub limits: limits::ModelLimits,
 }
 
 /// Resolves an agent under instance ownership. This performs no durable admission
@@ -30,14 +35,14 @@ pub struct PreparedAgent {
 /// workspace work; failed discovery retains cached or empty metadata for budgeting.
 pub async fn prepare_agent(
     home: &Home,
-    config: &Config,
+    config: &ResolvedConfig,
     definition: AgentDefinition,
     metadata: &MetadataClient,
 ) -> Result<PreparedAgent, Error> {
     definition.spec.validate()?;
     let (id, model_name) = definition.spec.selected_model()?;
     let model_name = model_name.to_owned();
-    let provider = config.provider(id);
+    let provider = config.config.provider(id);
     let credential_home = Home {
         path: home.path.clone(),
         source: home.source,
@@ -56,11 +61,19 @@ pub async fn prepare_agent(
     let metadata = metadata
         .resolve(provider.clone(), model_name.clone(), discovery_key)
         .await?;
+    let limits = limits::resolve(
+        &provider,
+        &model_name,
+        &metadata,
+        config.config.are.fallback_context_tokens,
+        config.are_fallback_source,
+    )?;
     Ok(PreparedAgent {
         definition,
         provider,
         model_name,
         credential,
         metadata,
+        limits,
     })
 }

@@ -29,6 +29,8 @@ pub struct Config {
     pub openai: OpenAiProvider,
     #[serde(default)]
     pub ollama: OllamaProvider,
+    #[serde(default)]
+    pub are: Are,
 }
 
 impl Config {
@@ -61,6 +63,7 @@ pub struct ResolvedConfig {
     pub shutdown_source: ValueSource,
     /// Source of `api.listen`.
     pub api_source: ValueSource,
+    pub are_fallback_source: ValueSource,
 }
 
 /// Whether a value was explicitly set or supplied by its default.
@@ -126,6 +129,21 @@ pub struct Api {
     pub listen: SocketAddr,
 }
 
+/// Live-reloadable assumptions used when model bounds cannot be established.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Are {
+    pub fallback_context_tokens: u64,
+}
+
+impl Default for Are {
+    fn default() -> Self {
+        Self {
+            fallback_context_tokens: 128000,
+        }
+    }
+}
+
 impl Default for Logging {
     fn default() -> Self {
         Self {
@@ -163,11 +181,13 @@ pub fn load_with_sources(path: &Path) -> Result<ResolvedConfig, Error> {
     let logging_source = source_of(&table, "logging", "level");
     let shutdown_source = source_of(&table, "shutdown", "grace_seconds");
     let api_source = source_of(&table, "api", "listen");
+    let are_fallback_source = source_of(&table, "are", "fallback_context_tokens");
     Ok(ResolvedConfig {
         config,
         logging_source,
         shutdown_source,
         api_source,
+        are_fallback_source,
     })
 }
 
@@ -198,7 +218,7 @@ fn source_of(table: &toml::Table, section: &str, field: &str) -> ValueSource {
 
 /// Lists restart-required changes without modifying either snapshot.
 ///
-/// `shutdown.grace_seconds` is omitted because it can be applied by reload.
+/// Shutdown grace and ARE fallback changes can be applied by reload.
 pub fn restart_fields(active: &Config, candidate: &Config) -> Vec<RestartField> {
     let mut fields = Vec::new();
     if active.schema_version != candidate.schema_version {
@@ -241,6 +261,12 @@ fn parse(text: &str) -> Result<Config, Error> {
             "shutdown.grace_seconds must be 1 through 600",
         ));
     }
+    if config.are.fallback_context_tokens == 0 {
+        return Err(Error::new(
+            ErrorCode::InvalidConfig,
+            "are.fallback_context_tokens must be positive",
+        ));
+    }
     if !config.api.listen.ip().is_loopback() || config.api.listen.port() == 0 {
         return Err(Error::new(
             ErrorCode::InvalidConfig,
@@ -259,6 +285,39 @@ fn parse(text: &str) -> Result<Config, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn are_fallback_is_positive_live_reloadable_and_source_aware() {
+        let active = parse(INITIAL).unwrap();
+        assert_eq!(active.are.fallback_context_tokens, 128000);
+        let configured = parse("schema_version=1\n[are]\nfallback_context_tokens=64000").unwrap();
+        assert!(restart_fields(&active, &configured).is_empty());
+        assert_eq!(configured.are.fallback_context_tokens, 64000);
+        for field in [
+            "fallback_context_tokens=0",
+            "fallback_context_tokens=-1",
+            "fallback_context_tokens='64000'",
+            "extra=1",
+        ] {
+            assert!(parse(&format!("schema_version=1\n[are]\n{field}")).is_err());
+        }
+        let path = std::env::temp_dir().join(format!("ethos-fallback-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "schema_version=1\n[are]\n").unwrap();
+        assert_eq!(
+            load_with_sources(&path).unwrap().are_fallback_source,
+            ValueSource::Default
+        );
+        std::fs::write(
+            &path,
+            "schema_version=1\n[are]\nfallback_context_tokens=128000",
+        )
+        .unwrap();
+        assert_eq!(
+            load_with_sources(&path).unwrap().are_fallback_source,
+            ValueSource::File
+        );
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn rejects_bad_config() {
