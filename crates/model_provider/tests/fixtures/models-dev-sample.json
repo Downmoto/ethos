@@ -1,0 +1,32 @@
+{
+  "openai": {
+    "id": "openai",
+    "models": {
+      "gpt-4o": {
+        "id": "gpt-4o",
+        "type": "chat",
+        "status": "deprecated",
+        "limit": {"context": 128000, "output": 16384},
+        "capabilities": {"tools": {"supported": true}, "temperature": true},
+        "api": {"chat-completions": {}, "responses": {}},
+        "cost": {
+          "text": {"input": {"price": 2.5, "cache": {"read": 1.25}}, "output": {"price": 10}},
+          "multipliers": [{"when": {"service_tier": {"equals": "priority"}}, "factor": {"text": 1.7}}]
+        }
+      },
+      "embedding": {"id": "embedding", "type": "embedding", "limit": {"context": 0}}
+    }
+  },
+  "example-host": {
+    "id": "example-host",
+    "models": {
+      "lab/model:tag": {
+        "id": "lab/model:tag",
+        "canonical_id": "lab/model",
+        "type": "chat",
+        "limit": {"context": 0, "input": 2048},
+        "api": {"chat-completions": {}}
+      }
+    }
+  }
+}

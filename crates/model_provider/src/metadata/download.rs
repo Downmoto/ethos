@@ -5,8 +5,7 @@ use crate::{Error, ErrorCode};
 use reqwest::{Client, StatusCode, header};
 use std::time::Duration;
 
-pub const SOURCE: &str =
-    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
+pub const SOURCE: &str = "https://models.dev/experimental/v2.0/api.json";
 pub const MAX_ETAG_BYTES: usize = 1024;
 
 pub enum Download {
@@ -117,7 +116,7 @@ mod tests {
 
     #[tokio::test]
     async fn downloads_and_retains_raw_bytes_and_validator() {
-        let body = include_bytes!("../../tests/fixtures/litellm-sample.json");
+        let body = include_bytes!("../../tests/fixtures/models-dev-sample.json");
         for validator in [Some("W/\"revision-2\""), None] {
             let header = validator
                 .map(|value| format!("ETag: {value}\r\n"))

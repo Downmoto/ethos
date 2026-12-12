@@ -283,7 +283,8 @@ impl Discovery {
                 .duration_since(UNIX_EPOCH)
                 .map_err(|_| worker_error())?
                 .as_secs();
-            let candidate = CachedProviderMetadata::new(&provider, metadata, now)?;
+            let candidate =
+                CachedProviderMetadata::new(&Provider::Ollama(provider), metadata, now)?;
             cache::save(
                 &Home {
                     path: home,

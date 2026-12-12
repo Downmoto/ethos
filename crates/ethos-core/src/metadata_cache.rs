@@ -6,7 +6,7 @@ use crate::{
     home::{Home, validate_private_path},
 };
 use model_provider::metadata::{
-    LITELLM_LICENCE, MAX_DOCUMENT_BYTES, Metadata,
+    MAX_DOCUMENT_BYTES, MODELS_DEV_LICENCE, Metadata,
     download::{MAX_ETAG_BYTES, SOURCE},
 };
 use serde::{Deserialize, Serialize};
@@ -75,14 +75,14 @@ impl CachedMetadata {
             validated_at: fetched_at,
             revision,
             document: String::from_utf8(document).map_err(|_| invalid())?,
-            licence: LITELLM_LICENCE.to_owned(),
+            licence: MODELS_DEV_LICENCE.to_owned(),
         })
     }
 
     fn validate(envelope: Envelope) -> Result<Self, Error> {
         if envelope.version != 1
             || envelope.source != SOURCE
-            || envelope.licence != LITELLM_LICENCE
+            || envelope.licence != MODELS_DEV_LICENCE
             || envelope.validated_at < envelope.fetched_at
             || envelope.document.len() > MAX_DOCUMENT_BYTES
             || envelope.etag.as_ref().is_some_and(|etag| {
@@ -166,7 +166,7 @@ fn cache_path(home: &Home, name: &str, create: bool) -> Result<Option<PathBuf>, 
 /// Missing storage is distinct from unsafe paths or an invalid cache.
 /// The service reports errors and falls back to an empty snapshot when needed.
 pub fn load(home: &Home) -> Result<Option<CachedMetadata>, Error> {
-    let Some(bytes) = read_cache(home, "litellm.json", MAX_CACHE_BYTES)? else {
+    let Some(bytes) = read_cache(home, "models.dev.json", MAX_CACHE_BYTES)? else {
         return Ok(None);
     };
     let envelope = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
@@ -203,7 +203,7 @@ fn read_cache(home: &Home, name: &str, max_bytes: usize) -> Result<Option<Vec<u8
 /// Atomically replaces the whole envelope, including its document and validator.
 /// The service publishes a new active snapshot only after this succeeds.
 pub fn save(home: &Home, cache: &CachedMetadata) -> Result<(), Error> {
-    write_cache(home, "litellm.json", &cache.envelope)
+    write_cache(home, "models.dev.json", &cache.envelope)
 }
 
 fn write_cache(home: &Home, name: &str, envelope: &impl Serialize) -> Result<(), Error> {
@@ -249,7 +249,7 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     const DOCUMENT: &[u8] =
-        br#"{"example":{"litellm_provider":"openai","mode":"chat","max_input_tokens":128000}}"#;
+        br#"{"openai":{"id":"openai","models":{"example":{"id":"example","type":"chat","limit":{"input":128000},"api":{"chat-completions":{}}}}}}"#;
 
     fn home() -> Home {
         let home = Home {
@@ -266,17 +266,22 @@ mod tests {
         let _lock = home.lock().unwrap();
         assert!(load(&home).unwrap().is_none());
         assert!(!home.path.join("cache").exists());
+        let legacy = serde_json::json!({"etag": "\"legacy\""});
+        write_cache(&home, "litellm.json", &legacy).unwrap();
+        assert!(load(&home).unwrap().is_none());
         let first = CachedMetadata::new(DOCUMENT.to_vec(), Some("W/\"one\"".into()), 100).unwrap();
         save(&home, &first).unwrap();
-        let path = cache_path(&home, "litellm.json", false).unwrap().unwrap();
+        let path = cache_path(&home, "models.dev.json", false)
+            .unwrap()
+            .unwrap();
         let stored: Envelope = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(stored.document.as_bytes(), DOCUMENT);
         assert_eq!(stored.source, SOURCE);
-        assert_eq!(stored.licence, LITELLM_LICENCE);
+        assert_eq!(stored.licence, MODELS_DEV_LICENCE);
         let loaded = load(&home).unwrap().unwrap();
         assert_eq!(loaded.revision(), first.revision());
         assert_eq!(loaded.etag(), Some("W/\"one\""));
-        assert_eq!(loaded.metadata().models.len(), 1);
+        assert!(loaded.metadata().find("openai", "example").is_some());
 
         let checked = loaded.revalidated(200).unwrap();
         save(&home, &checked).unwrap();
@@ -298,7 +303,7 @@ mod tests {
         for (name, mode) in [
             ("cache", 0o700),
             ("cache/model-metadata", 0o700),
-            ("cache/model-metadata/litellm.json", 0o600),
+            ("cache/model-metadata/models.dev.json", 0o600),
         ] {
             assert_eq!(
                 fs::metadata(home.path.join(name))
@@ -309,7 +314,11 @@ mod tests {
                 mode
             );
         }
-        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        let legacy_path = path.with_file_name("litellm.json");
+        let unchanged: serde_json::Value =
+            serde_json::from_slice(&fs::read(legacy_path).unwrap()).unwrap();
+        assert_eq!(unchanged, legacy);
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
         fs::remove_dir_all(&home.path).unwrap();
     }
 
@@ -318,7 +327,9 @@ mod tests {
         let home = home();
         let cache = CachedMetadata::new(DOCUMENT.to_vec(), None, 100).unwrap();
         save(&home, &cache).unwrap();
-        let path = cache_path(&home, "litellm.json", false).unwrap().unwrap();
+        let path = cache_path(&home, "models.dev.json", false)
+            .unwrap()
+            .unwrap();
         let original = serde_json::to_value(&cache.envelope).unwrap();
         for (field, value) in [
             ("version", serde_json::json!(2)),
@@ -360,7 +371,9 @@ mod tests {
         let home = home();
         let cache = CachedMetadata::new(DOCUMENT.to_vec(), None, 100).unwrap();
         save(&home, &cache).unwrap();
-        let path = cache_path(&home, "litellm.json", false).unwrap().unwrap();
+        let path = cache_path(&home, "models.dev.json", false)
+            .unwrap()
+            .unwrap();
         let original = fs::read(&path).unwrap();
         let backup = path.with_extension("saved");
         fs::rename(&path, &backup).unwrap();

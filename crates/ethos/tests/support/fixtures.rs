@@ -13,7 +13,7 @@ pub async fn ollama_discovery(
     provider: &model_provider::provider::OllamaProvider,
     model: &str,
     credential: Option<&[u8]>,
-) -> Result<model_provider::provider::OllamaMetadata, model_provider::Error> {
+) -> Result<model_provider::metadata::ProviderMetadata, model_provider::Error> {
     if std::env::var("ETHOS_TEST_OLLAMA").as_deref() == Ok("real") {
         return provider.discover(model, credential).await;
     }
@@ -53,7 +53,7 @@ pub async fn ollama_discovery(
         Ok("slow") => return std::future::pending().await,
         _ => (),
     }
-    Ok(model_provider::provider::OllamaMetadata {
+    Ok(model_provider::metadata::ProviderMetadata {
         model: model.into(),
         native_context_tokens: Some(131072),
         configured_context_tokens: Some(8192),
@@ -108,10 +108,10 @@ pub async fn metadata_download(
         Ok("reload-sequence" | "save-block" | "reload-delayed")
     ) && call > 1;
     let document = if changed {
-        br#"{"fixture":{"litellm_provider":"openai","mode":"chat","max_input_tokens":4096}}"#
+        br#"{"openai":{"id":"openai","models":{"fixture":{"id":"fixture","type":"chat","limit":{"input":4096},"api":{"chat-completions":{}}}}}}"#
             .to_vec()
     } else {
-        br#"{"fixture":{"litellm_provider":"openai","mode":"chat"}}"#.to_vec()
+        br#"{"openai":{"id":"openai","models":{"fixture":{"id":"fixture","type":"chat","api":{"chat-completions":{}}}}}}"#.to_vec()
     };
     Ok(Download::Updated {
         document,

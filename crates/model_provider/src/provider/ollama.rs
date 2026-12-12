@@ -5,24 +5,12 @@
 //! <https://docs.ollama.com/api/ps>.
 
 use super::{OllamaProvider, Provider};
-use crate::{Error, ErrorCode};
-use serde::{Deserialize, Serialize};
+use crate::{Error, ErrorCode, metadata::ProviderMetadata};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::time::Duration;
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OllamaMetadata {
-    pub model: String,
-    /// Model-native ceiling reported by the architecture's context_length field.
-    pub native_context_tokens: Option<u64>,
-    /// Modelfile num_ctx setting. Server and request overrides may differ.
-    pub configured_context_tokens: Option<u64>,
-    /// Context observed for this exact name in /api/ps, when loaded.
-    pub observed_context_tokens: Option<u64>,
-    pub capabilities: Option<Vec<String>>,
-}
 
 fn invalid() -> Error {
     Error::new(ErrorCode::InvalidMetadata, "invalid Ollama model metadata")
@@ -43,57 +31,52 @@ struct Show {
     error: Option<Value>,
 }
 
-impl OllamaMetadata {
-    fn from_show(model: &str, bytes: &[u8]) -> Result<Self, Error> {
-        let show: Show = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-        if show.error.is_some()
-            || (show.model_info.is_none()
-                && show.parameters.is_none()
-                && show.capabilities.is_none())
-        {
+fn parse_show(model: &str, bytes: &[u8]) -> Result<ProviderMetadata, Error> {
+    let show: Show = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    if show.error.is_some()
+        || (show.model_info.is_none() && show.parameters.is_none() && show.capabilities.is_none())
+    {
+        return Err(invalid());
+    }
+    let mut native_context_tokens = None;
+    if let Some(info) = show.model_info
+        && let Some(architecture) = info.get("general.architecture")
+    {
+        let architecture = architecture.as_str().ok_or_else(invalid)?;
+        if architecture.trim().is_empty() {
             return Err(invalid());
         }
-        let mut native_context_tokens = None;
-        if let Some(info) = show.model_info
-            && let Some(architecture) = info.get("general.architecture")
-        {
-            let architecture = architecture.as_str().ok_or_else(invalid)?;
-            if architecture.trim().is_empty() {
+        if let Some(context) = info.get(&format!("{architecture}.context_length")) {
+            native_context_tokens = Some(context.as_u64().filter(|n| *n > 0).ok_or_else(invalid)?);
+        }
+    }
+    let mut configured_context_tokens = None;
+    if let Some(parameters) = show.parameters {
+        for line in parameters.lines() {
+            let mut fields = line.split_whitespace();
+            if fields.next() != Some("num_ctx") {
+                continue;
+            }
+            let context = fields
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(invalid)?;
+            if fields.next().is_some()
+                || configured_context_tokens.is_some_and(|previous| previous != context)
+            {
                 return Err(invalid());
             }
-            if let Some(context) = info.get(&format!("{architecture}.context_length")) {
-                native_context_tokens =
-                    Some(context.as_u64().filter(|n| *n > 0).ok_or_else(invalid)?);
-            }
+            configured_context_tokens = Some(context);
         }
-        let mut configured_context_tokens = None;
-        if let Some(parameters) = show.parameters {
-            for line in parameters.lines() {
-                let mut fields = line.split_whitespace();
-                if fields.next() != Some("num_ctx") {
-                    continue;
-                }
-                let context = fields
-                    .next()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .filter(|n| *n > 0)
-                    .ok_or_else(invalid)?;
-                if fields.next().is_some()
-                    || configured_context_tokens.is_some_and(|previous| previous != context)
-                {
-                    return Err(invalid());
-                }
-                configured_context_tokens = Some(context);
-            }
-        }
-        Ok(Self {
-            model: model.to_owned(),
-            native_context_tokens,
-            configured_context_tokens,
-            observed_context_tokens: None,
-            capabilities: show.capabilities,
-        })
     }
+    Ok(ProviderMetadata {
+        model: model.to_owned(),
+        native_context_tokens,
+        configured_context_tokens,
+        observed_context_tokens: None,
+        capabilities: show.capabilities,
+    })
 }
 
 fn observed_context(model: &str, bytes: &[u8]) -> Result<Option<u64>, Error> {
@@ -153,7 +136,7 @@ impl OllamaProvider {
         &self,
         model: &str,
         credential: Option<&[u8]>,
-    ) -> Result<OllamaMetadata, Error> {
+    ) -> Result<ProviderMetadata, Error> {
         if model.trim().is_empty() {
             return Err(invalid());
         }
@@ -192,7 +175,7 @@ impl OllamaProvider {
             })
         };
         let document = response_bytes(request("show", true)?).await?;
-        let mut metadata = OllamaMetadata::from_show(model, &document)?;
+        let mut metadata = parse_show(model, &document)?;
         if let Ok(document) = response_bytes(request("ps", false)?).await {
             metadata.observed_context_tokens = observed_context(model, &document).ok().flatten();
         }
@@ -207,7 +190,7 @@ mod tests {
 
     #[test]
     fn preserves_native_limits_and_configuration_hints_separately() {
-        let metadata = OllamaMetadata::from_show("namespace/model:tag", br#"{
+        let metadata = parse_show("namespace/model:tag", br#"{
             "model_info":{"general.architecture":"llama","llama.context_length":131072,"other.context_length":9},
             "parameters":"temperature 0.7\nnum_ctx 4096\nstop quoted words",
             "capabilities":["completion","vision"],"future_field":true
@@ -218,7 +201,7 @@ mod tests {
         assert_eq!(metadata.observed_context_tokens, None);
         assert_eq!(metadata.capabilities.unwrap(), ["completion", "vision"]);
         assert_eq!(
-            OllamaMetadata::from_show("unknown", br#"{"model_info":{}}"#)
+            parse_show("unknown", br#"{"model_info":{}}"#)
                 .unwrap()
                 .native_context_tokens,
             None
@@ -239,8 +222,7 @@ mod tests {
             json!({"parameters":"num_ctx 4096 extra"}),
             json!({"parameters":"num_ctx 4096\nnum_ctx 8192"}),
         ] {
-            let error = OllamaMetadata::from_show("model", &serde_json::to_vec(&document).unwrap())
-                .unwrap_err();
+            let error = parse_show("model", &serde_json::to_vec(&document).unwrap()).unwrap_err();
             assert_eq!(error.code, ErrorCode::InvalidMetadata);
             assert!(!error.message.contains("secret"));
         }

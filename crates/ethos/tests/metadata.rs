@@ -108,26 +108,26 @@ fn stopped_inspection_uses_only_caches_and_identifies_assumptions_and_prices() {
     }
 
     let cached = CachedMetadata::new(
-        include_bytes!("../../model_provider/tests/fixtures/litellm-sample.json").to_vec(),
+        include_bytes!("../../model_provider/tests/fixtures/models-dev-sample.json").to_vec(),
         Some("\"inspect\"".into()),
         123,
     )
     .unwrap();
     metadata_cache::save(&home, &cached).unwrap();
-    let cache_path = path.join("cache/model-metadata/litellm.json");
+    let cache_path = path.join("cache/model-metadata/models.dev.json");
     let original = fs::read(&cache_path).unwrap();
     let known = inspect(&path, "openai/gpt-4o");
-    assert_eq!(known["limits"]["input_ceiling_tokens"], 128000);
+    assert!(known["limits"]["input_ceiling_tokens"].is_null());
     assert_eq!(known["limits"]["output_ceiling_tokens"], 16384);
-    assert!(known["limits"]["assumed_context_window"].is_null());
+    assert_eq!(known["limits"]["context_window"]["tokens"], 128000);
+    assert_eq!(known["limits"]["context_window"]["source"], "catalogue");
     assert_eq!(known["limits"]["catalogue_revision"], cached.revision());
     assert_eq!(known["catalogue_fetched_at"], 123);
     assert_eq!(known["pricing_selection"], "request_dependent");
     assert!(known["pricing_tier"].is_null());
-    assert!(
-        known["limits"]["catalogue_entry"]["prices"]
-            .to_string()
-            .contains("input_cost_per_token_priority")
+    assert_eq!(
+        known["limits"]["catalogue_entry"]["prices"]["multipliers"][0]["factor"]["text"],
+        1.7
     );
     assert_eq!(fs::read(&cache_path).unwrap(), original);
     fs::write(&cache_path, b"{broken").unwrap();
@@ -189,10 +189,10 @@ fn runtime_inspection_uses_active_config_and_first_use_discovery_then_stopped_ca
     let local = inspect(&home, "ollama/namespace/model:tag");
     assert!(!local.to_string().contains("inspection-secret"));
     assert_eq!(local["model"], "namespace/model:tag");
-    assert_eq!(local["limits"]["assumed_context_window"]["tokens"], 4096);
+    assert_eq!(local["limits"]["context_window"]["tokens"], 4096);
     assert_eq!(
-        local["limits"]["assumed_context_window"]["source"],
-        "ollama_loaded_observation"
+        local["limits"]["context_window"]["source"],
+        "provider_observation"
     );
     assert_eq!(local["budget"]["output_tokens"], 1024);
     assert_eq!(local["budget"]["input_budget_tokens"], 2816);
@@ -607,7 +607,7 @@ fn startup_uses_cached_or_empty_metadata_and_cancels_http_on_shutdown() {
     let home = std::env::temp_dir().join(format!("em-{}-{nonce:x}", std::process::id()));
     assert!(invoke(&home, &["init"]).status.success());
     network::assign_api_port(&home);
-    let path = home.join("cache/model-metadata/litellm.json");
+    let path = home.join("cache/model-metadata/models.dev.json");
 
     let mut owner = start(&home, "offline");
     let startup_status = wait_ready(&home, &mut owner);

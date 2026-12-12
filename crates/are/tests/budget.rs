@@ -9,7 +9,7 @@ use ethos_core::{
     metadata_cache::{CachedMetadata, provider::CachedProviderMetadata},
 };
 use ethos_domain::workspace::agent::AgentOptions;
-use model_provider::provider::{OllamaMetadata, OllamaProvider, Provider};
+use model_provider::{metadata::ProviderMetadata, provider::Provider};
 use std::sync::Arc;
 
 fn limits(
@@ -18,9 +18,14 @@ fn limits(
     output: Option<u64>,
     temperature: Option<bool>,
 ) -> ModelLimits {
-    let document = serde_json::to_vec(&serde_json::json!({"ollama/model": {
-        "litellm_provider":"ollama", "mode":"chat", "max_input_tokens":input,
-        "max_output_tokens":output, "supports_temperature":temperature,
+    let document = serde_json::to_vec(&serde_json::json!({"ollama": {
+        "id": "ollama",
+        "models": {"model": {
+            "id": "model", "type": "chat",
+            "limit": {"input": input, "output": output},
+            "capabilities": {"temperature": temperature},
+            "api": {"chat-completions": {}}
+        }}
     }}))
     .unwrap();
     let metadata = ModelMetadataSnapshot {
@@ -28,8 +33,8 @@ fn limits(
         provider: loaded.map(|tokens| {
             Arc::new(
                 CachedProviderMetadata::new(
-                    &OllamaProvider::default(),
-                    OllamaMetadata {
+                    &Provider::Ollama(Default::default()),
+                    ProviderMetadata {
                         model: "model".into(),
                         native_context_tokens: Some(131072),
                         configured_context_tokens: None,
@@ -88,7 +93,7 @@ fn default_output_reserve_fits_small_loaded_contexts_and_known_output_ceilings()
 fn input_ceilings_reserve_an_output_margin_without_becoming_total_windows() {
     let selected = limits(Some(2048), None, None, None);
     let budget = budget::resolve(&selected, &Default::default(), ["é你好🦫"]).unwrap();
-    assert!(budget.limits.assumed_context_window.is_none());
+    assert!(budget.limits.context_window.is_none());
     assert_eq!(budget.required_input_estimate, 20);
     assert_eq!(budget.input_budget_tokens, 768);
     assert_eq!(budget.check_input(["x".repeat(760).as_str()]).unwrap(), 768);
@@ -103,6 +108,32 @@ fn input_ceilings_reserve_an_output_margin_without_becoming_total_windows() {
     assert_eq!(stored["estimator_name"], "utf8_bytes");
     assert_eq!(stored["output_source"], "default");
     assert!(stored["limits"]["catalogue_revision"].is_string());
+}
+
+#[test]
+fn catalogue_window_and_input_ceiling_constrain_different_parts_of_the_request() {
+    let mut selected = limits(Some(2048), None, Some(1024), None);
+    selected.context_window = Some(are::limits::ContextWindow {
+        tokens: 4096,
+        source: are::limits::WindowSource::Catalogue,
+    });
+    let text = "x".repeat(2040);
+    let budget = budget::resolve(&selected, &Default::default(), [text.as_str()]).unwrap();
+    assert_eq!(budget.input_budget_tokens, 2048);
+    assert_eq!(budget.output_tokens, 1024);
+    assert_eq!(budget.required_input_estimate, 2048);
+
+    let too_large = "x".repeat(2041);
+    assert_eq!(
+        budget::resolve(&selected, &Default::default(), [too_large.as_str()])
+            .unwrap_err()
+            .code,
+        ErrorCode::ContextOverflow
+    );
+
+    selected.context_window.as_mut().unwrap().tokens = 2800;
+    let budget = budget::resolve(&selected, &Default::default(), ["hello"]).unwrap();
+    assert_eq!(budget.input_budget_tokens, 1520);
 }
 
 #[test]
@@ -178,7 +209,7 @@ fn oversized_mandatory_text_and_context_downgrades_fail_without_changing_snapsho
             .code,
         ErrorCode::ContextOverflow
     );
-    assert_eq!(prepared.limits.assumed_context_window.unwrap().tokens, 4096);
+    assert_eq!(prepared.limits.context_window.unwrap().tokens, 4096);
     assert_eq!(required, "你".repeat(200));
     let tiny = limits(None, Some(255), None, None);
     assert_eq!(
