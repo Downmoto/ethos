@@ -8,6 +8,7 @@ mod daemon;
 #[path = "../tests/support/fixtures.rs"]
 mod fixtures;
 mod metadata_service;
+mod model_inspection;
 mod production_services;
 mod workspace_service;
 #[cfg(feature = "test-fixtures")]
@@ -86,6 +87,13 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
         Command::Provider {
             command: cli::ProviderCommand::Credential { command },
         } => change_provider_credential(&home, command).await,
+        Command::Model {
+            command: cli::ModelCommand::Inspect { model },
+        } => {
+            let report = model_inspection::inspect(&home, &model).await?;
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            Ok(())
+        }
         command @ (Command::Maintenance { .. } | Command::Reload | Command::Stop) => {
             let operation = match command {
                 Command::Maintenance {

@@ -32,6 +32,7 @@ const MAX_REQUEST: u64 = 64 * 1024;
 pub enum Operation {
     Status,
     ConfigShow,
+    ModelInspect { model: String },
     ApiTokenCreate,
     ApiTokenRotate,
     ProviderCredentialSet { id: String, credential: String },
@@ -266,6 +267,15 @@ async fn handle(
                         "instance startup is still in progress",
                     )),
                     Operation::Reload => reload(active, home, health, control).await,
+                    Operation::ModelInspect { model } => {
+                        crate::model_inspection::running(
+                            active,
+                            home,
+                            &control.metadata.client,
+                            &model,
+                        )
+                        .await
+                    }
                     operation @ (Operation::ApiTokenCreate
                     | Operation::ApiTokenRotate
                     | Operation::ProviderCredentialSet { .. }

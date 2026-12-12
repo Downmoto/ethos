@@ -39,6 +39,20 @@ impl std::str::FromStr for ProviderId {
     }
 }
 
+/// Selects a built-in provider at the first separator; model names stay opaque.
+pub fn selected_model(reference: &str) -> Result<(ProviderId, &str), Error> {
+    let (provider, model) = reference
+        .split_once('/')
+        .filter(|(provider, model)| !provider.trim().is_empty() && !model.trim().is_empty())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidConfig,
+                "model must be provider/model with a nonempty model name",
+            )
+        })?;
+    Ok((provider.parse()?, model))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OpenAiProvider {

@@ -68,6 +68,154 @@ fn init_home() -> std::path::PathBuf {
     home
 }
 
+fn inspect(home: &Path, model: &str) -> serde_json::Value {
+    let output = invoke(home, &["model", "inspect", model]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn stopped_inspection_uses_only_caches_and_identifies_assumptions_and_prices() {
+    use ethos_core::{
+        home::{Home, Source},
+        metadata_cache::{self, CachedMetadata},
+    };
+    let path = init_home();
+    let home = Home {
+        path: path.clone(),
+        source: Source::Argument,
+    };
+    let empty = inspect(&path, "openai/unknown/model");
+    assert_eq!(empty["model"], "unknown/model");
+    assert_eq!(empty["state"], "stopped");
+    assert_eq!(empty["refresh_observation"], "not_checked_while_stopped");
+    assert_eq!(empty["limits"]["fallback"]["tokens"], 128000);
+    assert_eq!(empty["limits"]["fallback"]["source"], "default");
+    assert_eq!(empty["budget"]["output_tokens"], 1024);
+    assert_eq!(empty["budget"]["input_budget_tokens"], 126720);
+    assert_eq!(empty["pricing_selection"], "unknown");
+    assert!(empty["pricing_tier"].is_null());
+    assert!(!path.join("cache").exists());
+    for model in ["openai", "openai/", "/model", "google/model"] {
+        assert_eq!(
+            invoke(&path, &["model", "inspect", model]).status.code(),
+            Some(2)
+        );
+    }
+
+    let cached = CachedMetadata::new(
+        include_bytes!("../../model_provider/tests/fixtures/litellm-sample.json").to_vec(),
+        Some("\"inspect\"".into()),
+        123,
+    )
+    .unwrap();
+    metadata_cache::save(&home, &cached).unwrap();
+    let cache_path = path.join("cache/model-metadata/litellm.json");
+    let original = fs::read(&cache_path).unwrap();
+    let known = inspect(&path, "openai/gpt-4o");
+    assert_eq!(known["limits"]["input_ceiling_tokens"], 128000);
+    assert_eq!(known["limits"]["output_ceiling_tokens"], 16384);
+    assert!(known["limits"]["assumed_context_window"].is_null());
+    assert_eq!(known["limits"]["catalogue_revision"], cached.revision());
+    assert_eq!(known["catalogue_fetched_at"], 123);
+    assert_eq!(known["pricing_selection"], "request_dependent");
+    assert!(known["pricing_tier"].is_null());
+    assert!(
+        known["limits"]["catalogue_entry"]["prices"]
+            .to_string()
+            .contains("input_cost_per_token_priority")
+    );
+    assert_eq!(fs::read(&cache_path).unwrap(), original);
+    fs::write(&cache_path, b"{broken").unwrap();
+    let corrupt = inspect(&path, "openai/gpt-4o");
+    assert_eq!(
+        corrupt["limits"]["catalogue_refresh_error"],
+        "invalid_config"
+    );
+    assert_eq!(corrupt["limits"]["fallback"]["tokens"], 128000);
+    assert_eq!(fs::read(&cache_path).unwrap(), b"{broken");
+    let config_path = path.join("config.toml");
+    let initial = fs::read_to_string(&config_path).unwrap();
+    fs::write(
+        &config_path,
+        format!("{initial}\n[are]\nfallback_context_tokens=1\n"),
+    )
+    .unwrap();
+    let tiny = inspect(&path, "openai/unknown");
+    assert_eq!(tiny["limits"]["fallback"]["tokens"], 1);
+    assert!(tiny["budget"].is_null());
+    assert_eq!(tiny["budget_error"]["code"], "context_overflow");
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn runtime_inspection_uses_active_config_and_first_use_discovery_then_stopped_cache() {
+    let home = init_home();
+    let mut owner = start(&home, "valid");
+    wait_ready(&home, &mut owner);
+    let config = home.join("config.toml");
+    let initial = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        format!("{initial}\n[are]\nfallback_context_tokens=64000\n"),
+    )
+    .unwrap();
+    let remote = inspect(&home, "openai/unknown");
+    assert_eq!(remote["state"], "running");
+    assert_eq!(remote["limits"]["fallback"]["tokens"], 128000);
+    assert_eq!(remote["limits"]["fallback"]["source"], "default");
+    assert!(invoke(&home, &["reload"]).status.success());
+    let reloaded = inspect(&home, "openai/unknown");
+    assert_eq!(reloaded["limits"]["fallback"]["tokens"], 64000);
+    assert_eq!(reloaded["limits"]["fallback"]["source"], "file");
+    assert!(
+        invoke(
+            &home,
+            &[
+                "provider",
+                "credential",
+                "set",
+                "ollama",
+                "inspection-secret"
+            ]
+        )
+        .status
+        .success()
+    );
+    let local = inspect(&home, "ollama/namespace/model:tag");
+    assert!(!local.to_string().contains("inspection-secret"));
+    assert_eq!(local["model"], "namespace/model:tag");
+    assert_eq!(local["limits"]["assumed_context_window"]["tokens"], 4096);
+    assert_eq!(
+        local["limits"]["assumed_context_window"]["source"],
+        "ollama_loaded_observation"
+    );
+    assert_eq!(local["budget"]["output_tokens"], 1024);
+    assert_eq!(local["budget"]["input_budget_tokens"], 2816);
+    assert_eq!(
+        fs::read_to_string(home.join("provider-requests")).unwrap(),
+        "namespace/model:tag\n"
+    );
+    assert_eq!(
+        inspect(&home, "ollama/namespace/model:tag")["limits"],
+        local["limits"]
+    );
+    assert!(invoke(&home, &["stop"]).status.success());
+    wait_exit(&mut owner);
+    let stopped = inspect(&home, "ollama/namespace/model:tag");
+    assert_eq!(stopped["limits"], local["limits"]);
+    assert_eq!(stopped["budget"], local["budget"]);
+    assert_eq!(
+        fs::read_to_string(home.join("provider-requests")).unwrap(),
+        "namespace/model:tag\n"
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn fallback_configuration_reloads_with_source_and_preserves_valid_active_values() {
     let home = init_home();

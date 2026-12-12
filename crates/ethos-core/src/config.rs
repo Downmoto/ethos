@@ -1,7 +1,9 @@
 //! Strict instance configuration and the sources of effective values.
 
 use crate::{Error, ErrorCode};
-pub use model_provider::provider::{OllamaProvider, OpenAiProvider, Provider, ProviderId};
+pub use model_provider::provider::{
+    OllamaProvider, OpenAiProvider, Provider, ProviderId, selected_model,
+};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::Path;

@@ -288,11 +288,8 @@ impl AgentSpec {
 
     /// Selects a built-in provider while preserving its complete opaque model name.
     pub fn selected_model(&self) -> Result<(ethos_core::config::ProviderId, &str), Error> {
-        let (provider, name) = self.model_parts()?;
-        let id = provider
-            .parse::<ethos_core::config::ProviderId>()
-            .map_err(|error| Error::new(ErrorCode::InvalidRequest, error.message))?;
-        Ok((id, name))
+        ethos_core::config::selected_model(&self.model)
+            .map_err(|error| Error::new(ErrorCode::InvalidRequest, error.message))
     }
 
     pub fn validate(&self) -> Result<(), Error> {

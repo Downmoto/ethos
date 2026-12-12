@@ -9,6 +9,7 @@ license.workspace = true
 test-fixtures = []
 
 [dependencies]
+are = { path = "../are" }
 base64 = "=0.23.1"
 ethos-core = { path = "../ethos-core" }
 ethos-domain = { path = "../ethos-domain" }
@@ -22,7 +23,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "env-filter"] }
 
 [dev-dependencies]
-are = { path = "../are" }
 rusqlite = { version = "0.37", default-features = false, features = ["bundled"] }
 
 [lints]
