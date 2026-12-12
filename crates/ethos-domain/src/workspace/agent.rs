@@ -43,7 +43,8 @@ pub struct AgentSpec {
     pub capabilities: Vec<String>,
 }
 
-/// Text generation options. Omitted values retain the selected model's defaults.
+/// Text generation options. Omitted sampling values retain provider defaults;
+/// the ARE selects a capped output reserve when max_output_tokens is omitted.
 /// Model-specific support and bounds are checked before turn admission.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]

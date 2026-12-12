@@ -28,6 +28,7 @@ pub enum ErrorCode {
     DeadlineExpired,
     DependencyUnavailable,
     ProviderCredentialMissing,
+    ContextOverflow,
 }
 
 impl ErrorCode {
@@ -46,6 +47,7 @@ impl ErrorCode {
             Self::DeadlineExpired => "deadline_expired",
             Self::DependencyUnavailable => "dependency_unavailable",
             Self::ProviderCredentialMissing => "provider_credential_missing",
+            Self::ContextOverflow => "context_overflow",
         }
     }
 }

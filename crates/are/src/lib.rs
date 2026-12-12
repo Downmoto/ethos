@@ -15,6 +15,7 @@ use ethos_core::{
 use ethos_domain::workspace::agent::AgentDefinition;
 use model_provider::provider::Provider;
 
+pub mod budget;
 pub mod limits;
 
 /// Validated definition and instance configuration captured before admission.
@@ -68,6 +69,7 @@ pub async fn prepare_agent(
         config.config.are.fallback_context_tokens,
         config.are_fallback_source,
     )?;
+    budget::validate_options(&limits, &definition.spec.options)?;
     Ok(PreparedAgent {
         definition,
         provider,

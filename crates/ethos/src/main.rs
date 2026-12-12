@@ -35,7 +35,8 @@ async fn main() -> std::process::ExitCode {
                 | ErrorCode::NotFound
                 | ErrorCode::StaleRevision
                 | ErrorCode::InvalidConfig
-                | ErrorCode::RestartRequired => 2,
+                | ErrorCode::RestartRequired
+                | ErrorCode::ContextOverflow => 2,
                 ErrorCode::InstanceBusy
                 | ErrorCode::Unavailable
                 | ErrorCode::ProviderCredentialMissing

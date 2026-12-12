@@ -1,0 +1,193 @@
+use are::{
+    budget::{self, OutputSource},
+    limits::{self, ModelLimits},
+};
+use ethos_core::{
+    ErrorCode,
+    config::ValueSource,
+    metadata::ModelMetadataSnapshot,
+    metadata_cache::{CachedMetadata, provider::CachedProviderMetadata},
+};
+use ethos_domain::workspace::agent::AgentOptions;
+use model_provider::provider::{OllamaMetadata, OllamaProvider, Provider};
+use std::sync::Arc;
+
+fn limits(
+    input: Option<u64>,
+    loaded: Option<u64>,
+    output: Option<u64>,
+    temperature: Option<bool>,
+) -> ModelLimits {
+    let document = serde_json::to_vec(&serde_json::json!({"ollama/model": {
+        "litellm_provider":"ollama", "mode":"chat", "max_input_tokens":input,
+        "max_output_tokens":output, "supports_temperature":temperature,
+    }}))
+    .unwrap();
+    let metadata = ModelMetadataSnapshot {
+        catalogue: Some(Arc::new(CachedMetadata::new(document, None, 100).unwrap())),
+        provider: loaded.map(|tokens| {
+            Arc::new(
+                CachedProviderMetadata::new(
+                    &OllamaProvider::default(),
+                    OllamaMetadata {
+                        model: "model".into(),
+                        native_context_tokens: Some(131072),
+                        configured_context_tokens: None,
+                        observed_context_tokens: Some(tokens),
+                        capabilities: None,
+                    },
+                    100,
+                )
+                .unwrap(),
+            )
+        }),
+        ..Default::default()
+    };
+    limits::resolve(
+        &Provider::Ollama(Default::default()),
+        "model",
+        &metadata,
+        128000,
+        ValueSource::Default,
+    )
+    .unwrap()
+}
+
+#[test]
+fn default_output_reserve_fits_small_loaded_contexts_and_known_output_ceilings() {
+    let selected = limits(Some(32768), Some(4096), Some(8192), None);
+    let budget = budget::resolve(
+        &selected,
+        &Default::default(),
+        ["current instructions", "hello"],
+    )
+    .unwrap();
+    assert_eq!(budget.output_tokens, 1024);
+    assert_eq!(budget.preferred_output_tokens, 1024);
+    assert_eq!(budget.output_source, OutputSource::Default);
+    assert_eq!(budget.input_budget_tokens, 4096 - 1024 - 256);
+    assert_eq!(budget.safety_margin_tokens, 256);
+    assert_eq!(budget.estimator_name, "utf8_bytes");
+    assert_eq!(budget.estimator_version, 1);
+    let small_output = limits(Some(32768), None, Some(512), None);
+    assert_eq!(
+        budget::resolve(&small_output, &Default::default(), ["hello"])
+            .unwrap()
+            .output_tokens,
+        512
+    );
+    let tight = limits(None, Some(1536), None, None);
+    let required = "x".repeat(500);
+    let capped = budget::resolve(&tight, &Default::default(), [required.as_str()]).unwrap();
+    assert_eq!(capped.required_input_estimate, 508);
+    assert_eq!(capped.output_tokens, 1536 - 256 - 508);
+    assert_eq!(capped.input_budget_tokens, 508);
+}
+
+#[test]
+fn input_ceilings_reserve_an_output_margin_without_becoming_total_windows() {
+    let selected = limits(Some(2048), None, None, None);
+    let budget = budget::resolve(&selected, &Default::default(), ["é你好🦫"]).unwrap();
+    assert!(budget.limits.assumed_context_window.is_none());
+    assert_eq!(budget.required_input_estimate, 20);
+    assert_eq!(budget.input_budget_tokens, 768);
+    assert_eq!(budget.check_input(["x".repeat(760).as_str()]).unwrap(), 768);
+    assert_eq!(
+        budget
+            .check_input(["x".repeat(761).as_str()])
+            .unwrap_err()
+            .code,
+        ErrorCode::ContextOverflow
+    );
+    let stored = serde_json::to_value(&budget).unwrap();
+    assert_eq!(stored["estimator_name"], "utf8_bytes");
+    assert_eq!(stored["output_source"], "default");
+    assert!(stored["limits"]["catalogue_revision"].is_string());
+}
+
+#[test]
+fn explicit_settings_are_validated_without_clipping_or_guessing_unknown_support() {
+    let selected = limits(Some(32768), Some(4096), Some(2048), Some(false));
+    let options = AgentOptions {
+        max_output_tokens: Some(512),
+        ..Default::default()
+    };
+    let budget = budget::resolve(&selected, &options, ["hello"]).unwrap();
+    assert_eq!(budget.output_tokens, 512);
+    assert_eq!(budget.output_source, OutputSource::Agent);
+    for options in [
+        AgentOptions {
+            max_output_tokens: Some(2049),
+            ..Default::default()
+        },
+        AgentOptions {
+            temperature: Some(0.5),
+            ..Default::default()
+        },
+        AgentOptions {
+            max_output_tokens: Some(0),
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            budget::resolve(&selected, &options, ["hello"])
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidRequest
+        );
+    }
+    let unknown = limits(None, None, None, None);
+    assert!(
+        budget::resolve(
+            &unknown,
+            &AgentOptions {
+                temperature: Some(0.5),
+                ..Default::default()
+            },
+            ["hello"]
+        )
+        .is_ok()
+    );
+    let tight = limits(None, Some(1536), None, None);
+    let required = "x".repeat(500);
+    assert_eq!(
+        budget::resolve(
+            &tight,
+            &AgentOptions {
+                max_output_tokens: Some(1024),
+                ..Default::default()
+            },
+            [required.as_str()]
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::ContextOverflow
+    );
+}
+
+#[test]
+fn oversized_mandatory_text_and_context_downgrades_fail_without_changing_snapshots() {
+    let selected = limits(None, Some(4096), None, None);
+    let required = "你".repeat(200);
+    let prepared = budget::resolve(&selected, &Default::default(), [required.as_str()]).unwrap();
+    assert_eq!(prepared.required_input_estimate, 608);
+    let downgraded = limits(None, Some(600), None, None);
+    assert_eq!(
+        budget::resolve(&downgraded, &Default::default(), [required.as_str()])
+            .unwrap_err()
+            .code,
+        ErrorCode::ContextOverflow
+    );
+    assert_eq!(prepared.limits.assumed_context_window.unwrap().tokens, 4096);
+    assert_eq!(required, "你".repeat(200));
+    let tiny = limits(None, Some(255), None, None);
+    assert_eq!(
+        budget::resolve(&tiny, &Default::default(), ["hello"])
+            .unwrap_err()
+            .code,
+        ErrorCode::ContextOverflow
+    );
+    let huge = limits(Some(u64::MAX), None, None, None);
+    let budget = budget::resolve(&huge, &Default::default(), ["hello"]).unwrap();
+    assert_eq!(budget.input_budget_tokens, u64::MAX - 1280);
+}
