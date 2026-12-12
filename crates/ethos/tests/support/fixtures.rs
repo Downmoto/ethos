@@ -1,9 +1,5 @@
 //! Process fault fixtures compiled only with the `test-fixtures` feature.
 
-use crate::{
-    api::ApiService, control::Control, metadata_service::MetadataService, production_services,
-    workspace_service::WorkspaceService,
-};
 use ethos_core::{
     Error, ErrorCode,
     lifecycle::{Service, ServiceSpec, StopOutcome},
@@ -164,13 +160,7 @@ pub fn before_clean_commit() {
     }
 }
 
-pub fn registered(
-    control: Control,
-    metadata: MetadataService,
-    workspace: WorkspaceService,
-    api: ApiService,
-) -> Result<Vec<Box<dyn Service>>, Error> {
-    let mut services = production_services::registered(control, metadata, workspace, api)?;
+pub fn with_faults(mut services: Vec<Box<dyn Service>>) -> Result<Vec<Box<dyn Service>>, Error> {
     match std::env::var("ETHOS_TEST_FAULT") {
         Ok(value) if value == "after_dirty_commit" => std::process::abort(),
         Ok(value) if value == "during_stop" => services.push(Box::new(FaultService::DuringStop)),

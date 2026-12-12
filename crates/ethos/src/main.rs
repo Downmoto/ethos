@@ -9,12 +9,7 @@ mod daemon;
 mod fixtures;
 mod metadata_service;
 mod model_inspection;
-mod production_services;
 mod workspace_service;
-#[cfg(feature = "test-fixtures")]
-use fixtures as service_catalog;
-#[cfg(not(feature = "test-fixtures"))]
-use production_services as service_catalog;
 
 use clap::Parser;
 use ethos_core::{ErrorCode, config::LogLevel, token::ApiToken};
