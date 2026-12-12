@@ -89,7 +89,14 @@ fn stopped_inspection_uses_only_caches_and_identifies_assumptions_and_prices() {
         path: path.clone(),
         source: Source::Argument,
     };
-    let empty = inspect(&path, "openai/unknown/model");
+    let output = invoke(&path, &["model", "inspect", "openai/unknown/model"]);
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(
+            "No usable Models.dev catalogue is available for this instance. Start Ethos with `ethos run` to fetch it."
+        )
+    );
+    let empty: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(empty["model"], "unknown/model");
     assert_eq!(empty["state"], "stopped");
     assert_eq!(empty["refresh_observation"], "not_checked_while_stopped");
@@ -116,7 +123,10 @@ fn stopped_inspection_uses_only_caches_and_identifies_assumptions_and_prices() {
     metadata_cache::save(&home, &cached).unwrap();
     let cache_path = path.join("cache/model-metadata/models.dev.json");
     let original = fs::read(&cache_path).unwrap();
-    let known = inspect(&path, "openai/gpt-4o");
+    let output = invoke(&path, &["model", "inspect", "openai/gpt-4o"]);
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let known: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(known["limits"]["input_ceiling_tokens"].is_null());
     assert_eq!(known["limits"]["output_ceiling_tokens"], 16384);
     assert_eq!(known["limits"]["context_window"]["tokens"], 128000);
@@ -367,6 +377,14 @@ fn catalogue_and_provider_failures_are_independent_without_prior_caches() {
             assert_eq!(metadata["refresh_error"], "unavailable");
             assert!(metadata["providers"][0]["revision"].is_string());
             assert!(metadata["provider_refresh_error"].is_null());
+            let output = invoke(&home, &["model", "inspect", "openai/fixture"]);
+            assert!(output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("Run `ethos reload` to retry the fetch.")
+            );
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["limits"]["catalogue_refresh_error"], "unavailable");
         } else {
             assert!(metadata["revision"].is_string());
             assert!(metadata["providers"][0]["revision"].is_null());
