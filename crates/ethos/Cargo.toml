@@ -25,5 +25,26 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 [dev-dependencies]
 rusqlite = { version = "0.37", default-features = false, features = ["bundled"] }
 
+# Daemon process tests use deterministic metadata without public network access.
+[[test]]
+name = "api_token"
+required-features = ["test-fixtures"]
+
+[[test]]
+name = "config"
+required-features = ["test-fixtures"]
+
+[[test]]
+name = "http"
+required-features = ["test-fixtures"]
+
+[[test]]
+name = "ownership"
+required-features = ["test-fixtures"]
+
+[[test]]
+name = "workspace"
+required-features = ["test-fixtures"]
+
 [lints]
 workspace = true
