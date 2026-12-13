@@ -94,7 +94,7 @@ pub fn resolve(
             let compatible = entry
                 .protocols
                 .iter()
-                .any(|protocol| protocol == "chat-completions");
+                .any(|protocol| protocol == provider.generation_protocol());
             if !compatible {
                 diagnostics.push(Diagnostic::CatalogueEndpointMismatch);
             }

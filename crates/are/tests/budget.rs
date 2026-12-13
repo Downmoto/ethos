@@ -24,7 +24,7 @@ fn limits(
             "id": "model", "type": "chat",
             "limit": {"input": input, "output": output},
             "capabilities": {"temperature": temperature},
-            "api": {"chat-completions": {}}
+            "api": {"ollama-chat": {}}
         }}
     }}))
     .unwrap();

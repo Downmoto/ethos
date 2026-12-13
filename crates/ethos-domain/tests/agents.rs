@@ -273,12 +273,14 @@ fn legacy_model_reads_preserve_bytes_and_revisions_until_explicit_replacement() 
     );
     let legacy_custom = canonical.replace(
         "model = \"openai/model-1\"",
-        "model = { provider = 'old-custom-profile', name = 'model' }",
+        "model = { provider = 'openai/old-custom-profile', name = 'model' }",
     );
     fs::write(&path, &legacy_custom).unwrap();
     let custom = owner.agent(agent.id).unwrap();
-    assert_eq!(custom.spec.model, "old-custom-profile/model");
-    assert!(custom.spec.selected_model().is_err());
+    assert_eq!(custom.spec.model, "openai/old-custom-profile/model");
+    assert!(custom.spec.selected_model().is_ok());
+    assert!(custom.selected_model().is_err());
+    assert_eq!(custom.revision, FileRevision::of(legacy_custom.as_bytes()));
     assert_eq!(fs::read_to_string(&path).unwrap(), legacy_custom);
     let mut replacement = custom.spec;
     replacement.model = "ollama/model".into();

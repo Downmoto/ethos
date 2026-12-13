@@ -80,18 +80,7 @@ impl Discovery {
                     .await;
             }
         }
-        let state = snapshot.state.lock().unwrap();
-        let record = if matches!(provider, Provider::Ollama(_)) {
-            state.providers.get(&model)
-        } else {
-            None
-        };
-        Ok(ModelMetadataSnapshot {
-            catalogue: state.cached.clone(),
-            catalogue_error: state.failure,
-            provider: record.and_then(|record| record.cached.clone()),
-            discovery_error: record.and_then(|record| record.failure),
-        })
+        snapshot_for(snapshot, &provider, &model)
     }
 
     async fn saved_models(&self) -> Result<(BTreeSet<String>, bool), Error> {
@@ -110,7 +99,7 @@ impl Discovery {
                 }
             };
             for agent in agents.items {
-                if let Ok((ProviderId::Ollama, model)) = agent.spec.selected_model() {
+                if let Ok((ProviderId::Ollama, model)) = agent.selected_model() {
                     models.insert(model.to_owned());
                 }
             }
@@ -260,21 +249,19 @@ impl Discovery {
                 .map_err(|_| worker_error())??
             }
         };
+        let credential = credential.as_ref().map(|credential| credential.as_bytes());
         #[cfg(not(feature = "test-fixtures"))]
-        let discovery = self.ollama.discover(
-            model,
-            credential.as_ref().map(|credential| credential.as_bytes()),
-        );
+        let discovery = self.ollama.discover_until(model, credential, deadline);
         #[cfg(feature = "test-fixtures")]
-        let discovery = crate::fixtures::ollama_discovery(
-            &self.ollama,
-            model,
-            credential.as_ref().map(|credential| credential.as_bytes()),
-        );
+        let discovery =
+            crate::fixtures::ollama_discovery(&self.ollama, model, credential, deadline);
+        if *cancel.borrow() {
+            return Err(worker_error());
+        }
         let metadata = tokio::select! {
             biased;
             _ = cancel.changed() => return Err(worker_error()),
-            result = tokio::time::timeout_at(deadline.into(), discovery) => result.map_err(|_| worker_error())?.map_err(|error| Error::new(ErrorCode::Unavailable, error.message))?,
+            result = discovery => result.map_err(|error| Error::new(ErrorCode::Unavailable, error.message))?,
         };
         let home = self.home.clone();
         let provider = self.ollama.clone();
@@ -297,4 +284,29 @@ impl Discovery {
         .await
         .map_err(|_| worker_error())?
     }
+}
+
+pub(super) fn snapshot_for(
+    snapshot: &MetadataHandle,
+    provider: &Provider,
+    model: &str,
+) -> Result<ModelMetadataSnapshot, Error> {
+    let source = provider.url().map_err(|_| worker_error())?;
+    let state = snapshot.state.lock().unwrap();
+    let record = if matches!(provider, Provider::Ollama(_)) {
+        state
+            .providers
+            .get(model)
+            .filter(|record| record.source == source.as_str())
+    } else {
+        None
+    };
+    Ok(ModelMetadataSnapshot {
+        catalogue: state.cached.clone(),
+        catalogue_error: state.failure.or(state
+            .startup_refresh_pending
+            .then_some(ErrorCode::DeadlineExpired)),
+        provider: record.and_then(|record| record.cached.clone()),
+        discovery_error: record.and_then(|record| record.failure),
+    })
 }

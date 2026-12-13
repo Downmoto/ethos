@@ -5,7 +5,15 @@ use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use url::Url;
 
+mod chat;
 mod ollama;
+
+/// Whether these bytes can be used as a bearer token.
+pub fn valid_bearer_token(token: &[u8]) -> bool {
+    !token.is_empty() && token.iter().all(|byte| byte.is_ascii_graphic())
+}
+
+pub use chat::{Generation, PreparedGeneration};
 
 /// The provider implementations available in this build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -96,6 +104,13 @@ pub enum Provider {
 }
 
 impl Provider {
+    pub fn generation_protocol(&self) -> &'static str {
+        match self {
+            Self::OpenAi(_) => "chat-completions",
+            Self::Ollama(_) => "ollama-chat",
+        }
+    }
+
     pub fn id(&self) -> ProviderId {
         match self {
             Self::OpenAi(_) => ProviderId::OpenAi,

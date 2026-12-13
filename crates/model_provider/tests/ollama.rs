@@ -1,9 +1,12 @@
 use model_provider::{ErrorCode, provider::OllamaProvider};
+use std::time::{Duration, Instant};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
     task::JoinHandle,
 };
+
+const DISCOVERY_BUDGET: Duration = Duration::from_secs(10);
 
 const SHOW: &str = r#"{"model_info":{"general.architecture":"llama","llama.context_length":131072},"parameters":"num_ctx 8192","capabilities":["completion"]}"#;
 
@@ -62,7 +65,11 @@ async fn discovery_preserves_names_authentication_and_proxy_prefixes() {
     ] {
         let (provider, serving) = server(prefix, vec![response(200, SHOW), response(200, r#"{"models":[{"name":"Namespace/model:tag","model":"Namespace/model:tag","context_length":4096}]}"#)]).await;
         let metadata = provider
-            .discover("Namespace/model:tag", credential)
+            .discover_until(
+                "Namespace/model:tag",
+                credential,
+                Instant::now() + DISCOVERY_BUDGET,
+            )
             .await
             .unwrap();
         assert_eq!(metadata.model, "Namespace/model:tag");
@@ -106,7 +113,10 @@ async fn unavailable_or_invalid_running_model_data_keeps_native_metadata() {
         ),
     ] {
         let (provider, serving) = server("", vec![response(200, SHOW), observation]).await;
-        let metadata = provider.discover("model", None).await.unwrap();
+        let metadata = provider
+            .discover_until("model", None, Instant::now() + DISCOVERY_BUDGET)
+            .await
+            .unwrap();
         assert_eq!(metadata.native_context_tokens, Some(131072));
         assert_eq!(metadata.observed_context_tokens, None);
         serving.await.unwrap();
@@ -127,7 +137,11 @@ async fn rejects_missing_models_redirects_and_oversized_documents_without_echoin
     ] {
         let (provider, serving) = server("/v1", vec![reply]).await;
         let error = provider
-            .discover("model", Some(b"fixture-token"))
+            .discover_until(
+                "model",
+                Some(b"fixture-token"),
+                Instant::now() + DISCOVERY_BUDGET,
+            )
             .await
             .unwrap_err();
         assert!(!error.message.contains("secret"));
@@ -141,7 +155,11 @@ async fn rejects_missing_models_redirects_and_oversized_documents_without_echoin
     let (provider, serving) = server("/v1", vec![redirect.into_bytes()]).await;
     assert_eq!(
         provider
-            .discover("model", Some(b"fixture-token"))
+            .discover_until(
+                "model",
+                Some(b"fixture-token"),
+                Instant::now() + DISCOVERY_BUDGET
+            )
             .await
             .unwrap_err()
             .code,
@@ -174,15 +192,54 @@ async fn bounds_slow_discovery_and_redacts_invalid_credentials() {
         std::future::pending::<()>().await;
     });
     assert_eq!(
-        provider.discover("model", None).await.unwrap_err().code,
+        provider
+            .discover_until("model", None, Instant::now() + DISCOVERY_BUDGET)
+            .await
+            .unwrap_err()
+            .code,
         ErrorCode::MetadataUnavailable
     );
     serving.abort();
     let _ = serving.await;
     let error = provider
-        .discover("model", Some(b"secret\xff"))
+        .discover_until(
+            "model",
+            Some(b"secret\xff"),
+            Instant::now() + DISCOVERY_BUDGET,
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidConfig);
     assert!(!error.message.contains("secret"));
+}
+
+#[tokio::test]
+async fn a_stalled_optional_observation_preserves_show_at_the_shared_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = OllamaProvider {
+        base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+        ..Default::default()
+    };
+    let serving = tokio::spawn(async move {
+        let (mut show, _) = listener.accept().await.unwrap();
+        let mut buffer = [0; 4096];
+        assert!(show.read(&mut buffer).await.unwrap() > 0);
+        show.write_all(&response(200, SHOW)).await.unwrap();
+        drop(show);
+        let (mut ps, _) = listener.accept().await.unwrap();
+        let read = ps.read(&mut buffer).await.unwrap();
+        assert!(buffer[..read].starts_with(b"GET /api/ps "));
+        assert_eq!(ps.read(&mut buffer).await.unwrap(), 0);
+    });
+    let model = provider
+        .discover_until("model", None, Instant::now() + Duration::from_millis(750))
+        .await
+        .unwrap();
+    assert_eq!(model.native_context_tokens, Some(131072));
+    assert_eq!(model.configured_context_tokens, Some(8192));
+    assert_eq!(model.observed_context_tokens, None);
+    tokio::time::timeout(Duration::from_secs(2), serving)
+        .await
+        .unwrap()
+        .unwrap();
 }

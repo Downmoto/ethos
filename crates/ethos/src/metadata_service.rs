@@ -24,6 +24,7 @@ pub const NAME: &str = "model_metadata";
 #[derive(Default)]
 struct Snapshot {
     cached: Option<Arc<CachedMetadata>>,
+    startup_refresh_pending: bool,
     failure: Option<ErrorCode>,
     providers: std::collections::BTreeMap<String, providers::ProviderSnapshot>,
     provider_failure: Option<ErrorCode>,
@@ -54,6 +55,7 @@ impl MetadataHandle {
             "fetched_at": state.cached.as_ref().map(|cached| cached.fetched_at()),
             "validated_at": state.cached.as_ref().map(|cached| cached.validated_at()),
             "refresh_error": state.failure,
+            "startup_refresh_pending": state.startup_refresh_pending,
             "provider_refresh_error": state.provider_failure,
             // Keep status below the control response limit, regardless of cache size.
             "provider_count": state.providers.len(),
@@ -80,6 +82,9 @@ impl MetadataHandle {
         state
             .failure
             .or(state.provider_failure)
+            .or(state
+                .startup_refresh_pending
+                .then_some(ErrorCode::DeadlineExpired))
             .or_else(|| state.providers.values().find_map(|record| record.failure))
             .map(|code| ServiceCause {
                 service: NAME,
@@ -171,22 +176,62 @@ impl Service for MetadataService {
         let mut cancel = self.snapshot.cancel.subscribe();
         let mut requests = self.requests.take().ok_or_else(worker_error)?;
         let discovery = self.discovery.clone();
-        // Leave half the remaining startup budget for persistence and dependents.
-        let refresh_deadline = Instant::now()
-            + (self.deadline.saturating_duration_since(Instant::now()) / 2)
-                .min(Duration::from_secs(15));
+        let now = Instant::now();
+        let budget = self.deadline.saturating_duration_since(now);
+        let refresh_deadline = now + (budget / 2).min(Duration::from_secs(15));
+        // Keep time for dependent services even if accepted cache work is slow.
+        let publish_deadline = now + (budget - budget / 4);
         self.runtime.spawn(async move {
-            let (_, result) = tokio::join!(
-                initialise(path.clone(), &snapshot, cancel.clone(), refresh_deadline, download),
-                discovery.refresh_saved(&snapshot, cancel.clone(), refresh_deadline),
-            );
-            snapshot.state.lock().unwrap().provider_failure = result.err().map(|error| error.code);
-            let _ = ready.send(());
+            let mut queued_refresh = None;
+            let initial_cancel = cancel.clone();
+            let initial_refresh = async {
+                let (_, result) = tokio::join!(
+                    initialise(path.clone(), &snapshot, initial_cancel.clone(), refresh_deadline, download),
+                    discovery.refresh_saved(&snapshot, initial_cancel, refresh_deadline),
+                );
+                let mut state = snapshot.state.lock().unwrap();
+                state.provider_failure = result.err().map(|error| error.code);
+                state.startup_refresh_pending = false;
+            };
+            tokio::pin!(initial_refresh);
+            tokio::select! {
+                biased;
+                () = &mut initial_refresh => {
+                    let _ = ready.send(());
+                }
+                () = tokio::time::sleep_until(publish_deadline.into()) => {
+                    snapshot.state.lock().unwrap().startup_refresh_pending = true;
+                    let _ = ready.send(());
+                    loop {
+                        tokio::select! {
+                            biased;
+                            () = &mut initial_refresh => break,
+                            request = requests.recv() => match request {
+                                Some(MetadataRequest::Resolve { provider, model, reply, .. }) => {
+                                    let _ = reply.send(providers::snapshot_for(&snapshot, &provider, &model));
+                                }
+                                // Finish startup writes before accepting a replacement.
+                                other => {
+                                    queued_refresh = other;
+                                    initial_refresh.await;
+                                    break;
+                                }
+                            },
+                        }
+                    }
+                    snapshot.health.set_service_cause(NAME, snapshot.causes().first().map(|cause| cause.code));
+                }
+            }
             while !*cancel.borrow() {
                 tokio::select! {
                     biased;
                     _ = cancel.changed() => break,
-                    request = requests.recv() => {
+                    request = async {
+                        match queued_refresh.take() {
+                            Some(request) => Some(request),
+                            None => requests.recv().await,
+                        }
+                    } => {
                         let Some(request) = request else { break; };
                         let deadline = Instant::now() + Duration::from_secs(15);
                         match request {
