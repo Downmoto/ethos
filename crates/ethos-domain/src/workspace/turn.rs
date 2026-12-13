@@ -56,11 +56,7 @@ pub enum TurnUpdate<'a> {
     /// One coalesced batch of assistant text.
     Delta(&'a str),
     /// Submit only after the adapter reports Done. Flush all text batches first.
-    Complete {
-        request_id: &'a str,
-        finish_reason: &'a str,
-        usage: Option<&'a model_provider::generation::Usage>,
-    },
+    Complete(super::request::RequestCompletion<'a>),
     Fail {
         code: &'a str,
     },

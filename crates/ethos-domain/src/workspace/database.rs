@@ -16,6 +16,7 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+mod ledger;
 mod lifecycle;
 
 const SCHEMA_VERSION: i64 = 2;

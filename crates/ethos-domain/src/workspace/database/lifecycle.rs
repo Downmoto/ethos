@@ -116,26 +116,15 @@ fn apply(
         ("streaming", Delta(text)) if !text.is_empty() && text.len() <= MAX_DELTA_BYTES => {
             return event("assistant_delta", &encode_json(&TextEvent { text })?);
         }
-        (
-            "streaming",
-            Complete {
-                request_id,
-                finish_reason,
-                usage,
-            },
-        ) if !finish_reason.trim().is_empty() => {
-            let changed = tx.execute(
-                "UPDATE model_requests SET state = 'completed', finish_reason = ?3,
-                    ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                    input_tokens = ?4, output_tokens = ?5, cached_input_tokens = ?6, reasoning_output_tokens = ?7
-                 WHERE id = ?1 AND turn_id = ?2 AND state = 'streaming' AND purpose = 'generation'",
-                params![request_id, turn, finish_reason, usage.map(|u| u.input_tokens),
-                    usage.map(|u| u.output_tokens), usage.and_then(|u| u.cached_input_tokens),
-                    usage.and_then(|u| u.reasoning_output_tokens)],
-            ).map_err(db_error)?;
-            if changed != 1 {
-                return Err(invalid_transition());
-            }
+        ("streaming", Complete(result)) => {
+            super::ledger::complete(
+                tx,
+                session,
+                turn,
+                crate::workspace::request::Purpose::Generation,
+                result,
+            )?;
+            let finish_reason = result.finish_reason;
             let text: String = tx.query_row(
                 "SELECT COALESCE(group_concat(json_extract(payload_json, '$.text'), '' ORDER BY sequence), '')
                  FROM session_events WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'assistant_delta'",

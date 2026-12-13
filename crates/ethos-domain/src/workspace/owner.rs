@@ -6,6 +6,7 @@ use super::{
     database::WorkspaceDatabase,
     file_ops::{create_directory, io_error, rename_no_replace, sync_directory, write_private},
     project::{ProjectId, ProjectListing, ProjectManifest},
+    request::{RequestCompletion, RequestSnapshot},
     revision::{self, FileRevision},
     session::{Session, SessionId, SessionPage},
     turn::{TurnAdmission, TurnId, TurnUpdate},
@@ -299,6 +300,37 @@ impl WorkspaceOwner {
         let session = self.session(id)?;
         self.database
             .admit_turn(&session, idempotency_key, input, definition, provider)
+    }
+
+    /// Persist one attempt and its exact snapshot before sending the prepared body.
+    pub fn prepare_request(
+        &mut self,
+        session: SessionId,
+        turn: TurnId,
+        snapshot: RequestSnapshot<'_>,
+    ) -> Result<String, Error> {
+        self.database.prepare_request(session, turn, snapshot)
+    }
+
+    /// Finish an intermediate summary without completing the parent turn.
+    pub fn complete_summary(
+        &mut self,
+        session: SessionId,
+        turn: TurnId,
+        result: RequestCompletion<'_>,
+    ) -> Result<(), Error> {
+        self.database.complete_summary(session, turn, result)
+    }
+
+    /// Close a failed attempt before a retry proven safe by the transport.
+    pub fn fail_attempt(
+        &mut self,
+        session: SessionId,
+        turn: TurnId,
+        request: &str,
+        code: &str,
+    ) -> Result<(), Error> {
+        self.database.fail_attempt(session, turn, request, code)
     }
 
     /// Commit a turn update before notifying any followers.

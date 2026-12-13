@@ -1,6 +1,8 @@
 use ethos_core::{
     ErrorCode,
     config::{OpenAiProvider, Provider},
+    metadata::ModelMetadataSnapshot,
+    metadata_cache::CachedMetadata,
 };
 use ethos_domain::workspace::{
     WorkspaceId,
@@ -8,9 +10,15 @@ use ethos_domain::workspace::{
     owner::WorkspaceOwner,
     project::ProjectId,
     registry::WorkspaceRegistry,
+    request::{Purpose, RequestCompletion, RequestSnapshot},
     session::SessionId,
     turn::{TurnAdmission, TurnId, TurnUpdate},
 };
+use model_provider::{
+    generation::{Message, ModelRequest, Usage},
+    provider::PreparedGeneration,
+};
+use serde_json::json;
 use std::{
     fs,
     os::unix::fs::DirBuilderExt,
@@ -377,41 +385,52 @@ fn admit(owner: &mut WorkspaceOwner) -> (SessionId, TurnId) {
     (session, turn)
 }
 
-fn prepare_request(db: &rusqlite::Connection, turn: TurnId) {
-    db.execute(
-        "INSERT INTO model_requests (id, project_id, session_id, turn_id, purpose, provider_id,
-         model_name, api_surface, state, started_at)
-         SELECT id, 'default', session_id, id, 'generation', provider_id, model_name,
-         'chat-completions', 'prepared', created_at FROM turns WHERE id = ?1",
-        [turn.to_string()],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO context_snapshots VALUES (?1, ?1, '[]', '{}', '{}')",
-        [turn.to_string()],
-    )
-    .unwrap();
+fn generation(provider: &Provider) -> PreparedGeneration {
+    provider
+        .prepare_generation(&ModelRequest {
+            model: "model-1".into(),
+            messages: vec![Message::User("hello 🦀".into())],
+            temperature: None,
+            max_output_tokens: None,
+            tools: vec![],
+        })
+        .unwrap()
 }
 
-fn stream(owner: &mut WorkspaceOwner, db: &rusqlite::Connection) -> (SessionId, TurnId) {
+fn prepare_request(owner: &mut WorkspaceOwner, session: SessionId, turn: TurnId) -> String {
+    owner
+        .prepare_request(
+            session,
+            turn,
+            RequestSnapshot {
+                generation: &generation(&Provider::OpenAi(Default::default())),
+                purpose: Purpose::Generation,
+                metadata: &Default::default(),
+                input_tokens_estimate: 8,
+                sources: &[],
+                budget: &json!({"limit":4096}),
+            },
+        )
+        .unwrap()
+}
+
+fn stream(owner: &mut WorkspaceOwner) -> (SessionId, TurnId, String) {
     let (session, turn) = admit(owner);
     owner
         .update_turn(session, turn, TurnUpdate::Prepare)
         .unwrap();
-    prepare_request(db, turn);
+    let id = prepare_request(owner, session, turn);
     owner
         .update_turn(
             session,
             turn,
-            TurnUpdate::StartStreaming {
-                request_id: &turn.to_string(),
-            },
+            TurnUpdate::StartStreaming { request_id: &id },
         )
         .unwrap();
     owner
         .update_turn(session, turn, TurnUpdate::Delta("first"))
         .unwrap();
-    (session, turn)
+    (session, turn, id)
 }
 
 fn record(db: &rusqlite::Connection, turn: TurnId) -> serde_json::Value {
@@ -437,18 +456,20 @@ fn completion_commits_ordered_output_usage_and_terminal_event_together() {
             .join("workspace.sqlite"),
     )
     .unwrap();
-    let (session, turn) = stream(&mut owner, &db);
-    let request_id = turn.to_string();
+    let (session, turn, request_id) = stream(&mut owner);
     let usage = model_provider::generation::Usage {
         input_tokens: 11,
         output_tokens: 7,
         cached_input_tokens: Some(5),
         reasoning_output_tokens: Some(3),
     };
-    let finish = || Complete {
-        request_id: &request_id,
-        finish_reason: "length",
-        usage: Some(&usage),
+    let finish = || {
+        Complete(RequestCompletion {
+            request_id: &request_id,
+            finish_reason: "length",
+            usage: Some(&usage),
+            output_tokens_estimate: Some(6),
+        })
     };
     owner.update_turn(session, turn, Delta(" 🦀")).unwrap();
     let before = record(&db, turn);
@@ -464,11 +485,12 @@ fn completion_commits_ordered_output_usage_and_terminal_event_together() {
             .update_turn(
                 session,
                 turn,
-                Complete {
+                Complete(RequestCompletion {
                     request_id: "wrong",
                     finish_reason: "stop",
-                    usage: None
-                }
+                    usage: None,
+                    output_tokens_estimate: None
+                })
             )
             .is_err()
     );
@@ -550,7 +572,7 @@ fn invalid_transitions_and_stopped_streams_never_publish_a_final_message() {
             "malformed_stream",
         ),
     ] {
-        let (other, active) = stream(&mut owner, &db);
+        let (other, active, _) = stream(&mut owner);
         assert!(owner.update_turn(session, active, Cancel).is_err());
         owner.update_turn(other, active, update).unwrap();
         assert!(owner.update_turn(other, active, Delta("late")).is_err());
@@ -588,8 +610,8 @@ fn restart_reconciles_each_active_state_once_and_preserves_partial_output() {
     owner
         .update_turn(other, preparing, TurnUpdate::Prepare)
         .unwrap();
-    prepare_request(&db, preparing);
-    let (_, streaming) = stream(&mut owner, &db);
+    prepare_request(&mut owner, other, preparing);
+    let (_, streaming, _) = stream(&mut owner);
     drop(db);
     owner.close().unwrap();
     let mut owner = WorkspaceOwner::open(&root, id).unwrap();
@@ -626,6 +648,210 @@ fn restart_reconciles_each_active_state_once_and_preserves_partial_output() {
             .unwrap(),
         TurnAdmission::Created(_)
     ));
+    drop(db);
+    owner.close().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn catalogue(price: f64) -> ModelMetadataSnapshot {
+    let document = json!({"openai":{"id":"openai","models":{"model-1":{
+        "id":"model-1","type":"chat","api":{"chat-completions":{}},
+        "cost":{"text":{
+            "input":{"price":price,"cache":{"read":1},"overrides":[{"when":{"context":{"gt":10}},"price":4,"cache":{"read":2}}]},
+            "output":{"price":10,"reasoning":20}
+        }}
+    }}}});
+    ModelMetadataSnapshot {
+        catalogue: Some(
+            CachedMetadata::new(serde_json::to_vec(&document).unwrap(), None, 100)
+                .unwrap()
+                .into(),
+        ),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn ledger_commits_exact_snapshots_and_prices_each_attempt_from_its_own_revision() {
+    let root = root();
+    let mut owner = WorkspaceOwner::create(&root, "Ledger").unwrap();
+    let db = rusqlite::Connection::open(
+        root.join(owner.manifest().id.to_string())
+            .join("workspace.sqlite"),
+    )
+    .unwrap();
+    let (session, turn) = admit(&mut owner);
+    owner
+        .update_turn(session, turn, TurnUpdate::Prepare)
+        .unwrap();
+    let generation = generation(&Provider::OpenAi(Default::default()));
+    let sources = [json!({"sequence":2}), json!({"sequence":1})];
+    let budget = json!({"limit":4096,"source":"fallback"});
+    let prepare = |owner: &mut WorkspaceOwner, purpose, metadata: &ModelMetadataSnapshot| {
+        owner.prepare_request(
+            session,
+            turn,
+            RequestSnapshot {
+                generation: &generation,
+                purpose,
+                metadata,
+                input_tokens_estimate: 8,
+                sources: &sources,
+                budget: &budget,
+            },
+        )
+    };
+    let mut metadata = catalogue(2.0);
+    db.execute_batch(
+        "CREATE TRIGGER reject_snapshot BEFORE INSERT ON context_snapshots
+        BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+    )
+    .unwrap();
+    assert!(prepare(&mut owner, Purpose::Summary, &metadata).is_err());
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM model_requests", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER reject_snapshot").unwrap();
+    let attempt = prepare(&mut owner, Purpose::Summary, &metadata).unwrap();
+    assert!(prepare(&mut owner, Purpose::Summary, &metadata).is_err());
+    owner
+        .fail_attempt(session, turn, &attempt, "unavailable")
+        .unwrap();
+    let summary = prepare(&mut owner, Purpose::Summary, &metadata).unwrap();
+    assert_ne!(attempt, summary);
+    let stored: (String,String,String,String) = db.query_row(
+        "SELECT r.state,c.outbound_request_json,c.sources_json,c.budget_json FROM model_requests r
+         JOIN context_snapshots c ON c.request_id=r.id WHERE r.id=?1", [&summary],
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+    assert_eq!(stored.0, "prepared");
+    assert_eq!(stored.1.as_bytes(), generation.body());
+    assert_eq!(stored.2, json!(sources).to_string());
+    assert_eq!(stored.3, budget.to_string());
+    let old_revision = metadata.catalogue.as_ref().unwrap().revision().to_string();
+    metadata = catalogue(3.0);
+    let result = RequestCompletion {
+        request_id: &summary,
+        finish_reason: "stop",
+        usage: None,
+        output_tokens_estimate: Some(3),
+    };
+    owner.complete_summary(session, turn, result).unwrap();
+    assert!(owner.complete_summary(session, turn, result).is_err());
+    let id = prepare(&mut owner, Purpose::Generation, &metadata).unwrap();
+    owner
+        .update_turn(
+            session,
+            turn,
+            TurnUpdate::StartStreaming { request_id: &id },
+        )
+        .unwrap();
+    let usage = Usage {
+        input_tokens: 12,
+        output_tokens: 5,
+        cached_input_tokens: Some(2),
+        reasoning_output_tokens: Some(1),
+    };
+    owner
+        .update_turn(
+            session,
+            turn,
+            TurnUpdate::Complete(RequestCompletion {
+                request_id: &id,
+                usage: Some(&usage),
+                ..result
+            }),
+        )
+        .unwrap();
+    let cost = |id: &str| -> (String, f64, String, f64, Option<u64>, u64) {
+        db.query_row("SELECT cost_basis,estimated_cost_usd,metadata_revision,json_extract(price_json,'$.text.input.price'),
+            input_tokens,output_tokens_estimate FROM model_requests WHERE id=?1", [id],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).unwrap()
+    };
+    assert_eq!(
+        cost(&summary),
+        ("estimated_usage".into(), 46e-6, old_revision, 2.0, None, 3)
+    );
+    assert_eq!(
+        cost(&id),
+        (
+            "provider_usage".into(),
+            104e-6,
+            metadata.catalogue.unwrap().revision().into(),
+            3.0,
+            Some(12),
+            3
+        )
+    );
+    drop(db);
+    owner.close().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn local_ollama_keeps_unpriced_usage_and_rejects_another_connection() {
+    let root = root();
+    let mut owner = WorkspaceOwner::create(&root, "Ollama").unwrap();
+    let agent = owner
+        .create_agent(AgentSpec {
+            model: "ollama/model-1".into(),
+            ..agent_spec()
+        })
+        .unwrap();
+    let session = owner.create_session(None, agent.id).unwrap().id;
+    let provider = Provider::Ollama(Default::default());
+    let TurnAdmission::Created(turn) = owner
+        .admit_turn(session, "key", "hello", &agent, &provider)
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    owner
+        .update_turn(session, turn, TurnUpdate::Prepare)
+        .unwrap();
+    let mut prepare = |provider: &Provider| {
+        owner.prepare_request(
+            session,
+            turn,
+            RequestSnapshot {
+                purpose: Purpose::Summary,
+                generation: &generation(provider),
+                sources: &[],
+                budget: &json!({}),
+                input_tokens_estimate: 12,
+                metadata: &catalogue(99.0),
+            },
+        )
+    };
+    assert!(prepare(&Provider::OpenAi(Default::default())).is_err());
+    let id = prepare(&provider).unwrap();
+    let usage = Usage {
+        input_tokens: 10,
+        output_tokens: 3,
+        cached_input_tokens: None,
+        reasoning_output_tokens: None,
+    };
+    owner
+        .complete_summary(
+            session,
+            turn,
+            RequestCompletion {
+                request_id: &id,
+                finish_reason: "stop",
+                usage: Some(&usage),
+                output_tokens_estimate: None,
+            },
+        )
+        .unwrap();
+    let db = rusqlite::Connection::open(
+        root.join(owner.manifest().id.to_string())
+            .join("workspace.sqlite"),
+    )
+    .unwrap();
+    assert!(db.query_row("SELECT input_tokens=10 AND output_tokens=3 AND input_tokens_estimate=12 AND price_json IS NULL
+        AND estimated_cost_usd IS NULL AND cost_basis='unknown' FROM model_requests",[],|r| r.get::<_,bool>(0)).unwrap());
     drop(db);
     owner.close().unwrap();
     fs::remove_dir_all(root).unwrap();

@@ -65,6 +65,11 @@ impl Provider {
 }
 
 impl PreparedGeneration {
+    /// Connection captured when encoding this request, without credentials.
+    pub fn provider(&self) -> &Provider {
+        &self.provider
+    }
+
     pub fn body(&self) -> &[u8] {
         &self.body
     }
