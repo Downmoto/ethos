@@ -3,8 +3,13 @@ use ethos_core::{
     config::{OpenAiProvider, Provider},
 };
 use ethos_domain::workspace::{
-    WorkspaceId, agent::AgentSpec, owner::WorkspaceOwner, project::ProjectId,
-    registry::WorkspaceRegistry, session::SessionId, turn::TurnAdmission,
+    WorkspaceId,
+    agent::AgentSpec,
+    owner::WorkspaceOwner,
+    project::ProjectId,
+    registry::WorkspaceRegistry,
+    session::SessionId,
+    turn::{TurnAdmission, TurnId, TurnUpdate},
 };
 use std::{
     fs,
@@ -351,6 +356,273 @@ fn event_write_failure_rolls_back_turn_and_active_pointer() {
     assert!(matches!(
         owner
             .admit_turn(session.id, "first", "input", &agent, &provider)
+            .unwrap(),
+        TurnAdmission::Created(_)
+    ));
+    drop(db);
+    owner.close().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn admit(owner: &mut WorkspaceOwner) -> (SessionId, TurnId) {
+    let agent = owner.create_agent(agent_spec()).unwrap();
+    let session = owner.create_session(None, agent.id).unwrap().id;
+    let provider = Provider::OpenAi(OpenAiProvider::default());
+    let TurnAdmission::Created(turn) = owner
+        .admit_turn(session, "key", "hello", &agent, &provider)
+        .unwrap()
+    else {
+        panic!("new session replayed an existing turn");
+    };
+    (session, turn)
+}
+
+fn prepare_request(db: &rusqlite::Connection, turn: TurnId) {
+    db.execute(
+        "INSERT INTO model_requests (id, project_id, session_id, turn_id, purpose, provider_id,
+         model_name, api_surface, state, started_at)
+         SELECT id, 'default', session_id, id, 'generation', provider_id, model_name,
+         'chat-completions', 'prepared', created_at FROM turns WHERE id = ?1",
+        [turn.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO context_snapshots VALUES (?1, ?1, '[]', '{}', '{}')",
+        [turn.to_string()],
+    )
+    .unwrap();
+}
+
+fn stream(owner: &mut WorkspaceOwner, db: &rusqlite::Connection) -> (SessionId, TurnId) {
+    let (session, turn) = admit(owner);
+    owner
+        .update_turn(session, turn, TurnUpdate::Prepare)
+        .unwrap();
+    prepare_request(db, turn);
+    owner
+        .update_turn(
+            session,
+            turn,
+            TurnUpdate::StartStreaming {
+                request_id: &turn.to_string(),
+            },
+        )
+        .unwrap();
+    owner
+        .update_turn(session, turn, TurnUpdate::Delta("first"))
+        .unwrap();
+    (session, turn)
+}
+
+fn record(db: &rusqlite::Connection, turn: TurnId) -> serde_json::Value {
+    let json: String = db.query_row(
+        "SELECT json_object('turn', t.state, 'cause', t.terminal_cause, 'active', s.active_turn_id,
+            'request', r.state, 'revision', s.revision, 'events',
+            (SELECT json_group_array(json_object('kind', kind, 'body', json(payload_json)) ORDER BY sequence)
+             FROM session_events WHERE turn_id = t.id))
+         FROM turns t JOIN sessions s ON s.id = t.session_id
+         LEFT JOIN model_requests r ON r.turn_id = t.id WHERE t.id = ?1",
+        [turn.to_string()], |row| row.get(0),
+    ).unwrap();
+    serde_json::from_str(&json).unwrap()
+}
+
+#[test]
+fn completion_commits_ordered_output_usage_and_terminal_event_together() {
+    use TurnUpdate::*;
+    let root = root();
+    let mut owner = WorkspaceOwner::create(&root, "Completion").unwrap();
+    let db = rusqlite::Connection::open(
+        root.join(owner.manifest().id.to_string())
+            .join("workspace.sqlite"),
+    )
+    .unwrap();
+    let (session, turn) = stream(&mut owner, &db);
+    let request_id = turn.to_string();
+    let usage = model_provider::generation::Usage {
+        input_tokens: 11,
+        output_tokens: 7,
+        cached_input_tokens: Some(5),
+        reasoning_output_tokens: Some(3),
+    };
+    let finish = || Complete {
+        request_id: &request_id,
+        finish_reason: "length",
+        usage: Some(&usage),
+    };
+    owner.update_turn(session, turn, Delta(" 🦀")).unwrap();
+    let before = record(&db, turn);
+    assert_eq!(before["events"][1]["body"]["text"], "hello");
+    assert_eq!(before["events"][1]["kind"], "user_input_effective");
+    assert!(
+        owner
+            .update_turn(session, turn, Delta(&"x".repeat(65537)))
+            .is_err()
+    );
+    assert!(
+        owner
+            .update_turn(
+                session,
+                turn,
+                Complete {
+                    request_id: "wrong",
+                    finish_reason: "stop",
+                    usage: None
+                }
+            )
+            .is_err()
+    );
+    db.execute_batch(
+        "CREATE TRIGGER reject_terminal BEFORE INSERT ON session_events
+        WHEN NEW.kind = 'turn_state' BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+    )
+    .unwrap();
+    assert!(owner.update_turn(session, turn, finish()).is_err());
+    assert_eq!(record(&db, turn), before);
+    db.execute_batch("DROP TRIGGER reject_terminal").unwrap();
+    owner.update_turn(session, turn, finish()).unwrap();
+    let after = record(&db, turn);
+    assert_eq!(after["turn"], "completed");
+    assert_eq!(after["request"], "completed");
+    assert!(after["active"].is_null());
+    assert_eq!(after["revision"], 8);
+    assert_eq!(
+        after["events"][6],
+        serde_json::json!({"kind":"assistant_final","body":{"text":"first 🦀","finish_reason":"length","truncated":true}})
+    );
+    assert_eq!(after["events"][7]["body"]["state"], "completed");
+    let accounted: bool = db.query_row("SELECT input_tokens=11 AND output_tokens=7 AND cached_input_tokens=5
+        AND reasoning_output_tokens=3 AND finish_reason='length' AND ended_at IS NOT NULL FROM model_requests", [], |row| row.get(0)).unwrap();
+    assert!(accounted);
+    assert!(owner.update_turn(session, turn, Cancel).is_err());
+    owner.recover_turns().unwrap();
+    assert_eq!(record(&db, turn), after);
+    drop(db);
+    owner.close().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn invalid_transitions_and_stopped_streams_never_publish_a_final_message() {
+    use TurnUpdate::*;
+    let root = root();
+    let mut owner = WorkspaceOwner::create(&root, "Stopped").unwrap();
+    let db = rusqlite::Connection::open(
+        root.join(owner.manifest().id.to_string())
+            .join("workspace.sqlite"),
+    )
+    .unwrap();
+    let (session, turn) = admit(&mut owner);
+    assert!(owner.update_turn(session, turn, Delta("early")).is_err());
+    assert!(
+        owner
+            .update_turn(
+                session,
+                turn,
+                StartStreaming {
+                    request_id: "missing"
+                }
+            )
+            .is_err()
+    );
+    owner.update_turn(session, turn, Prepare).unwrap();
+    assert!(owner.update_turn(session, turn, Prepare).is_err());
+    assert!(
+        owner
+            .update_turn(
+                session,
+                turn,
+                StartStreaming {
+                    request_id: "missing"
+                }
+            )
+            .is_err()
+    );
+    for (update, expected, request, cause) in [
+        (Cancel, "cancelled", "unknown", "cancelled"),
+        (Interrupt, "interrupted", "unknown", "interrupted"),
+        (
+            Fail {
+                code: "malformed_stream",
+            },
+            "failed",
+            "failed",
+            "malformed_stream",
+        ),
+    ] {
+        let (other, active) = stream(&mut owner, &db);
+        assert!(owner.update_turn(session, active, Cancel).is_err());
+        owner.update_turn(other, active, update).unwrap();
+        assert!(owner.update_turn(other, active, Delta("late")).is_err());
+        let result = record(&db, active);
+        assert_eq!(result["turn"], expected);
+        assert_eq!(result["cause"], cause);
+        assert_eq!(result["request"], request);
+        assert!(result["active"].is_null());
+        let events = result["events"].as_array().unwrap();
+        assert_eq!(events[4]["body"]["text"], "first");
+        if expected == "failed" {
+            assert_eq!(
+                events[5],
+                serde_json::json!({"kind":"failure","body":{"code":cause}})
+            );
+        }
+        assert_eq!(events.last().unwrap()["body"]["state"], expected);
+        assert!(events.iter().all(|e| e["kind"] != "assistant_final"));
+    }
+    owner.update_turn(session, turn, Cancel).unwrap();
+    drop(db);
+    owner.close().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn restart_reconciles_each_active_state_once_and_preserves_partial_output() {
+    let root = root();
+    let mut owner = WorkspaceOwner::create(&root, "Recovery").unwrap();
+    let id = owner.manifest().id;
+    let path = root.join(id.to_string()).join("workspace.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let (session, queued) = admit(&mut owner);
+    let (other, preparing) = admit(&mut owner);
+    owner
+        .update_turn(other, preparing, TurnUpdate::Prepare)
+        .unwrap();
+    prepare_request(&db, preparing);
+    let (_, streaming) = stream(&mut owner, &db);
+    drop(db);
+    owner.close().unwrap();
+    let mut owner = WorkspaceOwner::open(&root, id).unwrap();
+    owner.recover_turns().unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for turn in [queued, preparing, streaming] {
+        let result = record(&db, turn);
+        assert_eq!(result["turn"], "interrupted");
+        assert_eq!(result["cause"], "restart");
+        assert!(result["active"].is_null());
+        if turn != queued {
+            assert_eq!(result["request"], "unknown");
+        }
+        assert_eq!(
+            result["events"].as_array().unwrap().last().unwrap()["body"]["state"],
+            "interrupted"
+        );
+        owner.recover_turns().unwrap();
+        assert_eq!(record(&db, turn), result);
+    }
+    assert_eq!(record(&db, streaming)["events"][4]["body"]["text"], "first");
+    let agent = owner
+        .agent(owner.session(session).unwrap().agent_id)
+        .unwrap();
+    assert!(matches!(
+        owner
+            .admit_turn(
+                session,
+                "next",
+                "input",
+                &agent,
+                &Provider::OpenAi(OpenAiProvider::default())
+            )
             .unwrap(),
         TurnAdmission::Created(_)
     ));

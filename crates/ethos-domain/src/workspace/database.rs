@@ -5,7 +5,7 @@ use super::{
     agent::{AgentDefinition, AgentId},
     project::ProjectId,
     session::{Session, SessionId, SessionPage},
-    turn::{OriginalInput, TurnAdmission, TurnId},
+    turn::{TextEvent, TurnAdmission, TurnId},
 };
 use ethos_core::{Error, ErrorCode, config::Provider};
 use rusqlite::{
@@ -15,6 +15,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+
+mod lifecycle;
 
 const SCHEMA_VERSION: i64 = 2;
 const SESSION_PAGE_SIZE: usize = 100;
@@ -252,7 +254,7 @@ impl WorkspaceDatabase {
                 "idempotency key must not be empty",
             ));
         }
-        let input = encode_json(&OriginalInput { text: input })?;
+        let input = encode_json(&TextEvent { text: input })?;
         let session_id = session.id.to_string();
         let tx = self
             .connection

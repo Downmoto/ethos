@@ -1,4 +1,4 @@
-//! Workspace-local turn identity and admission results.
+//! Workspace-local turn identity, lifecycle operations and event payloads.
 
 use ethos_core::{Error, ErrorCode};
 use std::{fmt, str::FromStr};
@@ -41,6 +41,47 @@ pub enum TurnAdmission {
 }
 
 #[derive(serde::Serialize)]
-pub(super) struct OriginalInput<'a> {
+pub(super) struct TextEvent<'a> {
     pub text: &'a str,
+}
+
+/// A single durable operation on the session's active turn.
+#[derive(Debug)]
+pub enum TurnUpdate<'a> {
+    /// Record the effective input, identical to the original in 0.3.0.
+    Prepare,
+    StartStreaming {
+        request_id: &'a str,
+    },
+    /// One coalesced batch of assistant text.
+    Delta(&'a str),
+    /// Submit only after the adapter reports Done. Flush all text batches first.
+    Complete {
+        request_id: &'a str,
+        finish_reason: &'a str,
+        usage: Option<&'a model_provider::generation::Usage>,
+    },
+    Fail {
+        code: &'a str,
+    },
+    Cancel,
+    Interrupt,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct StateEvent<'a> {
+    pub state: &'a str,
+    pub cause: Option<&'a str>,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct FinalMessage<'a> {
+    pub text: &'a str,
+    pub finish_reason: &'a str,
+    pub truncated: bool,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct FailureEvent<'a> {
+    pub code: &'a str,
 }

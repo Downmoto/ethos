@@ -8,7 +8,7 @@ use super::{
     project::{ProjectId, ProjectListing, ProjectManifest},
     revision::{self, FileRevision},
     session::{Session, SessionId, SessionPage},
-    turn::TurnAdmission,
+    turn::{TurnAdmission, TurnId, TurnUpdate},
 };
 use ethos_core::{Error, ErrorCode, config::Provider, home::validate_private_path};
 use std::fs::{self, File, OpenOptions};
@@ -299,6 +299,21 @@ impl WorkspaceOwner {
         let session = self.session(id)?;
         self.database
             .admit_turn(&session, idempotency_key, input, definition, provider)
+    }
+
+    /// Commit a turn update before notifying any followers.
+    pub fn update_turn(
+        &mut self,
+        session: SessionId,
+        turn: TurnId,
+        update: TurnUpdate<'_>,
+    ) -> Result<(), Error> {
+        self.database.update_turn(session, turn, update)
+    }
+
+    /// Reconcile unfinished work before accepting submissions after a restart.
+    pub fn recover_turns(&mut self) -> Result<(), Error> {
+        self.database.recover_turns()
     }
 
     /// Adds an internal history row and advances the session revision together.

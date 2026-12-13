@@ -343,6 +343,7 @@ version = "0.1.0"
 dependencies = [
  "ethos-core",
  "libc",
+ "model_provider",
  "rusqlite",
  "serde",
  "serde_json",
