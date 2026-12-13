@@ -731,3 +731,152 @@ fn slow_initial_cache_write_allows_readiness_and_publishes_after_persistence() {
     wait_exit(&mut owner);
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn prepared_requests_keep_their_resolved_budgets_across_daemon_reload() {
+    use are::{budget, limits};
+    use ethos_core::{
+        config::ValueSource,
+        home::{Home, Source},
+        metadata::ModelMetadataSnapshot,
+        metadata_cache,
+    };
+    use ethos_domain::workspace::{
+        agent::AgentSpec,
+        owner::WorkspaceOwner,
+        request::{Purpose, RequestSnapshot},
+        turn::{TurnAdmission, TurnUpdate},
+    };
+    use model_provider::{
+        generation::{Message, ModelRequest},
+        provider::Provider,
+    };
+
+    let home = Home {
+        path: init_home(),
+        source: Source::Argument,
+    };
+    let mut daemon = start(&home.path, "reload-delayed");
+    let initial = wait_ready(&home.path, &mut daemon);
+
+    // Keep the test writer outside the running daemon's workspace registry.
+    let root = Home {
+        path: init_home(),
+        source: Source::Argument,
+    };
+    let mut workspace = WorkspaceOwner::create(&root.workspaces_path(), "Budget").unwrap();
+    let path = root
+        .workspaces_path()
+        .join(workspace.manifest().id.to_string())
+        .join("workspace.sqlite");
+    let agent = workspace
+        .create_agent(AgentSpec {
+            name: "Budget".into(),
+            model: "openai/fixture".into(),
+            options: Default::default(),
+            capabilities: Vec::new(),
+        })
+        .unwrap();
+    let provider = Provider::OpenAi(Default::default());
+    let input = "hello 🦫";
+    let mut prepare = || {
+        let metadata = ModelMetadataSnapshot {
+            catalogue: metadata_cache::load(&home).unwrap().map(Into::into),
+            ..Default::default()
+        };
+        let limits = limits::resolve(
+            &provider,
+            "fixture",
+            &metadata,
+            128000,
+            ValueSource::Default,
+        )
+        .unwrap();
+        let budget = budget::resolve(&limits, &agent.spec.options, [input]).unwrap();
+        let generation = provider
+            .prepare_generation(&ModelRequest {
+                model: "fixture".into(),
+                messages: vec![Message::User(input.into())],
+                max_output_tokens: Some(budget.output_tokens),
+                temperature: None,
+                tools: vec![],
+            })
+            .unwrap();
+        let session = workspace.create_session(None, agent.id).unwrap().id;
+        let TurnAdmission::Created(turn) = workspace
+            .admit_turn(session, "key", input, &agent, &provider)
+            .unwrap()
+        else {
+            panic!("expected a new turn");
+        };
+        workspace
+            .update_turn(session, turn, TurnUpdate::Prepare)
+            .unwrap();
+        workspace
+            .prepare_request(
+                session,
+                turn,
+                RequestSnapshot {
+                    purpose: Purpose::Generation,
+                    generation: &generation,
+                    sources: &[],
+                    budget: &serde_json::to_value(&budget).unwrap(),
+                    input_tokens_estimate: budget.check_input([input]).unwrap(),
+                    metadata: &metadata,
+                },
+            )
+            .unwrap()
+    };
+    let first = prepare();
+    assert!(invoke(&home.path, &["reload"]).status.success());
+    let refreshed = status(&home.path);
+    let second = prepare();
+    workspace.close().unwrap();
+    assert!(invoke(&home.path, &["stop"]).status.success());
+    wait_exit(&mut daemon);
+
+    let db = rusqlite::Connection::open(path).unwrap();
+    let stored = |id: &str| {
+        let (json, revision, estimate): (String, String, u64) = db
+            .query_row(
+                "SELECT c.budget_json, r.metadata_revision, r.input_tokens_estimate
+             FROM model_requests r JOIN context_snapshots c ON c.request_id = r.id
+             WHERE r.id = ?1 AND r.state = 'prepared'",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        let budget: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(budget["limits"]["catalogue_revision"], revision);
+        assert_eq!(budget["estimator_name"], "utf8_bytes");
+        assert_eq!(budget["estimator_version"], 1);
+        assert_eq!(budget["required_input_estimate"], estimate);
+        assert_eq!(estimate, input.len() as u64 + 8);
+        assert_eq!(budget["output_tokens"], 1024);
+        assert_eq!(budget["safety_margin_tokens"], 256);
+        budget
+    };
+    let before = stored(&first);
+    let after = stored(&second);
+    assert_eq!(
+        before["limits"]["catalogue_revision"],
+        initial["model_metadata"]["revision"]
+    );
+    assert_eq!(
+        after["limits"]["catalogue_revision"],
+        refreshed["model_metadata"]["revision"]
+    );
+    assert_ne!(
+        before["limits"]["catalogue_revision"],
+        after["limits"]["catalogue_revision"]
+    );
+    assert_eq!(before["limits"]["fallback"]["source"], "default");
+    assert_eq!(before["limits"]["context_window"]["source"], "fallback");
+    assert_eq!(before["input_budget_tokens"], 128000 - 1024 - 256);
+    assert!(after["limits"]["fallback"].is_null());
+    assert_eq!(after["limits"]["input_ceiling_tokens"], 4096);
+    assert_eq!(after["input_budget_tokens"], 4096 - 1024 - 256);
+    drop(db);
+    fs::remove_dir_all(root.path).unwrap();
+    fs::remove_dir_all(home.path).unwrap();
+}
