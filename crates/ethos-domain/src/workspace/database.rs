@@ -2,16 +2,21 @@
 
 use super::{
     WorkspaceId,
-    agent::AgentId,
+    agent::{AgentDefinition, AgentId},
     project::ProjectId,
     session::{Session, SessionId, SessionPage},
+    turn::{OriginalInput, TurnAdmission, TurnId},
 };
-use ethos_core::{Error, ErrorCode};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use ethos_core::{Error, ErrorCode, config::Provider};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+const SCHEMA_VERSION: i64 = 2;
 const SESSION_PAGE_SIZE: usize = 100;
 
 /// An open workspace database tied to one verified workspace identity.
@@ -20,7 +25,7 @@ pub struct WorkspaceDatabase {
 }
 
 impl WorkspaceDatabase {
-    /// Creates version-1 schema in a new file inside an unpublished workspace.
+    /// Creates version-2 schema in a new file inside an unpublished workspace.
     pub fn create(path: &Path, id: WorkspaceId) -> Result<Self, Error> {
         let file = OpenOptions::new()
             .write(true)
@@ -35,31 +40,10 @@ impl WorkspaceDatabase {
             .pragma_update(None, "foreign_keys", "ON")
             .map_err(db_error)?;
         let tx = connection.transaction().map_err(db_error)?;
-        tx.execute_batch(
-            "CREATE TABLE workspace_meta (
-                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                workspace_id TEXT NOT NULL
-            );
-            CREATE TABLE sessions (
-                id TEXT PRIMARY KEY,
-                project_id TEXT NOT NULL,
-                agent_id TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                revision INTEGER NOT NULL CHECK (revision >= 0)
-            );
-            CREATE INDEX sessions_by_project_id ON sessions(project_id, id);
-            CREATE TABLE session_events (
-                session_id TEXT NOT NULL REFERENCES sessions(id),
-                sequence INTEGER NOT NULL,
-                kind TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                PRIMARY KEY (session_id, sequence)
-            );
-            PRAGMA user_version = 1;",
-        )
-        .map_err(db_error)?;
+        tx.execute_batch(include_str!("schema.sql"))
+            .map_err(db_error)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .map_err(db_error)?;
         tx.execute(
             "INSERT INTO workspace_meta VALUES (1, ?1)",
             params![id.to_string()],
@@ -74,6 +58,21 @@ impl WorkspaceDatabase {
 
     /// Opens an existing database only when its schema and ID match the workspace.
     pub fn open(path: &Path, id: WorkspaceId) -> Result<Self, Error> {
+        // The schema version is fixed at creation. Check SQLite's documented
+        // header before a writable connection could recover a legacy journal.
+        let mut header = [0; 64];
+        fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut header))
+            .map_err(io_error)?;
+        if &header[..16] != b"SQLite format 3\0" {
+            return Err(Error::new(
+                ErrorCode::InvalidConfig,
+                "workspace.sqlite has an invalid header",
+            ));
+        }
+        check_schema_version(i64::from(i32::from_be_bytes(
+            header[60..64].try_into().unwrap(),
+        )))?;
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(db_error)?;
         connection
@@ -82,12 +81,7 @@ impl WorkspaceDatabase {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(db_error)?;
-        if version != 1 {
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
-                format!("workspace.sqlite schema {version} is unsupported"),
-            ));
-        }
+        check_schema_version(version)?;
         let integrity: String = connection
             .pragma_query_value(None, "integrity_check", |row| row.get(0))
             .map_err(db_error)?;
@@ -122,8 +116,19 @@ impl WorkspaceDatabase {
             ));
         }
         for query in [
-            "SELECT id, project_id, agent_id, created_at, updated_at, revision FROM sessions LIMIT 0",
-            "SELECT session_id, sequence, kind, payload_json, created_at FROM session_events LIMIT 0",
+            "SELECT id, project_id, agent_id, created_at, updated_at, revision, active_turn_id FROM sessions LIMIT 0",
+            "SELECT session_id, sequence, kind, payload_json, created_at, turn_id FROM session_events LIMIT 0",
+            "SELECT id, session_id, idempotency_key, agent_id, agent_definition_json, agent_revision,
+                    provider_id, model_name, connection_json, state, created_at, updated_at, terminal_cause
+             FROM turns LIMIT 0",
+            "SELECT id, project_id, session_id, turn_id, purpose, provider_id, model_name, api_surface,
+                    state, started_at, ended_at, failure_code, finish_reason, metadata_revision,
+                    metadata_source, price_json, input_tokens_estimate, output_tokens_estimate,
+                    input_tokens, output_tokens, cached_input_tokens, reasoning_output_tokens,
+                    estimated_cost_usd, cost_basis
+             FROM model_requests LIMIT 0",
+            "SELECT request_id, turn_id, sources_json, outbound_request_json, budget_json
+             FROM context_snapshots LIMIT 0",
         ] {
             connection.prepare(query).map_err(db_error)?;
         }
@@ -135,7 +140,7 @@ impl WorkspaceDatabase {
         {
             return Err(Error::new(
                 ErrorCode::InvalidConfig,
-                "workspace.sqlite has broken session references",
+                "workspace.sqlite has broken record references",
             ));
         }
         Ok(Self { connection })
@@ -233,6 +238,122 @@ impl WorkspaceDatabase {
         Ok(SessionPage { items, next_cursor })
     }
 
+    pub(super) fn admit_turn(
+        &mut self,
+        session: &Session,
+        idempotency_key: &str,
+        input: &str,
+        agent: &AgentDefinition,
+        provider: &Provider,
+    ) -> Result<TurnAdmission, Error> {
+        if idempotency_key.trim().is_empty() {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "idempotency key must not be empty",
+            ));
+        }
+        let input = encode_json(&OriginalInput { text: input })?;
+        let session_id = session.id.to_string();
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let existing = tx
+            .query_row(
+                "SELECT t.id, e.payload_json FROM turns t
+             LEFT JOIN session_events e ON e.session_id = t.session_id AND e.turn_id = t.id
+                  AND e.kind = 'user_input_original'
+             WHERE t.session_id = ?1 AND t.idempotency_key = ?2",
+                params![session_id, idempotency_key],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if let Some((id, original)) = existing {
+            let original = original.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidConfig,
+                    "turn is missing its original input",
+                )
+            })?;
+            if original != input {
+                return Err(Error::new(
+                    ErrorCode::IdempotencyConflict,
+                    "idempotency key already has a different input",
+                ));
+            }
+            let id = id
+                .parse()
+                .map_err(|_| Error::new(ErrorCode::InvalidConfig, "invalid stored turn ID"))?;
+            return Ok(TurnAdmission::Replay(id));
+        }
+        let active: Option<String> = tx
+            .query_row(
+                "SELECT active_turn_id FROM sessions WHERE id = ?1",
+                [&session_id],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        if active.is_some() {
+            return Err(Error::new(
+                ErrorCode::SessionBusy,
+                "session already has an active turn",
+            ));
+        }
+        if agent.workspace_id != session.workspace_id || agent.id != session.agent_id {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "agent snapshot does not match the session",
+            ));
+        }
+        let (provider_id, model) = agent.selected_model()?;
+        agent.spec.validate()?;
+        if provider_id != provider.id() {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "provider does not match the agent snapshot",
+            ));
+        }
+        provider
+            .validate()
+            .map_err(|error| Error::new(ErrorCode::InvalidConfig, error.message))?;
+        let id = TurnId::generate();
+        let turn_id = id.to_string();
+        tx.execute(
+            "INSERT INTO turns (id, session_id, idempotency_key, agent_id, agent_definition_json,
+                                agent_revision, provider_id, model_name, connection_json,
+                                state, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'queued',
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+            params![
+                turn_id,
+                session_id,
+                idempotency_key,
+                agent.id.to_string(),
+                encode_json(&agent.spec)?,
+                agent.revision.to_string(),
+                provider_id.as_str(),
+                model,
+                encode_json(provider)?,
+            ],
+        )
+        .map_err(db_error)?;
+        tx.execute(
+            "UPDATE sessions SET active_turn_id = ?1 WHERE id = ?2",
+            params![turn_id, session_id],
+        )
+        .map_err(db_error)?;
+        insert_event(
+            &tx,
+            &session_id,
+            Some(&turn_id),
+            "user_input_original",
+            &input,
+        )?;
+        tx.commit().map_err(db_error)?;
+        Ok(TurnAdmission::Created(id))
+    }
+
     /// Appends one internal event and advances the session revision atomically.
     pub(super) fn append_event(
         &mut self,
@@ -242,6 +363,12 @@ impl WorkspaceDatabase {
         kind: &str,
         payload_json: &str,
     ) -> Result<Session, Error> {
+        serde_json::from_str::<serde_json::Value>(payload_json).map_err(|_| {
+            Error::new(
+                ErrorCode::InvalidRequest,
+                "session event payload must be valid JSON",
+            )
+        })?;
         let transaction = self.connection.transaction().map_err(db_error)?;
         let current: Option<i64> = transaction
             .query_row(
@@ -259,27 +386,7 @@ impl WorkspaceDatabase {
                 "session revision has changed",
             ));
         }
-        let sequence: i64 = transaction
-            .query_row(
-                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM session_events WHERE session_id = ?1",
-                params![id.to_string()],
-                |row| row.get(0),
-            )
-            .map_err(db_error)?;
-        transaction
-            .execute(
-                "INSERT INTO session_events (session_id, sequence, kind, payload_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
-                params![id.to_string(), sequence, kind, payload_json],
-            )
-            .map_err(db_error)?;
-        transaction
-            .execute(
-                "UPDATE sessions SET revision = revision + 1,
-             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
-                params![id.to_string()],
-            )
-            .map_err(db_error)?;
+        insert_event(&transaction, &id.to_string(), None, kind, payload_json)?;
         transaction.commit().map_err(db_error)?;
         self.get_session(workspace_id, id)
     }
@@ -290,6 +397,47 @@ impl WorkspaceDatabase {
             .close()
             .map_err(|(_, error)| db_error(error))
     }
+}
+
+fn check_schema_version(version: i64) -> Result<(), Error> {
+    if version != SCHEMA_VERSION {
+        return Err(Error::new(
+            ErrorCode::InvalidConfig,
+            format!("workspace.sqlite schema {version} is unsupported"),
+        ));
+    }
+    Ok(())
+}
+
+fn encode_json(value: &impl serde::Serialize) -> Result<String, Error> {
+    serde_json::to_string(value).map_err(|_| {
+        Error::new(
+            ErrorCode::InvalidRequest,
+            "could not encode workspace record",
+        )
+    })
+}
+
+fn insert_event(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    turn_id: Option<&str>,
+    kind: &str,
+    payload_json: &str,
+) -> Result<(), Error> {
+    tx.execute(
+        "INSERT INTO session_events (session_id, sequence, kind, payload_json, created_at, turn_id)
+         SELECT ?1, COALESCE(MAX(sequence), 0) + 1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?4
+         FROM session_events WHERE session_id = ?1",
+        params![session_id, kind, payload_json, turn_id],
+    ).map_err(db_error)?;
+    tx.execute(
+        "UPDATE sessions SET revision = revision + 1,
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
+        [session_id],
+    )
+    .map_err(db_error)?;
+    Ok(())
 }
 
 type StoredSession = (String, String, String, String, String, i64);
@@ -397,13 +545,13 @@ mod tests {
         let id = WorkspaceId::generate();
         let database = WorkspaceDatabase::create(&path, id).unwrap();
         let connection = &database.connection;
-        let insert = "INSERT INTO session_events VALUES ('missing', 1, 'user', '{}', '2026-01-01T00:00:00Z')";
+        let insert = "INSERT INTO session_events (session_id, sequence, kind, payload_json, created_at) VALUES ('missing', 1, 'user', '{}', '2026-01-01T00:00:00Z')";
         assert!(connection.execute(insert, []).is_err());
         connection.execute(
-            "INSERT INTO sessions VALUES ('session', 'default', 'agent', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0)",
+            "INSERT INTO sessions (id, project_id, agent_id, created_at, updated_at, revision) VALUES ('session', 'default', 'agent', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0)",
             [],
         ).unwrap();
-        let insert = "INSERT INTO session_events VALUES ('session', 1, 'user', '{}', '2026-01-01T00:00:00Z')";
+        let insert = "INSERT INTO session_events (session_id, sequence, kind, payload_json, created_at) VALUES ('session', 1, 'user', '{}', '2026-01-01T00:00:00Z')";
         connection.execute(insert, []).unwrap();
         assert!(connection.execute(insert, []).is_err());
         database.close().unwrap();

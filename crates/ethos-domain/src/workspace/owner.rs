@@ -8,8 +8,9 @@ use super::{
     project::{ProjectId, ProjectListing, ProjectManifest},
     revision::{self, FileRevision},
     session::{Session, SessionId, SessionPage},
+    turn::TurnAdmission,
 };
-use ethos_core::{Error, ErrorCode, home::validate_private_path};
+use ethos_core::{Error, ErrorCode, config::Provider, home::validate_private_path};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
@@ -284,6 +285,20 @@ impl WorkspaceOwner {
     /// Reads session metadata from this workspace.
     pub fn session(&self, id: SessionId) -> Result<Session, Error> {
         self.database.get_session(self.manifest.id, id)
+    }
+
+    /// Claims the session and records the original input and prepared definition together.
+    pub fn admit_turn(
+        &mut self,
+        id: SessionId,
+        idempotency_key: &str,
+        input: &str,
+        definition: &AgentDefinition,
+        provider: &Provider,
+    ) -> Result<TurnAdmission, Error> {
+        let session = self.session(id)?;
+        self.database
+            .admit_turn(&session, idempotency_key, input, definition, provider)
     }
 
     /// Adds an internal history row and advances the session revision together.
