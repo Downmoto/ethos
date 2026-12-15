@@ -230,3 +230,51 @@ async fn retained_cell_rejects_work_after_drain_before_close() {
     registry.close().unwrap();
     fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn competing_admissions_on_one_session_have_one_winner() {
+    use ethos_core::config::{OpenAiProvider, Provider};
+    use ethos_domain::workspace::turn::TurnAdmission;
+
+    let (root, id, registry) = registry();
+    let cell = registry.get(id).unwrap();
+    let (agent, session) = cell
+        .run(|owner| {
+            let agent = owner.create_agent(AgentSpec {
+                name: "Assistant".into(),
+                model: "openai/model-1".into(),
+                options: Default::default(),
+                capabilities: Vec::new(),
+            })?;
+            let session = owner.create_session(None, agent.id)?;
+            Ok((agent, session.id))
+        })
+        .await
+        .unwrap();
+    let other_agent = agent.clone();
+    let provider = Provider::OpenAi(OpenAiProvider::default());
+    let other_provider = provider.clone();
+
+    let (first, second) = tokio::join!(
+        cell.run(move |owner| owner.admit_turn(session, "first", "input", &agent, &provider)),
+        cell.run(move |owner| owner.admit_turn(
+            session,
+            "second",
+            "input",
+            &other_agent,
+            &other_provider
+        )),
+    );
+    match (first, second) {
+        (Ok(TurnAdmission::Created(_)), Err(error))
+        | (Err(error), Ok(TurnAdmission::Created(_))) => {
+            assert_eq!(error.code, ErrorCode::SessionBusy);
+        }
+        outcomes => panic!("unexpected admission results: {outcomes:?}"),
+    }
+    registry
+        .drain(Instant::now() + Duration::from_secs(2))
+        .unwrap();
+    registry.close().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}

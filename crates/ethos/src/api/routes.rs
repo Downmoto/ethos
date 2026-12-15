@@ -235,6 +235,9 @@ fn domain_error(error: Error, damaged_code: &'static str) -> ApiFailure {
         ErrorCode::NotFound => (StatusCode::NOT_FOUND, "not_found"),
         ErrorCode::InvalidRequest => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_request"),
         ErrorCode::ContextOverflow => (StatusCode::UNPROCESSABLE_ENTITY, "context_overflow"),
+        ErrorCode::SessionBusy | ErrorCode::IdempotencyConflict => {
+            (StatusCode::CONFLICT, error.code.as_str())
+        }
         ErrorCode::StaleRevision => (StatusCode::PRECONDITION_FAILED, "stale_revision"),
         ErrorCode::InvalidConfig => (StatusCode::SERVICE_UNAVAILABLE, damaged_code),
         ErrorCode::DependencyUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "workspace_isolated"),

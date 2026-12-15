@@ -97,7 +97,9 @@ impl Default for OllamaProvider {
 }
 
 /// Selected implementation with its captured connection settings.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Serialisation emits only the settings. Turn records store the provider ID separately.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
 pub enum Provider {
     OpenAi(OpenAiProvider),
     Ollama(OllamaProvider),
@@ -229,6 +231,26 @@ mod tests {
             base_url: base_url.into(),
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn connection_snapshots_preserve_the_settings_without_a_variant_tag() {
+        let openai = OpenAiProvider {
+            timeout_seconds: 42,
+            ..Default::default()
+        };
+        let ollama = OllamaProvider {
+            base_url: "http://localhost:1234/v1".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&Provider::OpenAi(openai.clone())).unwrap(),
+            serde_json::to_string(&openai).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(&Provider::Ollama(ollama.clone())).unwrap(),
+            serde_json::to_string(&ollama).unwrap()
+        );
     }
 
     #[test]

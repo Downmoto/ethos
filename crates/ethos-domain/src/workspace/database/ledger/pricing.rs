@@ -1,0 +1,166 @@
+//! Models.dev text prices are USD per million tokens. An unrecognised qualifier
+//! must never silently turn into a base-rate quote.
+
+use model_provider::generation::Usage;
+use serde_json::Value;
+
+fn rate(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+fn applies(when: &Value, input: u64, tier: Option<&str>) -> Option<bool> {
+    if when.as_object()?.is_empty() {
+        return None;
+    }
+    let mut matches = true;
+    for (key, predicate) in when.as_object()? {
+        if predicate.as_object()?.is_empty() {
+            return None;
+        }
+        for (op, target) in predicate.as_object()? {
+            matches &= match (key.as_str(), op.as_str()) {
+                ("context", "gt") => input > target.as_u64()?,
+                ("context", "gte") => input >= target.as_u64()?,
+                ("context", "lt") => input < target.as_u64()?,
+                ("context", "lte") => input <= target.as_u64()?,
+                ("service_tier", "equals") => tier.unwrap_or("default") == target.as_str()?,
+                ("batch", "equals") => !target.as_bool()?,
+                _ => return None,
+            };
+        }
+    }
+    Some(matches)
+}
+
+fn multiplier(prices: &Value, input: u64, tier: Option<&str>) -> Option<f64> {
+    let mut value = 1.0;
+    if let Some(rules) = prices.get("multipliers") {
+        for rule in rules.as_array()? {
+            if applies(&rule["when"], input, tier)? {
+                let factor = &rule["factor"];
+                value *= rate(factor.get("text").unwrap_or(factor))?;
+            }
+        }
+    }
+    Some(value)
+}
+
+fn select<'a>(base: &'a Value, input: u64, tier: Option<&str>) -> Option<&'a Value> {
+    let mut selected = base;
+    if let Some(rules) = base.get("overrides") {
+        for rule in rules.as_array()? {
+            if applies(&rule["when"], input, tier)? {
+                selected = rule;
+            }
+        }
+    }
+    Some(selected)
+}
+
+pub(super) fn cost(
+    prices: Option<&Value>,
+    tier: Option<&str>,
+    input_estimate: u64,
+    output_estimate: Option<u64>,
+    usage: Option<&Usage>,
+) -> (Option<f64>, &'static str) {
+    let unknown = (None, "unknown");
+    let Some(prices) = prices else { return unknown };
+    let input = usage.map_or(input_estimate, |u| u.input_tokens);
+    let output = usage.map(|u| u.output_tokens).or(output_estimate);
+    let Some(factor) = multiplier(prices, input, tier) else {
+        return unknown;
+    };
+    let text = &prices["text"];
+    let input_rates = select(&text["input"], input, tier);
+    let output_rates = select(&text["output"], input, tier);
+    let cached = usage.and_then(|u| u.cached_input_tokens).unwrap_or(0);
+    let reasoning = usage.and_then(|u| u.reasoning_output_tokens).unwrap_or(0);
+    let parts = [
+        (input - cached, input_rates.and_then(|r| rate(&r["price"]))),
+        (cached, input_rates.and_then(|r| rate(&r["cache"]["read"]))),
+        (
+            output.unwrap_or(0) - reasoning,
+            output_rates.and_then(|r| rate(&r["price"])),
+        ),
+        (reasoning, output_rates.and_then(|r| rate(&r["reasoning"]))),
+    ];
+    let mut partial = output.is_none();
+    let mut total =
+        (input == 0 && output == Some(0) && parts.iter().any(|(_, price)| price.is_some()))
+            .then_some(0.0);
+    for (tokens, price) in parts {
+        if tokens == 0 {
+            continue;
+        }
+        if let Some(price) = price {
+            *total.get_or_insert(0.0) += price * tokens as f64;
+        } else {
+            partial = true;
+        }
+    }
+    let Some(cost) = total
+        .map(|sum| sum * factor / 1_000_000.0)
+        .filter(|v| v.is_finite())
+    else {
+        return unknown;
+    };
+    let basis = if partial {
+        "partial"
+    } else if usage.is_some() {
+        "provider_usage"
+    } else {
+        "estimated_usage"
+    };
+    (Some(cost), basis)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tier_boundaries_and_service_multipliers_use_the_request_context() {
+        let prices = json!({
+            "text":{"input":{"price":1,"overrides":[{"when":{"context":{"gt":10}},"price":2}]}},
+            "multipliers":[{"when":{"service_tier":{"equals":"priority"}},"factor":{"text":3}}]
+        });
+        assert_eq!(
+            cost(Some(&prices), None, 10, Some(0), None),
+            (Some(10e-6), "estimated_usage")
+        );
+        assert_eq!(
+            cost(Some(&prices), Some("priority"), 11, Some(0), None),
+            (Some(66e-6), "estimated_usage")
+        );
+        assert_eq!(
+            cost(Some(&prices), None, 0, Some(0), None),
+            (Some(0.0), "estimated_usage")
+        );
+    }
+
+    #[test]
+    fn unknown_rates_never_double_charge_breakdowns_or_silently_use_base_prices() {
+        let usage = Usage {
+            input_tokens: 10,
+            output_tokens: 6,
+            cached_input_tokens: Some(2),
+            reasoning_output_tokens: Some(4),
+        };
+        let mut prices = json!({"text":{"input":{"price":1},"output":{"price":2}}});
+        assert_eq!(
+            cost(Some(&prices), None, 1, None, Some(&usage)),
+            (Some(12e-6), "partial")
+        );
+        assert_eq!(
+            cost(Some(&prices), None, 8, None, None),
+            (Some(8e-6), "partial")
+        );
+        prices["multipliers"] = json!([{"when":{"region":{"equals":"local"}},"factor":2}]);
+        assert_eq!(
+            cost(Some(&prices), None, 8, Some(1), None),
+            (None, "unknown")
+        );
+    }
+}

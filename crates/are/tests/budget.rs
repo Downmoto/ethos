@@ -222,3 +222,33 @@ fn oversized_mandatory_text_and_context_downgrades_fail_without_changing_snapsho
     let budget = budget::resolve(&huge, &Default::default(), ["hello"]).unwrap();
     assert_eq!(budget.input_budget_tokens, u64::MAX - 1280);
 }
+
+#[test]
+fn budget_reuses_the_injected_estimator_for_the_final_check() {
+    struct Words;
+    impl context::TokenEstimate for Words {
+        fn estimate_message(&self, text: &str) -> u64 {
+            text.split_whitespace().count() as u64
+        }
+        fn estimate_exchange(&self, _: &context::Exchange<'_>) -> u64 {
+            unreachable!()
+        }
+        fn estimate_receipt(&self, _: &context::ToolReceipt<'_>) -> u64 {
+            unreachable!()
+        }
+        fn name(&self) -> &'static str {
+            "words"
+        }
+        fn version(&self) -> u32 {
+            7
+        }
+    }
+    let selected = limits(Some(4096), None, None, None);
+    let budget = budget::resolve_with(Words, &selected, &Default::default(), ["hello 🦫"]).unwrap();
+    assert_eq!(budget.required_input_estimate, 2);
+    assert_eq!(budget.check_input(["a b", "c d"]).unwrap(), 4);
+    let stored = serde_json::to_value(&budget).unwrap();
+    assert_eq!(stored["estimator_name"], "words");
+    assert_eq!(stored["estimator_version"], 7);
+    assert!(stored.get("estimator").is_none());
+}

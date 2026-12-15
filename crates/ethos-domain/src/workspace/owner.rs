@@ -6,10 +6,12 @@ use super::{
     database::WorkspaceDatabase,
     file_ops::{create_directory, io_error, rename_no_replace, sync_directory, write_private},
     project::{ProjectId, ProjectListing, ProjectManifest},
+    request::{RequestCompletion, RequestSnapshot, StoredSummary, SummaryDraft},
     revision::{self, FileRevision},
     session::{Session, SessionId, SessionPage},
+    turn::{TurnAdmission, TurnId, TurnUpdate},
 };
-use ethos_core::{Error, ErrorCode, home::validate_private_path};
+use ethos_core::{Error, ErrorCode, config::Provider, home::validate_private_path};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
@@ -284,6 +286,74 @@ impl WorkspaceOwner {
     /// Reads session metadata from this workspace.
     pub fn session(&self, id: SessionId) -> Result<Session, Error> {
         self.database.get_session(self.manifest.id, id)
+    }
+
+    /// Claims the session and records the original input and prepared definition together.
+    pub fn admit_turn(
+        &mut self,
+        id: SessionId,
+        idempotency_key: &str,
+        input: &str,
+        definition: &AgentDefinition,
+        provider: &Provider,
+    ) -> Result<TurnAdmission, Error> {
+        let session = self.session(id)?;
+        self.database
+            .admit_turn(&session, idempotency_key, input, definition, provider)
+    }
+
+    /// Persist one attempt and its exact snapshot before sending the prepared body.
+    pub fn prepare_request(
+        &mut self,
+        session: SessionId,
+        turn: TurnId,
+        snapshot: RequestSnapshot<'_>,
+    ) -> Result<String, Error> {
+        self.database.prepare_request(session, turn, snapshot)
+    }
+
+    /// Finish an intermediate summary without completing the parent turn.
+    pub fn complete_summary(
+        &mut self,
+        session: SessionId,
+        turn: TurnId,
+        result: RequestCompletion<'_>,
+        summary: &SummaryDraft,
+    ) -> Result<(), Error> {
+        self.database
+            .complete_summary(session, turn, result, summary)
+    }
+
+    /// Inspect complete summary lineage, including superseded records.
+    pub fn summaries(&self, session: SessionId) -> Result<Vec<StoredSummary>, Error> {
+        self.session(session)?;
+        self.database.summaries(session)
+    }
+
+    /// Close a failed attempt before a retry proven safe by the transport.
+    pub fn fail_attempt(
+        &mut self,
+        session: SessionId,
+        turn: TurnId,
+        request: &str,
+        code: &str,
+    ) -> Result<(), Error> {
+        self.database.fail_attempt(session, turn, request, code)
+    }
+
+    /// Commit a turn update before notifying any followers.
+    pub fn update_turn(
+        &mut self,
+        session: SessionId,
+        turn: TurnId,
+        update: TurnUpdate<'_>,
+    ) -> Result<(), Error> {
+        self.database.update_turn(session, turn, update)
+    }
+
+    /// Reconcile unfinished work before accepting submissions after a restart.
+    pub fn recover_turns(&mut self) -> Result<(), Error> {
+        self.database.recover_turns()
     }
 
     /// Adds an internal history row and advances the session revision together.

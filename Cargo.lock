@@ -223,6 +223,12 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 [[package]]
 name = "context"
 version = "0.1.0"
+dependencies = [
+ "ethos-domain",
+ "serde",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "core-foundation"
@@ -343,8 +349,10 @@ version = "0.1.0"
 dependencies = [
  "ethos-core",
  "libc",
+ "model_provider",
  "rusqlite",
  "serde",
+ "serde_json",
  "sha2",
  "tokio",
  "toml",

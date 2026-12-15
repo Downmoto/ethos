@@ -32,8 +32,10 @@ async fn main() -> std::process::ExitCode {
                 | ErrorCode::StaleRevision
                 | ErrorCode::InvalidConfig
                 | ErrorCode::RestartRequired
-                | ErrorCode::ContextOverflow => 2,
+                | ErrorCode::ContextOverflow
+                | ErrorCode::IdempotencyConflict => 2,
                 ErrorCode::InstanceBusy
+                | ErrorCode::SessionBusy
                 | ErrorCode::Unavailable
                 | ErrorCode::ProviderCredentialMissing
                 | ErrorCode::WorkspaceOverloaded => 3,
