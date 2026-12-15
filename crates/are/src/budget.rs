@@ -19,7 +19,9 @@ pub enum OutputSource {
 
 /// Request-time bounds and reserves, separate from provider-reported usage.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct RequestBudget {
+pub struct RequestBudget<E = ByteEstimate> {
+    #[serde(skip)]
+    estimator: E,
     pub limits: ModelLimits,
     pub estimator_name: String,
     pub estimator_version: u32,
@@ -38,10 +40,13 @@ fn overflow() -> Error {
     )
 }
 
-fn estimate<'a>(messages: impl IntoIterator<Item = &'a str>) -> Result<u64, Error> {
+fn estimate<'a>(
+    estimator: &dyn TokenEstimate,
+    messages: impl IntoIterator<Item = &'a str>,
+) -> Result<u64, Error> {
     messages.into_iter().try_fold(0_u64, |total, message| {
         total
-            .checked_add(ByteEstimate.estimate_message(message))
+            .checked_add(estimator.estimate_message(message))
             .ok_or_else(overflow)
     })
 }
@@ -54,8 +59,18 @@ pub fn resolve<'a>(
     options: &AgentOptions,
     required_messages: impl IntoIterator<Item = &'a str>,
 ) -> Result<RequestBudget, Error> {
+    resolve_with(ByteEstimate, limits, options, required_messages)
+}
+
+/// Retain the estimator for the final check and context selection.
+pub fn resolve_with<'a, E: TokenEstimate>(
+    estimator: E,
+    limits: &ModelLimits,
+    options: &AgentOptions,
+    required_messages: impl IntoIterator<Item = &'a str>,
+) -> Result<RequestBudget<E>, Error> {
     validate_options(limits, options)?;
-    let required_input_estimate = estimate(required_messages)?;
+    let required_input_estimate = estimate(&estimator, required_messages)?;
     let total_window = limits.context_window.as_ref().map(|window| window.tokens);
     let ceiling = total_window
         .or(limits.input_ceiling_tokens)
@@ -98,8 +113,9 @@ pub fn resolve<'a>(
     }
     Ok(RequestBudget {
         limits: limits.clone(),
-        estimator_name: ByteEstimate.name().to_owned(),
-        estimator_version: ByteEstimate.version(),
+        estimator_name: estimator.name().to_owned(),
+        estimator_version: estimator.version(),
+        estimator,
         preferred_output_tokens,
         output_tokens,
         output_source,
@@ -110,14 +126,18 @@ pub fn resolve<'a>(
     })
 }
 
-impl RequestBudget {
+impl<E: TokenEstimate> RequestBudget<E> {
+    pub fn estimator(&self) -> &E {
+        &self.estimator
+    }
+
     /// Recheck the complete outbound messages after history selection or later
     /// transformations. The caller retains all source text when this fails.
     pub fn check_input<'a>(
         &self,
         messages: impl IntoIterator<Item = &'a str>,
     ) -> Result<u64, Error> {
-        let estimated = estimate(messages)?;
+        let estimated = estimate(&self.estimator, messages)?;
         if estimated > self.input_budget_tokens {
             return Err(overflow());
         }
