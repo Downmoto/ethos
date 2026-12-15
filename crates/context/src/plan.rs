@@ -1,9 +1,9 @@
 //! Deterministic selection. Only a complete plan is eligible for dispatch.
 
-use crate::{TokenEstimate, source::*};
+use crate::{SummaryRange, TokenEstimate, source::*};
 use ethos_domain::workspace::turn::TurnId;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,6 +39,8 @@ pub struct Trace<'a> {
     pub tokens: u64,
     pub decision: Decision,
     pub selected_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consuming_request: Option<&'a str>,
 }
 
 /// One source and its decision. Only selected content is exposed to adapters.
@@ -91,10 +93,12 @@ pub enum PlanError {
     ScopeMismatch,
     InvalidHistory,
     InvalidChain,
+    SummaryFailed,
     ContextOverflow,
     /// Rebuild from the durable history after compacting older complete turns.
     NeedsSummary {
         excess_tokens: u64,
+        eligible_ranges: Vec<SummaryRange>,
     },
 }
 
@@ -131,6 +135,13 @@ impl<'a, T> Record<'a, T> {
                 ),
                 tokens: 0,
                 selected_tokens: 0,
+                consuming_request: match content {
+                    Content::Exchange(tool) => match tool.state() {
+                        ToolState::Consumed { request_id } => Some(request_id),
+                        _ => None,
+                    },
+                    _ => None,
+                },
                 decision,
             },
             content,
@@ -185,6 +196,20 @@ impl<'a> ContextSource<'a> {
 impl<'a> ContextRequest<'a> {
     /// Build from a fresh read-only snapshot. A budget shortfall never yields a partial plan.
     pub fn build(&self, estimator: &dyn TokenEstimate) -> Result<ContextPlan<'a>, PlanError> {
+        let (plan, excess) = self.evaluate(estimator)?;
+        if excess > 0 {
+            return Err(PlanError::NeedsSummary {
+                excess_tokens: excess,
+                eligible_ranges: self.eligible_ranges()?,
+            });
+        }
+        Ok(plan)
+    }
+
+    pub(crate) fn evaluate(
+        &self,
+        estimator: &dyn TokenEstimate,
+    ) -> Result<(ContextPlan<'a>, u64), PlanError> {
         let mut items = Vec::new();
         let agent = self.agent.instructions.map(|text| Instruction {
             id: self.agent.id,
@@ -285,7 +310,11 @@ impl<'a> ContextRequest<'a> {
         }
         let mut covered = vec![false; self.turns.len()];
         let mut summaries = Vec::new();
+        let mut summary_ids = HashSet::new();
         for summary in self.summaries {
+            if summary.source.id.trim().is_empty() || !summary_ids.insert(summary.source.id) {
+                return Err(PlanError::InvalidHistory);
+            }
             let record = &summary.source;
             let item = record.item(
                 Kind::Summary,
@@ -312,9 +341,7 @@ impl<'a> ContextRequest<'a> {
                 || first > last
                 || last >= self.turns.len()
                 || covered[first..=last].contains(&true)
-                || self.turns[first..=last]
-                    .iter()
-                    .any(|t| t.state != State::Completed)
+                || self.turns[first..=last].iter().any(|t| !t.eligible())
             {
                 return Err(PlanError::InvalidHistory);
             }
@@ -420,10 +447,7 @@ impl<'a> Turn<'a> {
                     )
                 }
                 Tool(exchange) => {
-                    if !active && exchange.result.is_none() {
-                        return Err(PlanError::InvalidHistory);
-                    }
-                    if active {
+                    if active || !matches!(exchange.state(), ToolState::Consumed { .. }) {
                         (
                             Kind::ActiveTool,
                             Required,
@@ -466,7 +490,7 @@ fn fit<'a>(
     mut items: Vec<ContextSource<'a>>,
     request: &ContextRequest<'a>,
     estimator: &dyn TokenEstimate,
-) -> Result<ContextPlan<'a>, PlanError> {
+) -> Result<(ContextPlan<'a>, u64), PlanError> {
     let budget = request.input_budget_tokens;
     let mut required = 0u64;
     let mut history = 0u64;
@@ -504,17 +528,15 @@ fn fit<'a>(
         selection.reduce(Decision::BudgetReceipt, estimator);
         history -= before - selection.trace.selected_tokens;
     }
-    if history > available {
-        return Err(PlanError::NeedsSummary {
-            excess_tokens: history - available,
-        });
-    }
-    let mut input_tokens = required + history;
+    let excess = history.saturating_sub(available);
+    let mut input_tokens = required
+        .checked_add(history)
+        .ok_or(PlanError::ContextOverflow)?;
     for selection in &mut items {
         if selection.trace.retention == Retention::Optional
             && selection.trace.decision == Decision::Included
         {
-            if selection.trace.selected_tokens <= budget - input_tokens {
+            if excess == 0 && selection.trace.selected_tokens <= budget - input_tokens {
                 input_tokens += selection.trace.selected_tokens;
             } else {
                 selection.trace.decision = Decision::OptionalOverflow;
@@ -522,10 +544,13 @@ fn fit<'a>(
             }
         }
     }
-    Ok(ContextPlan {
-        provider: request.provider,
-        model: request.model,
-        items,
-        input_tokens,
-    })
+    Ok((
+        ContextPlan {
+            provider: request.provider,
+            model: request.model,
+            items,
+            input_tokens,
+        },
+        excess,
+    ))
 }

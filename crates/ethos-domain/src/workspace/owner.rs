@@ -6,7 +6,7 @@ use super::{
     database::WorkspaceDatabase,
     file_ops::{create_directory, io_error, rename_no_replace, sync_directory, write_private},
     project::{ProjectId, ProjectListing, ProjectManifest},
-    request::{RequestCompletion, RequestSnapshot},
+    request::{RequestCompletion, RequestSnapshot, StoredSummary, SummaryDraft},
     revision::{self, FileRevision},
     session::{Session, SessionId, SessionPage},
     turn::{TurnAdmission, TurnId, TurnUpdate},
@@ -318,8 +318,16 @@ impl WorkspaceOwner {
         session: SessionId,
         turn: TurnId,
         result: RequestCompletion<'_>,
+        summary: &SummaryDraft,
     ) -> Result<(), Error> {
-        self.database.complete_summary(session, turn, result)
+        self.database
+            .complete_summary(session, turn, result, summary)
+    }
+
+    /// Inspect complete summary lineage, including superseded records.
+    pub fn summaries(&self, session: SessionId) -> Result<Vec<StoredSummary>, Error> {
+        self.session(session)?;
+        self.database.summaries(session)
     }
 
     /// Close a failed attempt before a retry proven safe by the transport.

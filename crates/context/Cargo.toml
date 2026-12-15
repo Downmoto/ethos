@@ -13,4 +13,5 @@ serde = { version = "1.0", default-features = false, features = ["derive", "std"
 workspace = true
 
 [dev-dependencies]
+tokio = { version = "1.47", default-features = false, features = ["macros", "rt"] }
 serde_json = "1.0"

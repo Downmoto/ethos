@@ -197,6 +197,11 @@ fn rebuilds_current_instructions_and_excludes_stale_or_private_history() {
 
 fn exchange<'a>(result: Option<&'a str>) -> Event<'a> {
     let tool = Exchange::new("patch", "c", "{}", result).unwrap();
+    let tool = if result.is_some() {
+        tool.consumed_by("request").unwrap()
+    } else {
+        tool
+    };
     Event::Tool(tool.with_receipt(receipt("c")))
 }
 
@@ -325,7 +330,13 @@ fn optional_sources_yield_to_history_and_history_requires_compaction() {
     req.input_budget_tokens -= 1;
     assert_eq!(
         req.build(&ByteEstimate).unwrap_err(),
-        PlanError::NeedsSummary { excess_tokens: 1 }
+        PlanError::NeedsSummary {
+            excess_tokens: 1,
+            eligible_ranges: vec![SummaryRange {
+                first: turn(4),
+                last: turn(4)
+            }]
+        }
     );
     req.input_budget_tokens = 10;
     assert_eq!(
@@ -432,7 +443,10 @@ fn two_adapters_render_the_same_ordered_plan() {
 #[test]
 fn missing_or_mismatched_receipts_never_replace_tool_output() {
     let text = "x".repeat(512);
-    let tool = Exchange::new("patch", "c", "{}", Some(&text)).unwrap();
+    let tool = Exchange::new("patch", "c", "{}", Some(&text))
+        .unwrap()
+        .consumed_by("request")
+        .unwrap();
     for tool in [tool, tool.with_receipt(receipt("different"))] {
         let old = [
             record("ask", Event::Effective("go")),
@@ -481,7 +495,13 @@ fn long_history_is_retained_until_a_lower_limit_requires_a_summary() {
     req.input_budget_tokens = plan.input_tokens() - 500;
     assert_eq!(
         req.build(&ByteEstimate).unwrap_err(),
-        PlanError::NeedsSummary { excess_tokens: 500 }
+        PlanError::NeedsSummary {
+            excess_tokens: 500,
+            eligible_ranges: vec![SummaryRange {
+                first: turn(1),
+                last: turn(1000)
+            }]
+        }
     );
     req.input_budget_tokens = plan.input_tokens();
     assert_eq!(
@@ -545,4 +565,336 @@ fn injected_estimator_controls_history_receipts_and_zero_cost_mandatory_sources(
     assert_eq!(json["origin_turn"], turn(1).to_string());
     assert_eq!(json["scope"]["project"], "default");
     assert_eq!(json["scope"]["session"], scope().session.to_string());
+}
+
+#[test]
+fn executed_tools_remain_required_until_a_successful_request_consumes_them() {
+    let pending = Exchange::new("patch", "c", "{}", None).unwrap();
+    assert_eq!(pending.state(), ToolState::Requested);
+    assert!(pending.consumed_by("response").is_err());
+    let text = "x".repeat(500);
+    let executed = Exchange::new("patch", "c", "{}", Some(&text))
+        .unwrap()
+        .with_receipt(receipt("c"));
+    assert_eq!(executed.state(), ToolState::Executed);
+    assert!(executed.consumed_by(" ").is_err());
+    let consumed = executed.consumed_by("response").unwrap();
+    assert_eq!(
+        consumed.state(),
+        ToolState::Consumed {
+            request_id: "response"
+        }
+    );
+    assert!(consumed.consumed_by("other").is_err());
+    for (tool, protected) in [(executed, true), (consumed, false)] {
+        let events = [
+            record("q", Event::Effective("edit")),
+            record("tool", Event::Tool(tool)),
+            record("a", Event::Final("ok")),
+        ];
+        let now = [record("latest", Event::Effective("go"))];
+        let turns = [
+            Turn {
+                id: turn(1),
+                state: State::Completed,
+                events: &events,
+            },
+            active(&now),
+        ];
+        let mut req = request(&turns);
+        req.input_budget_tokens = 160;
+        if protected {
+            assert_eq!(
+                req.build(&ByteEstimate).unwrap_err(),
+                PlanError::ContextOverflow
+            );
+        } else {
+            assert!(kinds(&req.build(&ByteEstimate).unwrap()).contains(&Kind::Receipt));
+        }
+    }
+}
+
+#[test]
+fn only_completed_ranges_are_candidates_and_interruption_only_history_overflows() {
+    let interrupted = [
+        record("q", Event::Effective("stopped")),
+        record("interrupt", Event::Interrupted),
+    ];
+    let old = [
+        record("q", Event::Effective("question")),
+        record("a", Event::Final("answer")),
+    ];
+    let now = [record("latest", Event::Effective("go"))];
+    let turns = [
+        Turn {
+            id: turn(1),
+            state: State::Completed,
+            events: &old,
+        },
+        Turn {
+            id: turn(2),
+            state: State::Interrupted,
+            events: &interrupted,
+        },
+        Turn {
+            id: turn(3),
+            state: State::Completed,
+            events: &old,
+        },
+        active(&now),
+    ];
+    let mut req = request(&turns);
+    req.input_budget_tokens = 75;
+    let PlanError::NeedsSummary {
+        eligible_ranges, ..
+    } = req.build(&ByteEstimate).unwrap_err()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        eligible_ranges,
+        [
+            SummaryRange {
+                first: turn(1),
+                last: turn(1)
+            },
+            SummaryRange {
+                first: turn(3),
+                last: turn(3)
+            }
+        ]
+    );
+    let only = [
+        Turn {
+            id: turn(2),
+            state: State::Interrupted,
+            events: &interrupted,
+        },
+        active(&now),
+    ];
+    req.turns = &only;
+    assert_eq!(
+        req.build(&ByteEstimate).unwrap_err(),
+        PlanError::ContextOverflow
+    );
+}
+
+fn reply(n: usize, text: &str) -> SummaryReply {
+    SummaryReply {
+        request_id: format!("summary-{n}"),
+        text: text.into(),
+        finish_reason: "stop".into(),
+        usage: None,
+    }
+}
+
+#[tokio::test]
+async fn compaction_merges_adjacent_chunks_after_rechecking_each_commit() {
+    let old = [
+        record("raw", Event::Original("private")),
+        record("q", Event::Effective("abcdef")),
+        record("reasoning", Event::Reasoning("private")),
+        record("a", Event::Final("abcdef")),
+    ];
+    let now = [record("latest", Event::Effective("go"))];
+    let turns = [
+        Turn {
+            id: turn(1),
+            state: State::Completed,
+            events: &old,
+        },
+        Turn {
+            id: turn(2),
+            state: State::Completed,
+            events: &old,
+        },
+        active(&now),
+    ];
+    let mut req = request(&turns);
+    req.input_budget_tokens = 48; // 36 mandatory plus one short summary
+    let calls = std::cell::Cell::new(0);
+    let commits = std::cell::Cell::new(0);
+    let summaries = req
+        .compact(
+            &ByteEstimate,
+            28,
+            12,
+            async |job| {
+                assert_eq!(calls.get(), commits.get());
+                calls.set(calls.get() + 1);
+                assert!(job.input_tokens <= 28);
+                assert!(
+                    job.sources
+                        .iter()
+                        .all(|s| matches!(s.kind(), Kind::Effective | Kind::Final | Kind::Summary))
+                );
+                Ok(reply(calls.get(), "gist"))
+            },
+            async |summary| {
+                assert!(summary.draft.after_tokens < summary.draft.before_tokens);
+                commits.set(commits.get() + 1);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(calls.get(), 3);
+    assert_eq!(summaries[0].draft.last, turn(1));
+    assert_eq!(summaries[1].draft.first, turn(2));
+    assert_eq!(summaries[2].draft.parents, ["summary-1", "summary-2"]);
+    assert_eq!(summaries[2].draft.first, turn(1));
+    assert_eq!(summaries[2].draft.last, turn(2));
+    assert_eq!(turns[0].events.len(), 4);
+}
+
+#[tokio::test]
+async fn failed_incomplete_and_non_reducing_summaries_never_commit_or_retry() {
+    let old = [
+        record("q", Event::Effective("abcdef")),
+        record("a", Event::Final("abcdef")),
+    ];
+    let now = [record("latest", Event::Effective("go"))];
+    let turns = [
+        Turn {
+            id: turn(1),
+            state: State::Completed,
+            events: &old,
+        },
+        active(&now),
+    ];
+    let mut req = request(&turns);
+    req.input_budget_tokens = 48;
+    for (text, expected) in [
+        ("failure", PlanError::SummaryFailed),
+        ("truncated", PlanError::SummaryFailed),
+        ("", PlanError::SummaryFailed),
+        ("oversized", PlanError::SummaryFailed),
+        ("12345678901234567890", PlanError::ContextOverflow),
+    ] {
+        let mut calls = 0;
+        let err = req
+            .compact(
+                &ByteEstimate,
+                28,
+                12,
+                async |_| {
+                    calls += 1;
+                    if text == "failure" {
+                        return Err(PlanError::SummaryFailed);
+                    }
+                    let mut result = reply(1, text);
+                    if text == "truncated" {
+                        result.finish_reason = "length".into();
+                    }
+                    Ok(result)
+                },
+                async |_| panic!("unexpected commit"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, expected);
+        assert_eq!(calls, 1);
+    }
+    req.input_budget_tokens = 64;
+    let result = req
+        .compact(
+            &ByteEstimate,
+            28,
+            12,
+            async |_| panic!("already fits"),
+            async |_| panic!(),
+        )
+        .await
+        .unwrap();
+    assert!(result.is_empty());
+}
+
+#[tokio::test]
+async fn automatic_compaction_stops_after_eight_calls() {
+    let old = [
+        record("q", Event::Effective("abcdef")),
+        record("a", Event::Final("abcdef")),
+    ];
+    let now = [record("latest", Event::Effective("go"))];
+    let mut turns: Vec<_> = (1..=12)
+        .map(|n| Turn {
+            id: turn(n),
+            state: State::Completed,
+            events: &old,
+        })
+        .collect();
+    turns.push(active(&now));
+    let mut req = request(&turns);
+    req.input_budget_tokens = 48;
+    let mut calls = 0;
+    let result = req
+        .compact(
+            &ByteEstimate,
+            28,
+            12,
+            async |_| {
+                calls += 1;
+                Ok(reply(calls, "gist"))
+            },
+            async |_| Ok(()),
+        )
+        .await;
+    assert_eq!(result.unwrap_err(), PlanError::ContextOverflow);
+    assert_eq!(calls, 8);
+}
+
+#[tokio::test]
+async fn compaction_stops_on_commit_failure_and_does_not_discard_the_latest_request() {
+    let old = [
+        record("q", Event::Effective("abcdef")),
+        record("a", Event::Final("abcdef")),
+    ];
+    let now = [record("latest", Event::Effective("go"))];
+    let turns = [
+        Turn {
+            id: turn(1),
+            state: State::Completed,
+            events: &old,
+        },
+        active(&now),
+    ];
+    let mut req = request(&turns);
+    req.input_budget_tokens = 48;
+    let mut calls = 0;
+    let result = req
+        .compact(
+            &ByteEstimate,
+            28,
+            12,
+            async |job| {
+                calls += 1;
+                assert!(
+                    job.sources
+                        .iter()
+                        .all(|s| s.trace().origin_turn == Some(turn(1)))
+                );
+                Ok(reply(calls, "gist"))
+            },
+            async |_| Err(PlanError::SummaryFailed),
+        )
+        .await;
+    assert_eq!(result.unwrap_err(), PlanError::SummaryFailed);
+    assert_eq!(calls, 1);
+    assert!(matches!(
+        req.build(&ByteEstimate),
+        Err(PlanError::NeedsSummary { .. })
+    ));
+    req.input_budget_tokens = 35;
+    assert_eq!(
+        req.compact(
+            &ByteEstimate,
+            28,
+            12,
+            async |_| panic!("mandatory overflow"),
+            async |_| panic!()
+        )
+        .await
+        .unwrap_err(),
+        PlanError::ContextOverflow
+    );
 }

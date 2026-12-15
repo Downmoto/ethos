@@ -2,7 +2,7 @@
 
 use super::{WorkspaceDatabase, db_error, encode_json};
 use crate::workspace::{
-    request::{Purpose, RequestCompletion, RequestSnapshot},
+    request::{MAX_SUMMARY_CALLS, Purpose, RequestCompletion, RequestSnapshot},
     session::SessionId,
     turn::TurnId,
 };
@@ -47,6 +47,21 @@ impl WorkspaceDatabase {
             params![session, turn, provider.id().as_str(), encode_json(provider)?, body],
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional().map_err(db_error)?.ok_or_else(invalid)?;
+        if matches!(snapshot.purpose, Purpose::Summary) {
+            let attempts: usize = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM model_requests WHERE turn_id=?1 AND purpose='summary'",
+                    [&turn],
+                    |r| r.get(0),
+                )
+                .map_err(db_error)?;
+            if attempts >= MAX_SUMMARY_CALLS {
+                return Err(Error::new(
+                    ErrorCode::ContextOverflow,
+                    "summary call limit reached",
+                ));
+            }
+        }
         let protocol = provider.generation_protocol();
         let cache = snapshot.metadata.catalogue.as_ref();
         let prices = cache
@@ -69,26 +84,6 @@ impl WorkspaceDatabase {
         ).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
         Ok(id)
-    }
-
-    pub(in crate::workspace) fn complete_summary(
-        &mut self,
-        session: SessionId,
-        turn: TurnId,
-        result: RequestCompletion<'_>,
-    ) -> Result<(), Error> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
-        complete(
-            &tx,
-            &session.to_string(),
-            &turn.to_string(),
-            Purpose::Summary,
-            result,
-        )?;
-        tx.commit().map_err(db_error)
     }
 
     pub(in crate::workspace) fn fail_attempt(

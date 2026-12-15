@@ -3,9 +3,11 @@
 //! The ARE supplies read-only source records. This crate transforms them into
 //! disposable context plans without HTTP, Axum, or direct database access.
 
+mod compaction;
 mod plan;
 mod source;
 
+pub use compaction::*;
 pub use plan::*;
 pub use source::*;
 

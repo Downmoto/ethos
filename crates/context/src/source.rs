@@ -57,13 +57,23 @@ pub struct ToolReceipt<'a> {
     pub events: &'a [u64],
 }
 
+/// Only a successfully completed model request can consume a tool result.
+/// Receipt eligibility is derived from this state and the completed turn count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolState<'a> {
+    Requested,
+    Executed,
+    Consumed { request_id: &'a str },
+}
+
 /// Keep the call and its result atomic throughout selection.
 #[derive(Clone, Copy, Debug)]
 pub struct Exchange<'a> {
     pub(crate) tool: &'a str,
     pub(crate) call_id: &'a str,
     pub(crate) arguments: &'a str,
-    pub(crate) result: Option<&'a str>,
+    result: Option<&'a str>,
+    state: ToolState<'a>,
     pub(crate) receipt: Option<ToolReceipt<'a>>,
 }
 
@@ -82,8 +92,25 @@ impl<'a> Exchange<'a> {
             call_id,
             arguments,
             result,
+            state: if result.is_some() {
+                ToolState::Executed
+            } else {
+                ToolState::Requested
+            },
             receipt: None,
         })
+    }
+
+    pub fn consumed_by(mut self, request_id: &'a str) -> Result<Self, PlanError> {
+        if self.state != ToolState::Executed || request_id.trim().is_empty() {
+            return Err(PlanError::InvalidHistory);
+        }
+        self.state = ToolState::Consumed { request_id };
+        Ok(self)
+    }
+
+    pub fn state(&self) -> ToolState<'a> {
+        self.state
     }
 
     /// An untrusted projection leaves the original exchange intact.
@@ -215,6 +242,7 @@ pub struct Candidate<'a> {
     pub current_revision: Option<&'a str>,
 }
 
+#[derive(Clone, Copy)]
 pub struct ActiveChain<'a> {
     pub(crate) provider: &'a str,
     pub(crate) model: &'a str,
@@ -248,6 +276,7 @@ impl<'a> ActiveChain<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct ContextRequest<'a> {
     pub scope: Scope,
     pub turn: TurnId,
@@ -264,4 +293,14 @@ pub struct ContextRequest<'a> {
     pub summaries: &'a [Summary<'a>],
     pub turns: &'a [Turn<'a>],
     pub chain: Option<ActiveChain<'a>>,
+}
+
+impl Turn<'_> {
+    pub(crate) fn eligible(&self) -> bool {
+        self.state == State::Completed
+            && self.events.iter().all(|record| match record.value {
+                Event::Tool(exchange) => matches!(exchange.state(), ToolState::Consumed { .. }),
+                _ => true,
+            })
+    }
 }

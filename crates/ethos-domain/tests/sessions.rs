@@ -10,7 +10,7 @@ use ethos_domain::workspace::{
     owner::WorkspaceOwner,
     project::ProjectId,
     registry::WorkspaceRegistry,
-    request::{Purpose, RequestCompletion, RequestSnapshot},
+    request::{Purpose, RequestCompletion, RequestSnapshot, SummaryDraft},
     session::SessionId,
     turn::{TurnAdmission, TurnId, TurnUpdate},
 };
@@ -671,6 +671,78 @@ fn catalogue(price: f64) -> ModelMetadataSnapshot {
     }
 }
 
+fn finished_turn(
+    owner: &mut WorkspaceOwner,
+    session: SessionId,
+    turn: TurnId,
+    provider: &Provider,
+) -> TurnId {
+    let request = owner
+        .prepare_request(
+            session,
+            turn,
+            RequestSnapshot {
+                purpose: Purpose::Generation,
+                generation: &generation(provider),
+                sources: &[],
+                budget: &json!({}),
+                input_tokens_estimate: 8,
+                metadata: &Default::default(),
+            },
+        )
+        .unwrap();
+    owner
+        .update_turn(
+            session,
+            turn,
+            TurnUpdate::StartStreaming {
+                request_id: &request,
+            },
+        )
+        .unwrap();
+    owner
+        .update_turn(session, turn, TurnUpdate::Delta("a complete answer"))
+        .unwrap();
+    owner
+        .update_turn(session, turn, TurnUpdate::Complete(completion(&request)))
+        .unwrap();
+    let agent = owner
+        .agent(owner.session(session).unwrap().agent_id)
+        .unwrap();
+    let TurnAdmission::Created(next) = owner
+        .admit_turn(session, &request, "next", &agent, provider)
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    owner
+        .update_turn(session, next, TurnUpdate::Prepare)
+        .unwrap();
+    next
+}
+
+fn completion(request_id: &str) -> RequestCompletion<'_> {
+    RequestCompletion {
+        request_id,
+        finish_reason: "stop",
+        usage: None,
+        output_tokens_estimate: None,
+    }
+}
+
+fn draft(first: TurnId) -> SummaryDraft {
+    SummaryDraft {
+        first,
+        last: first,
+        text: "gist".into(),
+        prompt_revision: "v1".into(),
+        source_ids: vec!["question".into(), "answer".into()],
+        parents: vec![],
+        before_tokens: 30,
+        after_tokens: 12,
+    }
+}
+
 #[test]
 fn ledger_commits_exact_snapshots_and_prices_each_attempt_from_its_own_revision() {
     let root = root();
@@ -684,6 +756,13 @@ fn ledger_commits_exact_snapshots_and_prices_each_attempt_from_its_own_revision(
     owner
         .update_turn(session, turn, TurnUpdate::Prepare)
         .unwrap();
+    let previous = turn;
+    let turn = finished_turn(
+        &mut owner,
+        session,
+        previous,
+        &Provider::OpenAi(Default::default()),
+    );
     let generation = generation(&Provider::OpenAi(Default::default()));
     let sources = [json!({"sequence":2}), json!({"sequence":1})];
     let budget = json!({"limit":4096,"source":"fallback"});
@@ -709,9 +788,12 @@ fn ledger_commits_exact_snapshots_and_prices_each_attempt_from_its_own_revision(
     .unwrap();
     assert!(prepare(&mut owner, Purpose::Summary, &metadata).is_err());
     assert_eq!(
-        db.query_row("SELECT COUNT(*) FROM model_requests", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
+        db.query_row(
+            "SELECT COUNT(*) FROM model_requests WHERE purpose='summary'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
         0
     );
     db.execute_batch("DROP TRIGGER reject_snapshot").unwrap();
@@ -738,8 +820,14 @@ fn ledger_commits_exact_snapshots_and_prices_each_attempt_from_its_own_revision(
         usage: None,
         output_tokens_estimate: Some(3),
     };
-    owner.complete_summary(session, turn, result).unwrap();
-    assert!(owner.complete_summary(session, turn, result).is_err());
+    owner
+        .complete_summary(session, turn, result, &draft(previous))
+        .unwrap();
+    assert!(
+        owner
+            .complete_summary(session, turn, result, &draft(previous))
+            .is_err()
+    );
     let id = prepare(&mut owner, Purpose::Generation, &metadata).unwrap();
     owner
         .update_turn(
@@ -811,6 +899,8 @@ fn local_ollama_keeps_unpriced_usage_and_rejects_another_connection() {
     owner
         .update_turn(session, turn, TurnUpdate::Prepare)
         .unwrap();
+    let previous = turn;
+    let turn = finished_turn(&mut owner, session, previous, &provider);
     let mut prepare = |provider: &Provider| {
         owner.prepare_request(
             session,
@@ -843,6 +933,7 @@ fn local_ollama_keeps_unpriced_usage_and_rejects_another_connection() {
                 usage: Some(&usage),
                 output_tokens_estimate: None,
             },
+            &draft(previous),
         )
         .unwrap();
     let db = rusqlite::Connection::open(
@@ -851,8 +942,186 @@ fn local_ollama_keeps_unpriced_usage_and_rejects_another_connection() {
     )
     .unwrap();
     assert!(db.query_row("SELECT input_tokens=10 AND output_tokens=3 AND input_tokens_estimate=12 AND price_json IS NULL
-        AND estimated_cost_usd IS NULL AND cost_basis='unknown' FROM model_requests",[],|r| r.get::<_,bool>(0)).unwrap());
+        AND estimated_cost_usd IS NULL AND cost_basis='unknown' FROM model_requests WHERE purpose='summary'",[],|r| r.get::<_,bool>(0)).unwrap());
     drop(db);
     owner.close().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn summary_replacement_is_atomic_and_keeps_history_and_lineage_after_restart() {
+    let root = root();
+    let mut owner = WorkspaceOwner::create(&root, "Summaries").unwrap();
+    let id = owner.manifest().id;
+    let db =
+        rusqlite::Connection::open(root.join(id.to_string()).join("workspace.sqlite")).unwrap();
+    let provider = Provider::OpenAi(Default::default());
+    let (session, first) = admit(&mut owner);
+    owner
+        .update_turn(session, first, TurnUpdate::Prepare)
+        .unwrap();
+    let second = finished_turn(&mut owner, session, first, &provider);
+    let active = finished_turn(&mut owner, session, second, &provider);
+    let original = record(&db, first)["events"].clone();
+    let prepare = |owner: &mut WorkspaceOwner| {
+        owner
+            .prepare_request(
+                session,
+                active,
+                RequestSnapshot {
+                    purpose: Purpose::Summary,
+                    generation: &generation(&provider),
+                    metadata: &Default::default(),
+                    sources: &[],
+                    budget: &json!({}),
+                    input_tokens_estimate: 45,
+                },
+            )
+            .unwrap()
+    };
+    let parent = prepare(&mut owner);
+    owner
+        .complete_summary(session, active, completion(&parent), &draft(first))
+        .unwrap();
+    let child = prepare(&mut owner);
+    let mut merged = draft(first);
+    merged.last = second;
+    assert!(
+        owner
+            .complete_summary(session, active, completion(&child), &merged)
+            .is_err()
+    );
+    merged.parents.push(parent.clone());
+    merged.source_ids[0] = parent.clone();
+    merged.last = active;
+    assert!(
+        owner
+            .complete_summary(session, active, completion(&child), &merged)
+            .is_err()
+    );
+    merged.last = second;
+    assert!(
+        owner
+            .complete_summary(
+                session,
+                active,
+                RequestCompletion {
+                    finish_reason: "length",
+                    ..completion(&child)
+                },
+                &merged
+            )
+            .is_err()
+    );
+    db.execute_batch(
+        "CREATE TRIGGER fail_summary BEFORE INSERT ON session_events
+        WHEN NEW.kind='summary_created' BEGIN SELECT RAISE(ABORT,'injected'); END;",
+    )
+    .unwrap();
+    assert!(
+        owner
+            .complete_summary(session, active, completion(&child), &merged)
+            .is_err()
+    );
+    let prior = owner.summaries(session).unwrap();
+    assert_eq!(prior.len(), 1);
+    assert!(prior[0].superseded_by.is_none());
+    let state: String = db
+        .query_row(
+            "SELECT state FROM model_requests WHERE id=?1",
+            [&child],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "prepared");
+    db.execute_batch("DROP TRIGGER fail_summary").unwrap();
+    owner
+        .complete_summary(session, active, completion(&child), &merged)
+        .unwrap();
+    let pending = prepare(&mut owner);
+    owner.close().unwrap();
+    let mut owner = WorkspaceOwner::open(&root, id).unwrap();
+    owner.recover_turns().unwrap();
+    let stored = owner.summaries(session).unwrap();
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[0].superseded_by.as_ref(), Some(&child));
+    assert_eq!(stored[1].draft.parents, [parent]);
+    assert_eq!(stored[1].model, "model-1");
+    assert!(stored[1].last_sequence > stored[0].last_sequence);
+    assert_eq!(record(&db, first)["events"], original);
+    assert_eq!(
+        db.query_row(
+            "SELECT state FROM model_requests WHERE id=?1",
+            [pending],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "unknown"
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM session_events WHERE kind='summary_created'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+    drop(db);
+    owner.close().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn summary_attempt_limit_includes_failed_attempts() {
+    let root = root();
+    let mut owner = WorkspaceOwner::create(&root, "Quota").unwrap();
+    let (session, turn) = admit(&mut owner);
+    owner
+        .update_turn(session, turn, TurnUpdate::Prepare)
+        .unwrap();
+    for i in 0..=8 {
+        let request = owner.prepare_request(
+            session,
+            turn,
+            RequestSnapshot {
+                purpose: Purpose::Summary,
+                generation: &generation(&Provider::OpenAi(Default::default())),
+                metadata: &Default::default(),
+                sources: &[],
+                budget: &json!({}),
+                input_tokens_estimate: 45,
+            },
+        );
+        if i == 8 {
+            assert_eq!(request.unwrap_err().code, ErrorCode::ContextOverflow);
+        } else {
+            owner
+                .fail_attempt(session, turn, &request.unwrap(), "unavailable")
+                .unwrap();
+        }
+    }
+    owner.close().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn opening_a_slice_four_workspace_adds_summary_storage_and_preserves_events() {
+    let root = root();
+    let mut owner = WorkspaceOwner::create(&root, "Existing").unwrap();
+    let id = owner.manifest().id;
+    let (session, turn) = admit(&mut owner);
+    owner.close().unwrap();
+    let path = root.join(id.to_string()).join("workspace.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let before = record(&db, turn);
+    db.execute_batch("DROP TABLE context_summaries").unwrap();
+    drop(db);
+    let owner = WorkspaceOwner::open(&root, id).unwrap();
+    assert!(owner.summaries(session).unwrap().is_empty());
+    owner.close().unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(record(&db, turn), before);
+    drop(db);
     fs::remove_dir_all(root).unwrap();
 }

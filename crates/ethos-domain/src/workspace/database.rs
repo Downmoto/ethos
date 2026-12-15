@@ -18,6 +18,9 @@ use std::path::Path;
 
 mod ledger;
 mod lifecycle;
+mod summaries;
+
+const SUMMARY_SCHEMA: &str = include_str!("database/summaries.sql");
 
 const SCHEMA_VERSION: i64 = 2;
 const SESSION_PAGE_SIZE: usize = 100;
@@ -45,6 +48,7 @@ impl WorkspaceDatabase {
         let tx = connection.transaction().map_err(db_error)?;
         tx.execute_batch(include_str!("schema.sql"))
             .map_err(db_error)?;
+        tx.execute_batch(SUMMARY_SCHEMA).map_err(db_error)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(db_error)?;
         tx.execute(
@@ -146,6 +150,12 @@ impl WorkspaceDatabase {
                 "workspace.sqlite has broken record references",
             ));
         }
+        // Slice 4 workspaces already use schema v2. Add the summary table
+        // only after verifying identity, schema and integrity.
+        connection.execute_batch(SUMMARY_SCHEMA).map_err(db_error)?;
+        connection.prepare("SELECT request_id,session_id,first_turn,last_turn,first_sequence,last_sequence,
+            text,prompt_revision,source_ids_json,parent_ids_json,before_tokens,after_tokens,superseded_by
+            FROM context_summaries LIMIT 0").map_err(db_error)?;
         Ok(Self { connection })
     }
 
