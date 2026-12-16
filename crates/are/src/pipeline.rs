@@ -1,21 +1,30 @@
 //! Admission and ordered, in-process turn processing.
 
 mod assembly;
+mod outbound;
 pub use assembly::{Assembly, Generation};
+pub use outbound::PreparedCall;
 
 use crate::PreparedAgent;
 use ethos_core::Error;
 use ethos_domain::workspace::{
+    request::Purpose,
     session::SessionId,
     turn::{TurnAdmission, TurnId, TurnUpdate},
     worker::WorkspaceCell,
 };
+use model_provider::generation::Message;
 use std::sync::Arc;
 
 /// In-process stages run outside the workspace worker.
 pub trait Middleware: Send + Sync {
     fn pre_context(&self, input: String) -> Result<String, Error> {
         Ok(input)
+    }
+
+    /// Transform message content before the runtime checks policy and budget.
+    fn pre_provider(&self, _purpose: Purpose, _messages: &mut [Message]) -> Result<(), Error> {
+        Ok(())
     }
 }
 
@@ -37,6 +46,12 @@ impl Middleware for MiddlewareChain {
         self.stages
             .iter()
             .try_fold(input, |text, stage| stage.pre_context(text))
+    }
+
+    fn pre_provider(&self, purpose: Purpose, messages: &mut [Message]) -> Result<(), Error> {
+        self.stages
+            .iter()
+            .try_for_each(|stage| stage.pre_provider(purpose, messages))
     }
 }
 

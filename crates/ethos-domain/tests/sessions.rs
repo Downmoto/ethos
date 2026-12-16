@@ -403,6 +403,7 @@ fn prepare_request(owner: &mut WorkspaceOwner, session: SessionId, turn: TurnId)
             session,
             turn,
             RequestSnapshot {
+                assembly: None,
                 generation: &generation(&Provider::OpenAi(Default::default())),
                 purpose: Purpose::Generation,
                 metadata: &Default::default(),
@@ -682,6 +683,7 @@ fn finished_turn(
             session,
             turn,
             RequestSnapshot {
+                assembly: None,
                 purpose: Purpose::Generation,
                 generation: &generation(provider),
                 sources: &[],
@@ -771,6 +773,7 @@ fn ledger_commits_exact_snapshots_and_prices_each_attempt_from_its_own_revision(
             session,
             turn,
             RequestSnapshot {
+                assembly: None,
                 generation: &generation,
                 purpose,
                 metadata,
@@ -906,6 +909,7 @@ fn local_ollama_keeps_unpriced_usage_and_rejects_another_connection() {
             session,
             turn,
             RequestSnapshot {
+                assembly: None,
                 purpose: Purpose::Summary,
                 generation: &generation(provider),
                 sources: &[],
@@ -969,6 +973,7 @@ fn summary_replacement_is_atomic_and_keeps_history_and_lineage_after_restart() {
                 session,
                 active,
                 RequestSnapshot {
+                    assembly: None,
                     purpose: Purpose::Summary,
                     generation: &generation(&provider),
                     metadata: &Default::default(),
@@ -1085,6 +1090,7 @@ fn summary_attempt_limit_includes_failed_attempts() {
             session,
             turn,
             RequestSnapshot {
+                assembly: None,
                 purpose: Purpose::Summary,
                 generation: &generation(&Provider::OpenAi(Default::default())),
                 metadata: &Default::default(),

@@ -40,6 +40,24 @@ impl WorkspaceDatabase {
             .optional()
             .map_err(db_error)?
             .ok_or_else(invalid_transition)?;
+        // A stale or competing preparation must never close another attempt.
+        let update = if let TurnUpdate::FailPreparation { code } = update {
+            if state != "preparing"
+                || tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM model_requests WHERE turn_id = ?1
+                 AND state IN ('prepared','streaming'))",
+                        [&turn],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(db_error)?
+            {
+                return Err(invalid_transition());
+            }
+            TurnUpdate::Fail { code }
+        } else {
+            update
+        };
         apply(&tx, &session, &turn, &state, update)?;
         tx.commit().map_err(db_error)
     }

@@ -6,7 +6,7 @@ use context::Instruction;
 use ethos_core::{Error, ErrorCode, config::ValueSource};
 use ethos_domain::workspace::{
     WorkspaceId, agent::AgentSpec, owner::WorkspaceOwner, registry::WorkspaceRegistry,
-    turn::TurnAdmission,
+    request::Purpose, turn::TurnAdmission,
 };
 use model_provider::generation::Message;
 use model_provider::provider::Provider;
@@ -245,9 +245,7 @@ async fn only_new_turns_transform_input_and_failures_release_the_session() {
 #[tokio::test]
 async fn assembly_uses_complete_history_and_requests_compaction_before_dropping_turns() {
     use ethos_domain::workspace::{
-        agent::AgentOptions,
-        request::{Purpose, RequestCompletion, RequestSnapshot},
-        turn::TurnUpdate,
+        agent::AgentOptions, request::RequestCompletion, turn::TurnUpdate,
     };
     let root = std::env::temp_dir().join(format!("are-{}", WorkspaceId::generate()));
     fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
@@ -278,28 +276,24 @@ async fn assembly_uses_complete_history_and_requests_compaction_before_dropping_
     };
     let first = first.prepare(&chain).await.unwrap();
     let first_id = first.id();
-    let Assembly::Ready(ready) = first.assemble(None, SECURITY).await.unwrap() else {
+    let Assembly::Ready(call) = first
+        .prepare_generation(None, SECURITY, &chain, |_| Ok(()))
+        .await
+        .unwrap()
+    else {
         panic!()
     };
-    let generation = first
-        .agent()
-        .provider
-        .prepare_generation(&ready.request)
-        .unwrap();
+    let request_id = call.request_id;
+    let db = Connection::open(root.join(id.to_string()).join("workspace.sqlite")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM context_assemblies", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    drop(db);
     cell.run(move |owner| {
         assert!(owner.turn_history(other, first_id).is_err());
-        let request_id = owner.prepare_request(
-            session,
-            first_id,
-            RequestSnapshot {
-                purpose: Purpose::Generation,
-                generation: &generation,
-                sources: &ready.sources,
-                budget: &serde_json::to_value(&ready.budget).unwrap(),
-                input_tokens_estimate: ready.input_tokens,
-                metadata: &Default::default(),
-            },
-        )?;
         owner.update_turn(
             session,
             first_id,
@@ -370,6 +364,166 @@ async fn assembly_uses_complete_history_and_requests_compaction_before_dropping_
             last: first_id
         }]
     );
+    registry.close().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+struct Append(&'static str);
+
+impl Middleware for Append {
+    fn pre_provider(&self, purpose: Purpose, messages: &mut [Message]) -> Result<(), Error> {
+        assert!(matches!(purpose, Purpose::Generation));
+        let Some(Message::User(text)) = messages.last_mut() else {
+            panic!()
+        };
+        text.push_str(self.0);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn outbound_checks_precede_the_atomic_snapshot_and_use_the_final_text() {
+    let root = std::env::temp_dir().join(format!("are-{}", WorkspaceId::generate()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let mut owner = WorkspaceOwner::create(&root, "Outbound").unwrap();
+    let id = owner.manifest().id;
+    let definition = owner
+        .create_agent(AgentSpec {
+            name: "Local".into(),
+            model: "ollama/fixture".into(),
+            options: Default::default(),
+            capabilities: vec![],
+        })
+        .unwrap();
+    let session = owner.create_session(None, definition.id).unwrap().id;
+    owner.close().unwrap();
+    let registry = WorkspaceRegistry::discover(&root).unwrap();
+    let db = Connection::open(root.join(id.to_string()).join("workspace.sqlite")).unwrap();
+    let prepare = async |key: &str| {
+        let TurnAdmission::Created(queued) = prepared_agent(&definition, 2048)
+            .admit(
+                registry.get(id).unwrap(),
+                session,
+                key.into(),
+                "hello".into(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        queued.prepare(&MiddlewareChain::default()).await.unwrap()
+    };
+    let mut chain = MiddlewareChain::default();
+    chain.push(Append(" there"));
+    chain.push(Append("!"));
+    let denied = prepare("denied").await;
+    let error = denied.prepare_generation(None, SECURITY, &chain, |request| {
+        assert!(matches!(request.messages.last(), Some(Message::User(text)) if text == "hello there!"));
+        Err(Error::new(ErrorCode::InvalidRequest, "blocked by policy"))
+    }).await.err().unwrap();
+    assert_eq!(error.message, "blocked by policy");
+
+    struct Expand;
+    impl Middleware for Expand {
+        fn pre_provider(&self, _: Purpose, messages: &mut [Message]) -> Result<(), Error> {
+            *messages.last_mut().unwrap() = Message::User("x".repeat(4096));
+            Ok(())
+        }
+    }
+    let expanded = prepare("large").await;
+    assert_eq!(
+        expanded
+            .prepare_generation(None, SECURITY, &Expand, |_| panic!())
+            .await
+            .err()
+            .unwrap()
+            .code,
+        ErrorCode::ContextOverflow
+    );
+    struct Override;
+    impl Middleware for Override {
+        fn pre_provider(&self, _: Purpose, messages: &mut [Message]) -> Result<(), Error> {
+            messages[0] = Message::System("override".into());
+            Ok(())
+        }
+    }
+    let changed = prepare("changed").await;
+    assert_eq!(
+        changed
+            .prepare_generation(None, SECURITY, &Override, |_| panic!())
+            .await
+            .err()
+            .unwrap()
+            .code,
+        ErrorCode::InvalidRequest
+    );
+
+    db.execute_batch(
+        "CREATE TRIGGER fail_assembly BEFORE INSERT ON context_assemblies
+        BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+    )
+    .unwrap();
+    let blocked = prepare("rollback").await;
+    assert!(
+        blocked
+            .prepare_generation(None, SECURITY, &chain, |_| Ok(()))
+            .await
+            .is_err()
+    );
+    db.execute_batch("DROP TRIGGER fail_assembly").unwrap();
+    for table in ["model_requests", "context_snapshots", "context_assemblies"] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    let accepted = prepare("accepted").await;
+    let Assembly::Ready(call) = accepted
+        .prepare_generation(None, SECURITY, &chain, |_| Ok(()))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    // A second preparation must leave the existing attempt intact.
+    assert!(
+        accepted
+            .prepare_generation(None, SECURITY, &chain, |_| Ok(()))
+            .await
+            .is_err()
+    );
+    let (original, body, tokens): (String, String, u64) = db
+        .query_row(
+            "SELECT a.assembled_request_json, c.outbound_request_json, r.input_tokens_estimate
+         FROM model_requests r JOIN context_snapshots c ON r.id=c.request_id
+         JOIN context_assemblies a ON r.id=a.request_id
+         WHERE r.id=?1 AND r.state='prepared' AND r.purpose='generation'",
+            [&call.request_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(call.generation.body(), body.as_bytes());
+    let latest = |json: &str| {
+        serde_json::from_str::<serde_json::Value>(json).unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(latest(&original), "hello");
+    assert_eq!(latest(&body), "hello there!");
+    assert_eq!(
+        tokens,
+        (SECURITY.text.len() + 8 + 4 * ("hello".len() + 8) + "hello there!".len() + 8) as u64
+    );
+    drop(db);
     registry.close().unwrap();
     fs::remove_dir_all(root).unwrap();
 }

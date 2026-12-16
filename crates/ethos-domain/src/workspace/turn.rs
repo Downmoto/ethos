@@ -57,6 +57,10 @@ pub enum TurnUpdate<'a> {
     Delta(&'a str),
     /// Submit only after the adapter reports Done. Flush all text batches first.
     Complete(super::request::RequestCompletion<'a>),
+    /// Fail before dispatch only if there is no outstanding provider attempt.
+    FailPreparation {
+        code: &'a str,
+    },
     Fail {
         code: &'a str,
     },

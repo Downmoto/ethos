@@ -82,6 +82,18 @@ impl WorkspaceDatabase {
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![id, turn, encode_json(&snapshot.sources)?, body, encode_json(snapshot.budget)?],
         ).map_err(db_error)?;
+        if let Some(original) = snapshot.assembly {
+            if original.provider() != provider {
+                return Err(invalid());
+            }
+            if original.body() != snapshot.generation.body() {
+                let original = std::str::from_utf8(original.body()).map_err(|_| invalid())?;
+                tx.execute(
+                    "INSERT INTO context_assemblies (request_id, assembled_request_json) VALUES (?1, ?2)",
+                    params![id, original],
+                ).map_err(db_error)?;
+            }
+        }
         tx.commit().map_err(db_error)?;
         Ok(id)
     }

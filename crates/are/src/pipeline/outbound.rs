@@ -1,0 +1,152 @@
+//! Validate, transform and record the exact provider bytes before dispatch.
+
+use super::{Assembly, Generation, Middleware, PreparingTurn};
+use context::Instruction;
+use ethos_core::{Error, ErrorCode};
+use ethos_domain::workspace::request::{Purpose, RequestSnapshot};
+use model_provider::{
+    generation::{Message, ModelRequest},
+    provider::PreparedGeneration,
+};
+
+/// The provider body and its durable attempt ID travel together.
+#[must_use = "the recorded attempt must be completed or closed"]
+pub struct PreparedCall {
+    pub request_id: String,
+    pub generation: PreparedGeneration,
+}
+
+impl PreparingTurn {
+    /// A shortfall leaves the turn preparing. No attempt is recorded until the
+    /// final request passes the caller's current authorisation check.
+    pub async fn prepare_generation(
+        &self,
+        system: Option<Instruction<'_>>,
+        security: Instruction<'_>,
+        stages: &dyn Middleware,
+        authorise: impl FnOnce(&ModelRequest) -> Result<(), Error>,
+    ) -> Result<Assembly<PreparedCall>, Error> {
+        match self.assemble(system, security).await? {
+            Assembly::NeedsSummary {
+                excess_tokens,
+                eligible_ranges,
+            } => Ok(Assembly::NeedsSummary {
+                excess_tokens,
+                eligible_ranges,
+            }),
+            Assembly::Ready(plan) => {
+                let result = self
+                    .record_call(Purpose::Generation, *plan, stages, authorise)
+                    .await;
+                self.fail_on_error(result).await.map(Assembly::Ready)
+            }
+        }
+    }
+
+    async fn record_call(
+        &self,
+        purpose: Purpose,
+        mut plan: Generation,
+        stages: &dyn Middleware,
+        authorise: impl FnOnce(&ModelRequest) -> Result<(), Error>,
+    ) -> Result<PreparedCall, Error> {
+        let agent = self.agent();
+        let encode = |request: &ModelRequest| {
+            agent
+                .provider
+                .prepare_generation(request)
+                .map_err(|e| Error::new(ErrorCode::InvalidRequest, e.message))
+        };
+        let assembly = encode(&plan.request)?;
+        let roles = plan
+            .request
+            .messages
+            .iter()
+            .map(Role::of)
+            .collect::<Result<Vec<_>, _>>()?;
+        let original = text_estimate(&plan)?;
+        if original != plan.input_tokens {
+            return Err(Error::new(
+                ErrorCode::InvalidConfig,
+                "context estimate differs from assembled messages",
+            ));
+        }
+        stages.pre_provider(purpose, &mut plan.request.messages)?;
+        for (message, role) in plan.request.messages.iter().zip(roles) {
+            if Role::of(message)? != role {
+                return Err(Error::new(
+                    ErrorCode::InvalidRequest,
+                    "middleware changed a role or instruction",
+                ));
+            }
+        }
+        let estimate = text_estimate(&plan)?;
+        let generation = encode(&plan.request)?;
+        authorise(&plan.request)?;
+
+        let session = self.turn.session;
+        let turn = self.id();
+        let metadata = agent.metadata.clone();
+        let budget = serde_json::to_value(&plan.budget)
+            .map_err(|_| Error::new(ErrorCode::InvalidConfig, "cannot encode request budget"))?;
+        self.turn
+            .workspace
+            .run(move |owner| {
+                let request_id = owner.prepare_request(
+                    session,
+                    turn,
+                    RequestSnapshot {
+                        purpose,
+                        assembly: Some(&assembly),
+                        generation: &generation,
+                        sources: &plan.sources,
+                        budget: &budget,
+                        input_tokens_estimate: estimate,
+                        metadata: &metadata,
+                    },
+                )?;
+                Ok(PreparedCall {
+                    request_id,
+                    generation,
+                })
+            })
+            .await
+    }
+}
+
+#[derive(PartialEq)]
+enum Role {
+    Instruction(String),
+    User,
+    Assistant,
+}
+
+impl Role {
+    fn of(message: &Message) -> Result<Self, Error> {
+        match message {
+            Message::System(text) => Ok(Self::Instruction(text.clone())),
+            Message::User(_) => Ok(Self::User),
+            Message::Assistant {
+                content: Some(_),
+                tool_calls,
+            } if tool_calls.is_empty() => Ok(Self::Assistant),
+            _ => Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "tool messages are unsupported for this agent",
+            )),
+        }
+    }
+}
+
+fn text_estimate(plan: &Generation) -> Result<u64, Error> {
+    plan.budget
+        .check_input(plan.request.messages.iter().map(|message| match message {
+            Message::System(text)
+            | Message::User(text)
+            | Message::Assistant {
+                content: Some(text),
+                ..
+            } => text.as_str(),
+            _ => unreachable!("validated text messages"),
+        }))
+}

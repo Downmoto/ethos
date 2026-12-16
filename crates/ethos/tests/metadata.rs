@@ -817,6 +817,7 @@ fn prepared_requests_keep_their_resolved_budgets_across_daemon_reload() {
                 session,
                 turn,
                 RequestSnapshot {
+                    assembly: None,
                     purpose: Purpose::Generation,
                     generation: &generation,
                     sources: &[],

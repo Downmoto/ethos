@@ -23,6 +23,8 @@ impl Purpose {
 /// The encoded body is captured directly from the adapter before credentials are applied.
 pub struct RequestSnapshot<'a> {
     pub purpose: Purpose,
+    /// Original encoding when outbound middleware changed the request.
+    pub assembly: Option<&'a PreparedGeneration>,
     pub generation: &'a PreparedGeneration,
     pub sources: &'a [Value],
     pub budget: &'a Value,

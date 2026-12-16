@@ -12,8 +12,8 @@ use model_provider::generation::{Message, ModelRequest};
 use serde_json::Value;
 
 /// A shortfall requires compaction and a fresh build before dispatch.
-pub enum Assembly {
-    Ready(Box<Generation>),
+pub enum Assembly<T = Box<Generation>> {
+    Ready(T),
     NeedsSummary {
         excess_tokens: u64,
         eligible_ranges: Vec<SummaryRange>,
@@ -36,13 +36,19 @@ impl PreparingTurn {
         security: Instruction<'_>,
     ) -> Result<Assembly, Error> {
         let result = self.build(system, security).await;
+        self.fail_on_error(result).await
+    }
+
+    pub(super) async fn fail_on_error<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
         if let Err(error) = &result {
             let code = error.code.as_str();
             let session = self.turn.session;
             let id = self.id();
             self.turn
                 .workspace
-                .run(move |owner| owner.update_turn(session, id, TurnUpdate::Fail { code }))
+                .run(move |owner| {
+                    owner.update_turn(session, id, TurnUpdate::FailPreparation { code })
+                })
                 .await?;
         }
         result
