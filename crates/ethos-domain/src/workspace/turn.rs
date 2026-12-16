@@ -81,3 +81,29 @@ pub(super) struct FinalMessage<'a> {
 pub(super) struct FailureEvent<'a> {
     pub code: &'a str,
 }
+
+/// State used for conversation selection. Only a preparing turn is active here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryState {
+    Active,
+    Completed,
+    Interrupted,
+    Failed,
+    Cancelled,
+}
+
+/// Conversation events used for selection and the omission trace.
+pub struct HistoryEvent {
+    pub turn: TurnId,
+    pub state: HistoryState,
+    pub sequence: u64,
+    pub content: HistoryContent,
+}
+
+pub enum HistoryContent {
+    Original(String),
+    Effective(String),
+    Delta(String),
+    Final(String),
+    Interrupted,
+}

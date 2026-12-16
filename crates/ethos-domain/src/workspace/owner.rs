@@ -324,6 +324,15 @@ impl WorkspaceOwner {
             .complete_summary(session, turn, result, summary)
     }
 
+    /// Read the conversation while the workspace worker holds exclusive access.
+    pub fn turn_history(
+        &self,
+        session: SessionId,
+        turn: TurnId,
+    ) -> Result<Vec<super::turn::HistoryEvent>, Error> {
+        self.database.turn_history(session, turn)
+    }
+
     /// Inspect complete summary lineage, including superseded records.
     pub fn summaries(&self, session: SessionId) -> Result<Vec<StoredSummary>, Error> {
         self.session(session)?;

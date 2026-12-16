@@ -1,5 +1,8 @@
 //! Admission and ordered, in-process turn processing.
 
+mod assembly;
+pub use assembly::{Assembly, Generation};
+
 use crate::PreparedAgent;
 use ethos_core::Error;
 use ethos_domain::workspace::{

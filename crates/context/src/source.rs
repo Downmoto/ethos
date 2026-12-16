@@ -161,14 +161,7 @@ pub struct Record<'a, T> {
     pub value: T,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum State {
-    Active,
-    Completed,
-    Interrupted,
-    Failed,
-    Cancelled,
-}
+pub use ethos_domain::workspace::turn::HistoryState as State;
 
 /// Chronological session snapshot, including the current turn last.
 pub struct Turn<'a> {
