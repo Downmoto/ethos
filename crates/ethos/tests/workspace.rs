@@ -207,3 +207,87 @@ fn startup_discards_creation_left_by_a_dead_process() {
     assert!(owner.0.wait().unwrap().success());
     fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn turn_recovery_precedes_api_binding_even_after_a_clean_stop() {
+    use ethos_core::config::{OpenAiProvider, Provider};
+    use ethos_domain::workspace::agent::AgentSpec;
+    use rusqlite::Connection;
+
+    let base = std::env::temp_dir().join(format!("ewr-{}", std::process::id()));
+    fs::create_dir(&base).unwrap();
+    let home = base.join("home");
+    assert!(invoke(&home, &["init"]).status.success());
+    let port = network::assign_api_port(&home);
+    let mut daemon = start(&home);
+    wait_ready(&home, &mut daemon);
+    assert!(invoke(&home, &["stop"]).status.success());
+    assert!(daemon.0.wait().unwrap().success());
+
+    let root = home.join("workspaces");
+    let mut owner = WorkspaceOwner::create(&root, "Imported").unwrap();
+    let id = owner.manifest().id;
+    let agent = owner
+        .create_agent(AgentSpec {
+            name: "Agent".into(),
+            model: "openai/model-1".into(),
+            options: Default::default(),
+            capabilities: Vec::new(),
+        })
+        .unwrap();
+    let session = owner.create_session(None, agent.id).unwrap().id;
+    owner
+        .admit_turn(
+            session,
+            "key",
+            "hello",
+            &agent,
+            &Provider::OpenAi(OpenAiProvider::default()),
+        )
+        .unwrap();
+    owner.close().unwrap();
+
+    let path = root.join(id.to_string()).join("workspace.sqlite");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_recovery BEFORE INSERT ON session_events
+         WHEN NEW.kind = 'turn_state' BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+        )
+        .unwrap();
+    // A premature API bind would report an occupied port instead of the recovery failure.
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let failed = invoke(&home, &["run"]);
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success());
+    assert!(
+        stderr.contains(&format!("turn recovery for workspace {id}")),
+        "{stderr}"
+    );
+    drop(occupied);
+
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(
+        db.query_row("SELECT state FROM turns", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "queued"
+    );
+    db.execute_batch("DROP TRIGGER reject_recovery").unwrap();
+    drop(db);
+
+    let mut daemon = start(&home);
+    wait_ready(&home, &mut daemon);
+    let db =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let recovered: i64 = db.query_row(
+        "SELECT count(*) FROM turns t JOIN sessions s ON s.id = t.session_id
+         JOIN session_events e ON e.turn_id = t.id AND e.kind = 'turn_state'
+         WHERE t.state = 'interrupted' AND t.terminal_cause = 'restart' AND s.active_turn_id IS NULL",
+        [], |row| row.get(0)
+    ).unwrap();
+    assert_eq!(recovered, 1);
+    drop(db);
+    assert!(invoke(&home, &["stop"]).status.success());
+    assert!(daemon.0.wait().unwrap().success());
+    fs::remove_dir_all(base).unwrap();
+}

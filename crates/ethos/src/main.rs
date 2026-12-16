@@ -1,6 +1,7 @@
 //! Host CLI dispatch and presentation of live or stopped instance state.
 
 mod api;
+mod are_service;
 mod cli;
 mod control;
 mod daemon;

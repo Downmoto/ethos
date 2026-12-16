@@ -2,6 +2,7 @@
 
 use crate::{
     api::ApiService,
+    are_service::AreService,
     control::{self, Control},
     metadata_service::MetadataService,
     workspace_service::WorkspaceService,
@@ -113,6 +114,7 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
         Box::new(control.clone()),
         Box::new(metadata),
         Box::new(workspace),
+        Box::new(AreService::new(workspace_handle.clone(), startup_deadline)),
         Box::new(api),
     ];
     #[cfg(feature = "test-fixtures")]

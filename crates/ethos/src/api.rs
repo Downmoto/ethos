@@ -69,7 +69,7 @@ impl Service for ApiService {
     fn spec(&self) -> ServiceSpec {
         ServiceSpec {
             name: NAME,
-            dependencies: &[crate::workspace_service::NAME],
+            dependencies: &[crate::workspace_service::NAME, crate::are_service::NAME],
             critical: true,
         }
     }
