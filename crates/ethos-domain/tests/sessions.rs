@@ -417,7 +417,7 @@ fn prepare_request(owner: &mut WorkspaceOwner, session: SessionId, turn: TurnId)
 fn stream(owner: &mut WorkspaceOwner) -> (SessionId, TurnId, String) {
     let (session, turn) = admit(owner);
     owner
-        .update_turn(session, turn, TurnUpdate::Prepare)
+        .update_turn(session, turn, TurnUpdate::Prepare("hello"))
         .unwrap();
     let id = prepare_request(owner, session, turn);
     owner
@@ -547,8 +547,8 @@ fn invalid_transitions_and_stopped_streams_never_publish_a_final_message() {
             )
             .is_err()
     );
-    owner.update_turn(session, turn, Prepare).unwrap();
-    assert!(owner.update_turn(session, turn, Prepare).is_err());
+    owner.update_turn(session, turn, Prepare("hello")).unwrap();
+    assert!(owner.update_turn(session, turn, Prepare("hello")).is_err());
     assert!(
         owner
             .update_turn(
@@ -608,7 +608,7 @@ fn restart_reconciles_each_active_state_once_and_preserves_partial_output() {
     let (session, queued) = admit(&mut owner);
     let (other, preparing) = admit(&mut owner);
     owner
-        .update_turn(other, preparing, TurnUpdate::Prepare)
+        .update_turn(other, preparing, TurnUpdate::Prepare("hello"))
         .unwrap();
     prepare_request(&mut owner, other, preparing);
     let (_, streaming, _) = stream(&mut owner);
@@ -716,7 +716,7 @@ fn finished_turn(
         unreachable!()
     };
     owner
-        .update_turn(session, next, TurnUpdate::Prepare)
+        .update_turn(session, next, TurnUpdate::Prepare("next"))
         .unwrap();
     next
 }
@@ -754,7 +754,7 @@ fn ledger_commits_exact_snapshots_and_prices_each_attempt_from_its_own_revision(
     .unwrap();
     let (session, turn) = admit(&mut owner);
     owner
-        .update_turn(session, turn, TurnUpdate::Prepare)
+        .update_turn(session, turn, TurnUpdate::Prepare("hello"))
         .unwrap();
     let previous = turn;
     let turn = finished_turn(
@@ -897,7 +897,7 @@ fn local_ollama_keeps_unpriced_usage_and_rejects_another_connection() {
         unreachable!()
     };
     owner
-        .update_turn(session, turn, TurnUpdate::Prepare)
+        .update_turn(session, turn, TurnUpdate::Prepare("hello"))
         .unwrap();
     let previous = turn;
     let turn = finished_turn(&mut owner, session, previous, &provider);
@@ -958,7 +958,7 @@ fn summary_replacement_is_atomic_and_keeps_history_and_lineage_after_restart() {
     let provider = Provider::OpenAi(Default::default());
     let (session, first) = admit(&mut owner);
     owner
-        .update_turn(session, first, TurnUpdate::Prepare)
+        .update_turn(session, first, TurnUpdate::Prepare("hello"))
         .unwrap();
     let second = finished_turn(&mut owner, session, first, &provider);
     let active = finished_turn(&mut owner, session, second, &provider);
@@ -1078,7 +1078,7 @@ fn summary_attempt_limit_includes_failed_attempts() {
     let mut owner = WorkspaceOwner::create(&root, "Quota").unwrap();
     let (session, turn) = admit(&mut owner);
     owner
-        .update_turn(session, turn, TurnUpdate::Prepare)
+        .update_turn(session, turn, TurnUpdate::Prepare("hello"))
         .unwrap();
     for i in 0..=8 {
         let request = owner.prepare_request(

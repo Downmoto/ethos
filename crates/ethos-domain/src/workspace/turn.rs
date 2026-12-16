@@ -35,8 +35,8 @@ impl fmt::Display for TurnId {
 
 /// Only a newly admitted turn starts execution.
 #[derive(Debug, PartialEq, Eq)]
-pub enum TurnAdmission {
-    Created(TurnId),
+pub enum TurnAdmission<T = TurnId> {
+    Created(T),
     Replay(TurnId),
 }
 
@@ -48,8 +48,8 @@ pub(super) struct TextEvent<'a> {
 /// A single durable operation on the session's active turn.
 #[derive(Debug)]
 pub enum TurnUpdate<'a> {
-    /// Record the effective input, identical to the original in 0.3.0.
-    Prepare,
+    /// Record the effective input after the pre-context stage.
+    Prepare(&'a str),
     StartStreaming {
         request_id: &'a str,
     },

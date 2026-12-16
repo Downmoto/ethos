@@ -1,0 +1,139 @@
+//! Admission and ordered, in-process turn processing.
+
+use crate::PreparedAgent;
+use ethos_core::Error;
+use ethos_domain::workspace::{
+    session::SessionId,
+    turn::{TurnAdmission, TurnId, TurnUpdate},
+    worker::WorkspaceCell,
+};
+use std::sync::Arc;
+
+/// In-process stages run outside the workspace worker.
+pub trait Middleware: Send + Sync {
+    fn pre_context(&self, input: String) -> Result<String, Error> {
+        Ok(input)
+    }
+}
+
+/// Runs stages in registration order, passing each result to the next stage.
+/// An empty chain preserves the input. The first error stops processing.
+#[derive(Default)]
+pub struct MiddlewareChain {
+    stages: Vec<Box<dyn Middleware>>,
+}
+
+impl MiddlewareChain {
+    pub fn push(&mut self, stage: impl Middleware + 'static) {
+        self.stages.push(Box::new(stage));
+    }
+}
+
+impl Middleware for MiddlewareChain {
+    fn pre_context(&self, input: String) -> Result<String, Error> {
+        self.stages
+            .iter()
+            .try_fold(input, |text, stage| stage.pre_context(text))
+    }
+}
+
+/// A newly admitted turn. Only this step has access to the original input.
+#[must_use = "a newly admitted turn needs an execution owner"]
+pub struct QueuedTurn {
+    turn: ActiveTurn,
+    original: String,
+}
+
+/// The captured agent and workspace remain paired throughout execution.
+struct ActiveTurn {
+    workspace: Arc<WorkspaceCell>,
+    session: SessionId,
+    id: TurnId,
+    agent: PreparedAgent,
+}
+
+/// The effective input has been committed and can be used for context budgeting.
+pub struct PreparingTurn {
+    turn: ActiveTurn,
+    effective: String,
+}
+
+impl PreparedAgent {
+    /// Return the existing ID on replay without handing out another executor.
+    pub async fn admit(
+        self,
+        workspace: Arc<WorkspaceCell>,
+        session: SessionId,
+        key: String,
+        original: String,
+    ) -> Result<TurnAdmission<QueuedTurn>, Error> {
+        let (admission, agent, original) = workspace
+            .run(move |owner| {
+                let admission =
+                    owner.admit_turn(session, &key, &original, &self.definition, &self.provider)?;
+                Ok((admission, self, original))
+            })
+            .await?;
+        Ok(match admission {
+            TurnAdmission::Replay(id) => TurnAdmission::Replay(id),
+            TurnAdmission::Created(id) => TurnAdmission::Created(QueuedTurn {
+                turn: ActiveTurn {
+                    workspace,
+                    session,
+                    id,
+                    agent,
+                },
+                original,
+            }),
+        })
+    }
+}
+
+impl QueuedTurn {
+    pub fn id(&self) -> TurnId {
+        self.turn.id
+    }
+
+    /// Commit either the effective text or a terminal failure. Stage diagnostics
+    /// may contain original input, so only the stable error code is recorded.
+    pub async fn prepare(self, stages: &dyn Middleware) -> Result<PreparingTurn, Error> {
+        let Self { turn, original } = self;
+        let result = stages.pre_context(original);
+        let session = turn.session;
+        let id = turn.id;
+        let effective = turn
+            .workspace
+            .run(move |owner| {
+                let prepared = result.and_then(|text| {
+                    owner.update_turn(session, id, TurnUpdate::Prepare(&text))?;
+                    Ok(text)
+                });
+                if let Err(error) = &prepared {
+                    owner.update_turn(
+                        session,
+                        id,
+                        TurnUpdate::Fail {
+                            code: error.code.as_str(),
+                        },
+                    )?;
+                }
+                prepared
+            })
+            .await?;
+        Ok(PreparingTurn { turn, effective })
+    }
+}
+
+impl PreparingTurn {
+    pub fn id(&self) -> TurnId {
+        self.turn.id
+    }
+
+    pub fn agent(&self) -> &PreparedAgent {
+        &self.turn.agent
+    }
+
+    pub fn effective_input(&self) -> &str {
+        &self.effective
+    }
+}

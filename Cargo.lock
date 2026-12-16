@@ -16,6 +16,7 @@ dependencies = [
  "ethos-core",
  "ethos-domain",
  "model_provider",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

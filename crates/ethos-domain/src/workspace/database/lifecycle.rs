@@ -89,16 +89,8 @@ fn apply(
     use TurnUpdate::*;
     let event = |kind, payload: &str| insert_event(tx, session, Some(turn), kind, payload);
     let (next, cause) = match (state, update) {
-        ("queued", Prepare) => {
-            let original: String = tx
-                .query_row(
-                    "SELECT payload_json FROM session_events WHERE session_id = ?1 AND turn_id = ?2
-                 AND kind = 'user_input_original'",
-                    params![session, turn],
-                    |row| row.get(0),
-                )
-                .map_err(db_error)?;
-            event("user_input_effective", &original)?;
+        ("queued", Prepare(text)) => {
+            event("user_input_effective", &encode_json(&TextEvent { text })?)?;
             ("preparing", None)
         }
         ("preparing", StartStreaming { request_id }) => {

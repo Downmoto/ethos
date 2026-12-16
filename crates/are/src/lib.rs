@@ -17,6 +17,7 @@ use model_provider::provider::Provider;
 
 pub mod budget;
 pub mod limits;
+pub mod pipeline;
 
 /// Validated definition and instance configuration captured before admission.
 /// Deliberately omits Debug because it owns a credential snapshot.
