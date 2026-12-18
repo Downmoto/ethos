@@ -33,6 +33,7 @@ pub struct ApiHandle {
     finished: mpsc::Sender<bool>,
     credential: ActiveCredential,
     workspaces: WorkspaceHandle,
+    are: are::AreHandle,
 }
 
 impl ApiService {
@@ -40,6 +41,7 @@ impl ApiService {
         address: SocketAddr,
         credential: ActiveCredential,
         workspaces: WorkspaceHandle,
+        are: are::AreHandle,
     ) -> (Self, ApiHandle) {
         let listener = Arc::new(Mutex::new(None));
         let started = Arc::new(Notify::new());
@@ -60,6 +62,7 @@ impl ApiService {
                 finished: sender,
                 credential,
                 workspaces,
+                are,
             },
         )
     }
@@ -69,7 +72,7 @@ impl Service for ApiService {
     fn spec(&self) -> ServiceSpec {
         ServiceSpec {
             name: NAME,
-            dependencies: &[crate::workspace_service::NAME],
+            dependencies: &[crate::workspace_service::NAME, crate::are_service::NAME],
             critical: true,
         }
     }
@@ -139,7 +142,8 @@ impl ApiHandle {
         let shutdown = Arc::clone(&self.shutdown);
         let server = axum::serve(
             listener,
-            routes::router(health, self.workspaces.clone(), self.credential.clone()),
+            routes::router(health, self.workspaces.clone(), self.credential.clone())
+                .layer(axum::Extension(self.are.clone())),
         )
         .with_graceful_shutdown(async move { shutdown.notified().await });
         #[cfg(feature = "test-fixtures")]

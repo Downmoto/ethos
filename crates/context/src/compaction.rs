@@ -95,6 +95,7 @@ impl ContextRequest<'_> {
         excess: u64,
         input_limit: u64,
         output_limit: u64,
+        input_slack: u64,
     ) -> Result<SummaryJob<'a>, PlanError> {
         let mut history: HashMap<TurnId, Vec<_>> = HashMap::new();
         let parents: HashMap<_, _> = self
@@ -139,7 +140,8 @@ impl ContextRequest<'_> {
                         } else if !chunk.sources.is_empty() {
                             break;
                         }
-                        if size > input_limit {
+                        // Only a single indivisible unit can borrow from the default reserve.
+                        if size.saturating_sub(input_limit) > input_slack {
                             return Err(PlanError::ContextOverflow);
                         }
                     }
@@ -151,7 +153,9 @@ impl ContextRequest<'_> {
                         turn.id
                     };
                     // Retain the newest possible suffix even when a larger job fits.
-                    if chunk.input_tokens.saturating_sub(output_limit) >= excess {
+                    if chunk.input_tokens >= input_limit
+                        || chunk.input_tokens.saturating_sub(output_limit) >= excess
+                    {
                         break;
                     }
                 }
@@ -160,7 +164,13 @@ impl ContextRequest<'_> {
                 }
             }
             if chunk.input_tokens > 1 && output_limit > 0 {
-                chunk.output_limit = output_limit.min(chunk.input_tokens - 1);
+                let borrowed = chunk.input_tokens.saturating_sub(input_limit);
+                chunk.output_limit = output_limit
+                    .saturating_sub(borrowed)
+                    .min(chunk.input_tokens - 1);
+                if chunk.output_limit == 0 {
+                    return Err(PlanError::ContextOverflow);
+                }
                 if chunk.sources.len() == 1 && chunk.sources[0].kind() == Kind::Summary {
                     single_summary.get_or_insert(chunk);
                 } else {
@@ -176,7 +186,7 @@ impl ContextRequest<'_> {
     /// A failed or uncertain submission exits immediately without replay.
     pub async fn compact(
         &self,
-        estimator: &dyn TokenEstimate,
+        estimator: &(dyn TokenEstimate + Sync),
         input_limit: u64,
         output_limit: u64,
         mut generate: impl AsyncFnMut(&SummaryJob<'_>) -> Result<SummaryReply, PlanError>,
@@ -199,59 +209,84 @@ impl ContextRequest<'_> {
                 summaries: &summaries,
                 ..*self
             };
-            let (plan, excess) = request.evaluate(estimator)?;
-            if excess == 0 {
+            let next = request
+                .compact_once(estimator, input_limit, output_limit, 0, async |job| {
+                    if committed.len() >= MAX_SUMMARY_CALLS {
+                        return Err(PlanError::ContextOverflow);
+                    }
+                    generate(job).await
+                })
+                .await?;
+            let Some(summary) = next else {
                 return Ok(committed);
-            }
-            if committed.len() >= MAX_SUMMARY_CALLS {
-                return Err(PlanError::ContextOverflow);
-            }
-            let job = request.job(&plan, excess, input_limit, output_limit)?;
-            let reply = generate(&job).await?;
-            if reply.finish_reason != "stop"
-                || reply.text.trim().is_empty()
-                || reply.request_id.trim().is_empty()
-                || summaries.iter().any(|s| s.source.id == reply.request_id)
-            {
-                return Err(PlanError::SummaryFailed);
-            }
-            let after_tokens = estimator.estimate_message(&reply.text);
-            if after_tokens >= job.input_tokens {
-                return Err(PlanError::ContextOverflow);
-            }
-            if after_tokens == 0 || after_tokens > job.output_limit {
-                return Err(PlanError::SummaryFailed);
-            }
-            let summary = CommittedSummary {
-                id: reply.request_id,
-                usage: reply.usage,
-                events: job
-                    .sources
-                    .iter()
-                    .flat_map(|s| s.trace().events.iter().copied())
-                    .collect(),
-                draft: SummaryDraft {
-                    first: job.range.first,
-                    last: job.range.last,
-                    text: reply.text,
-                    prompt_revision: SUMMARY_PROMPT_REVISION.to_owned(),
-                    source_ids: job
-                        .sources
-                        .iter()
-                        .map(|s| s.trace().id.to_owned())
-                        .collect(),
-                    parents: job
-                        .sources
-                        .iter()
-                        .filter(|s| s.kind() == Kind::Summary)
-                        .map(|s| s.trace().id.to_owned())
-                        .collect(),
-                    before_tokens: job.input_tokens,
-                    after_tokens,
-                },
             };
             commit(&summary).await?;
             committed.push(summary);
         }
+    }
+
+    /// Select and validate one replacement when the caller rebuilds from durable
+    /// history after each commit. The caller enforces the per-turn attempt cap.
+    /// Input slack trades output reserve for an oversized unit, token for token.
+    pub async fn compact_once(
+        &self,
+        estimator: &(dyn TokenEstimate + Sync),
+        input_limit: u64,
+        output_limit: u64,
+        input_slack: u64,
+        generate: impl AsyncFnOnce(&SummaryJob<'_>) -> Result<SummaryReply, PlanError>,
+    ) -> Result<Option<CommittedSummary>, PlanError> {
+        let (plan, excess) = self.evaluate(estimator)?;
+        if excess == 0 {
+            return Ok(None);
+        }
+        let job = self.job(&plan, excess, input_limit, output_limit, input_slack)?;
+        let reply = generate(&job).await?;
+        if reply.finish_reason != "stop"
+            || reply.text.trim().is_empty()
+            || reply.request_id.trim().is_empty()
+            || self
+                .summaries
+                .iter()
+                .any(|s| s.source.id == reply.request_id)
+        {
+            return Err(PlanError::SummaryFailed);
+        }
+        let after_tokens = estimator.estimate_message(&reply.text);
+        if after_tokens >= job.input_tokens {
+            return Err(PlanError::ContextOverflow);
+        }
+        if after_tokens == 0 || after_tokens > job.output_limit {
+            return Err(PlanError::SummaryFailed);
+        }
+        let summary = CommittedSummary {
+            id: reply.request_id,
+            usage: reply.usage,
+            events: job
+                .sources
+                .iter()
+                .flat_map(|s| s.trace().events.iter().copied())
+                .collect(),
+            draft: SummaryDraft {
+                first: job.range.first,
+                last: job.range.last,
+                text: reply.text,
+                prompt_revision: SUMMARY_PROMPT_REVISION.to_owned(),
+                source_ids: job
+                    .sources
+                    .iter()
+                    .map(|s| s.trace().id.to_owned())
+                    .collect(),
+                parents: job
+                    .sources
+                    .iter()
+                    .filter(|s| s.kind() == Kind::Summary)
+                    .map(|s| s.trace().id.to_owned())
+                    .collect(),
+                before_tokens: job.input_tokens,
+                after_tokens,
+            },
+        };
+        Ok(Some(summary))
     }
 }

@@ -27,9 +27,15 @@ pub trait TokenEstimate {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ByteEstimate;
 
+impl ByteEstimate {
+    pub fn message_bytes(bytes: u64) -> u64 {
+        bytes.saturating_add(8)
+    }
+}
+
 impl TokenEstimate for ByteEstimate {
     fn estimate_message(&self, text: &str) -> u64 {
-        (text.len() as u64).saturating_add(8)
+        Self::message_bytes(text.len() as u64)
     }
 
     fn estimate_exchange(&self, exchange: &Exchange<'_>) -> u64 {

@@ -3,12 +3,12 @@
 use super::{WorkspaceDatabase, db_error, encode_json, insert_event};
 use crate::workspace::{
     session::SessionId,
-    turn::{FailureEvent, FinalMessage, StateEvent, TextEvent, TurnId, TurnUpdate},
+    turn::{
+        FailureEvent, FinalMessage, MAX_DELTA_BYTES, StateEvent, TextEvent, TurnId, TurnUpdate,
+    },
 };
 use ethos_core::{Error, ErrorCode};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
-
-const MAX_DELTA_BYTES: usize = 64 * 1024;
 
 fn invalid_transition() -> Error {
     Error::new(
@@ -40,6 +40,19 @@ impl WorkspaceDatabase {
             .optional()
             .map_err(db_error)?
             .ok_or_else(invalid_transition)?;
+        // A stale or competing preparation must never close another attempt.
+        let update = if let TurnUpdate::FailPreparation { code, request_id } = update {
+            let pending = tx.query_row(
+                "SELECT id FROM model_requests WHERE turn_id = ?1 AND state IN ('prepared','streaming')",
+                [&turn], |row| row.get::<_, String>(0),
+            ).optional().map_err(db_error)?;
+            if state != "preparing" || pending.as_deref() != request_id {
+                return Err(invalid_transition());
+            }
+            TurnUpdate::Fail { code }
+        } else {
+            update
+        };
         apply(&tx, &session, &turn, &state, update)?;
         tx.commit().map_err(db_error)
     }
@@ -89,16 +102,8 @@ fn apply(
     use TurnUpdate::*;
     let event = |kind, payload: &str| insert_event(tx, session, Some(turn), kind, payload);
     let (next, cause) = match (state, update) {
-        ("queued", Prepare) => {
-            let original: String = tx
-                .query_row(
-                    "SELECT payload_json FROM session_events WHERE session_id = ?1 AND turn_id = ?2
-                 AND kind = 'user_input_original'",
-                    params![session, turn],
-                    |row| row.get(0),
-                )
-                .map_err(db_error)?;
-            event("user_input_effective", &original)?;
+        ("queued", Prepare(text)) => {
+            event("user_input_effective", &encode_json(&TextEvent { text })?)?;
             ("preparing", None)
         }
         ("preparing", StartStreaming { request_id }) => {
@@ -113,8 +118,61 @@ fn apply(
             }
             ("streaming", None)
         }
-        ("streaming", Delta(text)) if !text.is_empty() && text.len() <= MAX_DELTA_BYTES => {
-            return event("assistant_delta", &encode_json(&TextEvent { text })?);
+        (
+            "streaming" | "preparing",
+            Output {
+                text,
+                reasoning,
+                observed_bytes,
+            },
+        ) if text.len() <= MAX_DELTA_BYTES && (state == "streaming" || reasoning) => {
+            let summary = state == "preparing";
+            let request: String = tx
+                .query_row(
+                    "UPDATE model_requests SET output_tokens_estimate = ?2
+                 WHERE turn_id=?1 AND purpose=?3 AND state=?4
+                   AND coalesce(output_tokens_estimate,0) <= ?2 RETURNING id",
+                    params![
+                        turn,
+                        observed_bytes,
+                        if summary { "summary" } else { "generation" },
+                        if summary { "prepared" } else { "streaming" }
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_error)?
+                .ok_or_else(invalid_transition)?;
+            // Middleware can suppress all visible text while the provider still did work.
+            if text.is_empty() {
+                return Ok(());
+            }
+            let kind = if reasoning {
+                "provider_reasoning"
+            } else {
+                "assistant_delta"
+            };
+            let payload = if summary {
+                encode_json(&serde_json::json!({"request_id": request, "text": text}))?
+            } else {
+                encode_json(&TextEvent { text })?
+            };
+            return event(kind, &payload);
+        }
+        ("preparing" | "streaming", RejectResponse { code, result }) if !code.trim().is_empty() => {
+            super::ledger::account(
+                tx,
+                session,
+                turn,
+                if state == "preparing" {
+                    crate::workspace::request::Purpose::Summary
+                } else {
+                    crate::workspace::request::Purpose::Generation
+                },
+                result,
+            )?;
+            event("failure", &encode_json(&FailureEvent { code })?)?;
+            ("failed", Some(code))
         }
         ("streaming", Complete(result)) => {
             super::ledger::complete(

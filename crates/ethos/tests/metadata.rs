@@ -810,13 +810,14 @@ fn prepared_requests_keep_their_resolved_budgets_across_daemon_reload() {
             panic!("expected a new turn");
         };
         workspace
-            .update_turn(session, turn, TurnUpdate::Prepare)
+            .update_turn(session, turn, TurnUpdate::Prepare(input))
             .unwrap();
         workspace
             .prepare_request(
                 session,
                 turn,
                 RequestSnapshot {
+                    assembly: None,
                     purpose: Purpose::Generation,
                     generation: &generation,
                     sources: &[],

@@ -72,11 +72,17 @@ pub struct Control {
     credential: ActiveCredential,
     credential_work: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     metadata: MetadataHandle,
+    config_updates: tokio::sync::watch::Sender<ResolvedConfig>,
 }
 
 impl Control {
     /// Creates the service without binding its socket.
-    pub fn new(path: PathBuf, credential: ActiveCredential, metadata: MetadataHandle) -> Self {
+    pub fn new(
+        path: PathBuf,
+        credential: ActiveCredential,
+        metadata: MetadataHandle,
+        config_updates: tokio::sync::watch::Sender<ResolvedConfig>,
+    ) -> Self {
         Self {
             path,
             listener: Arc::new(Mutex::new(None)),
@@ -84,6 +90,7 @@ impl Control {
             credential,
             credential_work: Arc::new(Mutex::new(None)),
             metadata,
+            config_updates,
         }
     }
 
@@ -389,6 +396,7 @@ async fn reload(
         ));
     }
     *active = candidate;
+    control.config_updates.send_replace(active.clone());
     health.increment_config_generation();
     let refreshed = control.metadata.refresh().await;
     if let Err(error) = refreshed {
@@ -484,7 +492,12 @@ mod tests {
             home.path.clone(),
             Instant::now() + Duration::from_secs(5),
         );
-        let control = Control::new(home.control_path(), ActiveCredential::new(None), metadata);
+        let control = Control::new(
+            home.control_path(),
+            ActiveCredential::new(None),
+            metadata,
+            tokio::sync::watch::channel(config::load_with_sources(&home.config_path()).unwrap()).0,
+        );
         let mut registry = Registry::new(vec![Box::new(control.clone())]).unwrap();
         registry
             .start_all(false, Instant::now() + Duration::from_secs(5))
@@ -565,7 +578,12 @@ mod tests {
             home.path.clone(),
             Instant::now() + Duration::from_secs(5),
         );
-        let mut control = Control::new(home.control_path(), ActiveCredential::new(None), metadata);
+        let mut control = Control::new(
+            home.control_path(),
+            ActiveCredential::new(None),
+            metadata,
+            tokio::sync::watch::channel(config::load_with_sources(&home.config_path()).unwrap()).0,
+        );
         let mut registry =
             Registry::new(vec![Box::new(control.clone()), Box::new(Uncertain)]).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);

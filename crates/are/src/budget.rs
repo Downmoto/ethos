@@ -131,6 +131,22 @@ impl<E: TokenEstimate> RequestBudget<E> {
         &self.estimator
     }
 
+    /// Extra room for one indivisible history unit. Keep space for at least
+    /// one non-empty summary message and respect any independent input cap.
+    pub fn summary_input_slack(&self) -> u64 {
+        if self.output_source == OutputSource::Agent {
+            return 0;
+        }
+        self.output_tokens
+            .saturating_sub(self.estimator.estimate_message("x"))
+            .min(
+                self.limits
+                    .input_ceiling_tokens
+                    .unwrap_or(u64::MAX)
+                    .saturating_sub(self.input_budget_tokens),
+            )
+    }
+
     /// Recheck the complete outbound messages after history selection or later
     /// transformations. The caller retains all source text when this fails.
     pub fn check_input<'a>(

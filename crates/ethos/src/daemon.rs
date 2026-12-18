@@ -2,6 +2,7 @@
 
 use crate::{
     api::ApiService,
+    are_service::AreService,
     control::{self, Control},
     metadata_service::MetadataService,
     workspace_service::WorkspaceService,
@@ -99,20 +100,38 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
         workspace_handle.clone(),
         health.clone(),
     );
+    let (config_updates, active_config) = tokio::sync::watch::channel(owner.config.clone());
+    let registry = workspace_handle.clone();
+    let are = are::AreHandle::new(
+        &owner.home,
+        active_config,
+        metadata_handle.client.clone(),
+        health.clone(),
+        move |id| registry.get(id),
+        are::pipeline::MiddlewareChain::default(),
+        are::TextPolicy,
+    );
     let mut control = Control::new(
         owner.home.control_path(),
         credential.clone(),
         metadata_handle.clone(),
+        config_updates,
     );
     let (api, api_handle) = ApiService::new(
         owner.config.config.api.listen,
         credential,
         workspace_handle.clone(),
+        are.clone(),
     );
     let services: Vec<Box<dyn Service>> = vec![
         Box::new(control.clone()),
         Box::new(metadata),
         Box::new(workspace),
+        Box::new(AreService::new(
+            workspace_handle.clone(),
+            startup_deadline,
+            are.clone(),
+        )),
         Box::new(api),
     ];
     #[cfg(feature = "test-fixtures")]
@@ -161,6 +180,7 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
             let request = tokio::select! {
                 _ = interrupt.recv() => Ok(None),
                 _ = terminate.recv() => Ok(None),
+                error = are.failure() => Err(error),
                 result = &mut serving => result.map(Some),
                 result = &mut api_task => {
                     api_failed = true;
@@ -173,7 +193,11 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
         StartupEvent::Failed(error) => (Err(error), None),
     };
     drop(serving);
-    metadata_handle.cancel();
+    // During normal shutdown the ARE may still need a fresh metadata snapshot.
+    // The metadata stop hook cancels refreshes after the ARE drains.
+    if startup_deadline.is_some() {
+        metadata_handle.cancel();
+    }
     let deadline = startup_deadline.unwrap_or_else(|| {
         Instant::now() + Duration::from_secs(u64::from(owner.config.config.shutdown.grace_seconds))
     });

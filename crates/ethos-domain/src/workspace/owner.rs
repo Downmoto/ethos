@@ -12,8 +12,10 @@ use super::{
     turn::{TurnAdmission, TurnId, TurnUpdate},
 };
 use ethos_core::{Error, ErrorCode, config::Provider, home::validate_private_path};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use tokio::sync::watch;
 
 const LOCK: &str = "workspace.lock";
 const MANIFEST: &str = "workspace.toml";
@@ -33,6 +35,7 @@ pub struct WorkspaceOwner {
     database: WorkspaceDatabase,
     path: PathBuf,
     _lock: File,
+    turn_changes: HashMap<TurnId, watch::Sender<()>>,
 }
 
 impl WorkspaceOwner {
@@ -99,6 +102,7 @@ impl WorkspaceOwner {
             database,
             path: published,
             _lock: lock,
+            turn_changes: HashMap::new(),
         })
     }
 
@@ -148,6 +152,7 @@ impl WorkspaceOwner {
             database,
             path,
             _lock: lock,
+            turn_changes: HashMap::new(),
         })
     }
 
@@ -288,6 +293,61 @@ impl WorkspaceOwner {
         self.database.get_session(self.manifest.id, id)
     }
 
+    /// Check replay and session availability before resolving a possibly changed agent or credential.
+    /// Admission repeats the check in its write transaction.
+    pub fn check_turn_admission(
+        &self,
+        session: SessionId,
+        key: &str,
+        text: &str,
+    ) -> Result<Option<TurnId>, Error> {
+        self.database.check_turn_admission(session, key, text)
+    }
+
+    pub fn turn(&self, session: SessionId, turn: TurnId) -> Result<super::turn::TurnStatus, Error> {
+        self.database.turn(session, turn)
+    }
+
+    /// Inspect terminal state without assembling the entire output.
+    pub fn turn_terminal(&self, session: SessionId, turn: TurnId) -> Result<bool, Error> {
+        self.database.turn_terminal(session, turn)
+    }
+
+    /// The page read and registration share the workspace lock. Finished turns
+    /// only need replay, even when their history spans multiple pages.
+    pub fn subscribe_turn(
+        &mut self,
+        session: SessionId,
+        turn: TurnId,
+        after: Option<u64>,
+    ) -> Result<(super::turn::EventPage, Option<watch::Receiver<()>>), Error> {
+        let page = self.turn_events(session, turn, after)?;
+        let changes = (!page.terminal).then(|| {
+            self.turn_changes
+                .entry(turn)
+                .or_insert_with(|| watch::channel(()).0)
+                .subscribe()
+        });
+        Ok((page, changes))
+    }
+
+    fn notify_turn(&mut self, turn: TurnId, terminal: bool) {
+        if let Some(changes) = self.turn_changes.get(&turn)
+            && (changes.send(()).is_err() || terminal)
+        {
+            self.turn_changes.remove(&turn);
+        }
+    }
+
+    pub fn turn_events(
+        &self,
+        session: SessionId,
+        turn: TurnId,
+        after: Option<u64>,
+    ) -> Result<super::turn::EventPage, Error> {
+        self.database.turn_events(session, turn, after)
+    }
+
     /// Claims the session and records the original input and prepared definition together.
     pub fn admit_turn(
         &mut self,
@@ -321,7 +381,18 @@ impl WorkspaceOwner {
         summary: &SummaryDraft,
     ) -> Result<(), Error> {
         self.database
-            .complete_summary(session, turn, result, summary)
+            .complete_summary(session, turn, result, summary)?;
+        self.notify_turn(turn, false);
+        Ok(())
+    }
+
+    /// Read the conversation while the workspace worker holds exclusive access.
+    pub fn turn_history(
+        &self,
+        session: SessionId,
+        turn: TurnId,
+    ) -> Result<Vec<super::turn::HistoryEvent>, Error> {
+        self.database.turn_history(session, turn)
     }
 
     /// Inspect complete summary lineage, including superseded records.
@@ -348,12 +419,31 @@ impl WorkspaceOwner {
         turn: TurnId,
         update: TurnUpdate<'_>,
     ) -> Result<(), Error> {
-        self.database.update_turn(session, turn, update)
+        use TurnUpdate::*;
+        let terminal = match update {
+            Prepare(_) | StartStreaming { .. } | Output { .. } => false,
+            Complete(_)
+            | FailPreparation { .. }
+            | RejectResponse { .. }
+            | Fail { .. }
+            | Cancel
+            | Interrupt => true,
+        };
+        let publishes = !matches!(update, Output { text: "", .. });
+        self.database.update_turn(session, turn, update)?;
+        if publishes {
+            self.notify_turn(turn, terminal);
+        }
+        Ok(())
     }
 
     /// Reconcile unfinished work before accepting submissions after a restart.
     pub fn recover_turns(&mut self) -> Result<(), Error> {
-        self.database.recover_turns()
+        self.database.recover_turns()?;
+        for (_, changes) in self.turn_changes.drain() {
+            changes.send_replace(());
+        }
+        Ok(())
     }
 
     /// Adds an internal history row and advances the session revision together.

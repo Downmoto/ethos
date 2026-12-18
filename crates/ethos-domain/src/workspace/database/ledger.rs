@@ -82,6 +82,18 @@ impl WorkspaceDatabase {
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![id, turn, encode_json(&snapshot.sources)?, body, encode_json(snapshot.budget)?],
         ).map_err(db_error)?;
+        if let Some(original) = snapshot.assembly {
+            if original.provider() != provider {
+                return Err(invalid());
+            }
+            if original.body() != snapshot.generation.body() {
+                let original = std::str::from_utf8(original.body()).map_err(|_| invalid())?;
+                tx.execute(
+                    "INSERT INTO context_assemblies (request_id, assembled_request_json) VALUES (?1, ?2)",
+                    params![id, original],
+                ).map_err(db_error)?;
+            }
+        }
         tx.commit().map_err(db_error)?;
         Ok(id)
     }
@@ -116,6 +128,19 @@ pub(super) fn complete(
     purpose: Purpose,
     result: RequestCompletion<'_>,
 ) -> Result<(), Error> {
+    account(tx, session, turn, purpose, result)?;
+    tx.execute("UPDATE model_requests SET state='completed', ended_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id=?1", [result.request_id]).map_err(db_error)?;
+    Ok(())
+}
+
+/// Record a terminal provider response independently of summary validation.
+pub(super) fn account(
+    tx: &Transaction<'_>,
+    session: &str,
+    turn: &str,
+    purpose: Purpose,
+    result: RequestCompletion<'_>,
+) -> Result<(), Error> {
     if result.finish_reason.trim().is_empty() {
         return Err(invalid());
     }
@@ -132,11 +157,7 @@ pub(super) fn complete(
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional().map_err(db_error)?.ok_or_else(invalid)?;
     let usage = result.usage;
-    if usage.is_some_and(|u| {
-        u.cached_input_tokens.is_some_and(|n| n > u.input_tokens)
-            || u.reasoning_output_tokens
-                .is_some_and(|n| n > u.output_tokens)
-    }) {
+    if usage.is_some_and(|u| !crate::workspace::request::valid_usage(u)) {
         return Err(invalid());
     }
     let prices = prices
@@ -152,8 +173,7 @@ pub(super) fn complete(
         usage,
     );
     tx.execute(
-        "UPDATE model_requests SET state = 'completed', finish_reason = ?2,
-            ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+        "UPDATE model_requests SET finish_reason = ?2,
             input_tokens = ?3, output_tokens = ?4, cached_input_tokens = ?5, reasoning_output_tokens = ?6,
             output_tokens_estimate = ?7, estimated_cost_usd = ?8, cost_basis = ?9 WHERE id = ?1",
         params![result.request_id, result.finish_reason, usage.map(|u| u.input_tokens),

@@ -146,6 +146,7 @@ fn explicit_settings_are_validated_without_clipping_or_guessing_unknown_support(
     let budget = budget::resolve(&selected, &options, ["hello"]).unwrap();
     assert_eq!(budget.output_tokens, 512);
     assert_eq!(budget.output_source, OutputSource::Agent);
+    assert_eq!(budget.summary_input_slack(), 0);
     for options in [
         AgentOptions {
             max_output_tokens: Some(2049),
@@ -251,4 +252,13 @@ fn budget_reuses_the_injected_estimator_for_the_final_check() {
     assert_eq!(stored["estimator_name"], "words");
     assert_eq!(stored["estimator_version"], 7);
     assert!(stored.get("estimator").is_none());
+}
+
+#[test]
+fn summary_reserve_can_only_use_remaining_input_headroom() {
+    for (ceiling, slack) in [(800, 32), (512, 0)] {
+        let selected = limits(Some(ceiling), Some(2048), None, None);
+        let budget = budget::resolve(&selected, &Default::default(), ["hello"]).unwrap();
+        assert_eq!(budget.summary_input_slack(), slack);
+    }
 }

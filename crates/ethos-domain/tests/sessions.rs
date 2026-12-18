@@ -403,6 +403,7 @@ fn prepare_request(owner: &mut WorkspaceOwner, session: SessionId, turn: TurnId)
             session,
             turn,
             RequestSnapshot {
+                assembly: None,
                 generation: &generation(&Provider::OpenAi(Default::default())),
                 purpose: Purpose::Generation,
                 metadata: &Default::default(),
@@ -414,10 +415,18 @@ fn prepare_request(owner: &mut WorkspaceOwner, session: SessionId, turn: TurnId)
         .unwrap()
 }
 
+fn delta(text: &str, observed_bytes: u64) -> TurnUpdate<'_> {
+    TurnUpdate::Output {
+        text,
+        reasoning: false,
+        observed_bytes,
+    }
+}
+
 fn stream(owner: &mut WorkspaceOwner) -> (SessionId, TurnId, String) {
     let (session, turn) = admit(owner);
     owner
-        .update_turn(session, turn, TurnUpdate::Prepare)
+        .update_turn(session, turn, TurnUpdate::Prepare("hello"))
         .unwrap();
     let id = prepare_request(owner, session, turn);
     owner
@@ -427,16 +436,14 @@ fn stream(owner: &mut WorkspaceOwner) -> (SessionId, TurnId, String) {
             TurnUpdate::StartStreaming { request_id: &id },
         )
         .unwrap();
-    owner
-        .update_turn(session, turn, TurnUpdate::Delta("first"))
-        .unwrap();
+    owner.update_turn(session, turn, delta("first", 5)).unwrap();
     (session, turn, id)
 }
 
 fn record(db: &rusqlite::Connection, turn: TurnId) -> serde_json::Value {
     let json: String = db.query_row(
         "SELECT json_object('turn', t.state, 'cause', t.terminal_cause, 'active', s.active_turn_id,
-            'request', r.state, 'revision', s.revision, 'events',
+            'request', r.state, 'estimate', r.output_tokens_estimate, 'actual', r.output_tokens, 'revision', s.revision, 'events',
             (SELECT json_group_array(json_object('kind', kind, 'body', json(payload_json)) ORDER BY sequence)
              FROM session_events WHERE turn_id = t.id))
          FROM turns t JOIN sessions s ON s.id = t.session_id
@@ -471,13 +478,13 @@ fn completion_commits_ordered_output_usage_and_terminal_event_together() {
             output_tokens_estimate: Some(6),
         })
     };
-    owner.update_turn(session, turn, Delta(" 🦀")).unwrap();
+    owner.update_turn(session, turn, delta(" 🦀", 10)).unwrap();
     let before = record(&db, turn);
     assert_eq!(before["events"][1]["body"]["text"], "hello");
     assert_eq!(before["events"][1]["kind"], "user_input_effective");
     assert!(
         owner
-            .update_turn(session, turn, Delta(&"x".repeat(65537)))
+            .update_turn(session, turn, delta(&"x".repeat(65537), 65547))
             .is_err()
     );
     assert!(
@@ -535,7 +542,7 @@ fn invalid_transitions_and_stopped_streams_never_publish_a_final_message() {
     )
     .unwrap();
     let (session, turn) = admit(&mut owner);
-    assert!(owner.update_turn(session, turn, Delta("early")).is_err());
+    assert!(owner.update_turn(session, turn, delta("early", 5)).is_err());
     assert!(
         owner
             .update_turn(
@@ -547,8 +554,8 @@ fn invalid_transitions_and_stopped_streams_never_publish_a_final_message() {
             )
             .is_err()
     );
-    owner.update_turn(session, turn, Prepare).unwrap();
-    assert!(owner.update_turn(session, turn, Prepare).is_err());
+    owner.update_turn(session, turn, Prepare("hello")).unwrap();
+    assert!(owner.update_turn(session, turn, Prepare("hello")).is_err());
     assert!(
         owner
             .update_turn(
@@ -575,11 +582,13 @@ fn invalid_transitions_and_stopped_streams_never_publish_a_final_message() {
         let (other, active, _) = stream(&mut owner);
         assert!(owner.update_turn(session, active, Cancel).is_err());
         owner.update_turn(other, active, update).unwrap();
-        assert!(owner.update_turn(other, active, Delta("late")).is_err());
+        assert!(owner.update_turn(other, active, delta("late", 9)).is_err());
         let result = record(&db, active);
         assert_eq!(result["turn"], expected);
         assert_eq!(result["cause"], cause);
         assert_eq!(result["request"], request);
+        assert_eq!(result["estimate"], 5);
+        assert!(result["actual"].is_null());
         assert!(result["active"].is_null());
         let events = result["events"].as_array().unwrap();
         assert_eq!(events[4]["body"]["text"], "first");
@@ -608,7 +617,7 @@ fn restart_reconciles_each_active_state_once_and_preserves_partial_output() {
     let (session, queued) = admit(&mut owner);
     let (other, preparing) = admit(&mut owner);
     owner
-        .update_turn(other, preparing, TurnUpdate::Prepare)
+        .update_turn(other, preparing, TurnUpdate::Prepare("hello"))
         .unwrap();
     prepare_request(&mut owner, other, preparing);
     let (_, streaming, _) = stream(&mut owner);
@@ -632,6 +641,8 @@ fn restart_reconciles_each_active_state_once_and_preserves_partial_output() {
         owner.recover_turns().unwrap();
         assert_eq!(record(&db, turn), result);
     }
+    assert_eq!(record(&db, streaming)["estimate"], 5);
+    assert!(record(&db, streaming)["actual"].is_null());
     assert_eq!(record(&db, streaming)["events"][4]["body"]["text"], "first");
     let agent = owner
         .agent(owner.session(session).unwrap().agent_id)
@@ -682,6 +693,7 @@ fn finished_turn(
             session,
             turn,
             RequestSnapshot {
+                assembly: None,
                 purpose: Purpose::Generation,
                 generation: &generation(provider),
                 sources: &[],
@@ -701,7 +713,7 @@ fn finished_turn(
         )
         .unwrap();
     owner
-        .update_turn(session, turn, TurnUpdate::Delta("a complete answer"))
+        .update_turn(session, turn, delta("a complete answer", 17))
         .unwrap();
     owner
         .update_turn(session, turn, TurnUpdate::Complete(completion(&request)))
@@ -716,7 +728,7 @@ fn finished_turn(
         unreachable!()
     };
     owner
-        .update_turn(session, next, TurnUpdate::Prepare)
+        .update_turn(session, next, TurnUpdate::Prepare("next"))
         .unwrap();
     next
 }
@@ -754,7 +766,7 @@ fn ledger_commits_exact_snapshots_and_prices_each_attempt_from_its_own_revision(
     .unwrap();
     let (session, turn) = admit(&mut owner);
     owner
-        .update_turn(session, turn, TurnUpdate::Prepare)
+        .update_turn(session, turn, TurnUpdate::Prepare("hello"))
         .unwrap();
     let previous = turn;
     let turn = finished_turn(
@@ -771,6 +783,7 @@ fn ledger_commits_exact_snapshots_and_prices_each_attempt_from_its_own_revision(
             session,
             turn,
             RequestSnapshot {
+                assembly: None,
                 generation: &generation,
                 purpose,
                 metadata,
@@ -897,7 +910,7 @@ fn local_ollama_keeps_unpriced_usage_and_rejects_another_connection() {
         unreachable!()
     };
     owner
-        .update_turn(session, turn, TurnUpdate::Prepare)
+        .update_turn(session, turn, TurnUpdate::Prepare("hello"))
         .unwrap();
     let previous = turn;
     let turn = finished_turn(&mut owner, session, previous, &provider);
@@ -906,6 +919,7 @@ fn local_ollama_keeps_unpriced_usage_and_rejects_another_connection() {
             session,
             turn,
             RequestSnapshot {
+                assembly: None,
                 purpose: Purpose::Summary,
                 generation: &generation(provider),
                 sources: &[],
@@ -958,7 +972,7 @@ fn summary_replacement_is_atomic_and_keeps_history_and_lineage_after_restart() {
     let provider = Provider::OpenAi(Default::default());
     let (session, first) = admit(&mut owner);
     owner
-        .update_turn(session, first, TurnUpdate::Prepare)
+        .update_turn(session, first, TurnUpdate::Prepare("hello"))
         .unwrap();
     let second = finished_turn(&mut owner, session, first, &provider);
     let active = finished_turn(&mut owner, session, second, &provider);
@@ -969,6 +983,7 @@ fn summary_replacement_is_atomic_and_keeps_history_and_lineage_after_restart() {
                 session,
                 active,
                 RequestSnapshot {
+                    assembly: None,
                     purpose: Purpose::Summary,
                     generation: &generation(&provider),
                     metadata: &Default::default(),
@@ -1078,13 +1093,14 @@ fn summary_attempt_limit_includes_failed_attempts() {
     let mut owner = WorkspaceOwner::create(&root, "Quota").unwrap();
     let (session, turn) = admit(&mut owner);
     owner
-        .update_turn(session, turn, TurnUpdate::Prepare)
+        .update_turn(session, turn, TurnUpdate::Prepare("hello"))
         .unwrap();
     for i in 0..=8 {
         let request = owner.prepare_request(
             session,
             turn,
             RequestSnapshot {
+                assembly: None,
                 purpose: Purpose::Summary,
                 generation: &generation(&Provider::OpenAi(Default::default())),
                 metadata: &Default::default(),
@@ -1123,5 +1139,108 @@ fn opening_a_slice_four_workspace_adds_summary_storage_and_preserves_events() {
     let db = rusqlite::Connection::open(&path).unwrap();
     assert_eq!(record(&db, turn), before);
     drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn only_followers_of_the_committed_turn_wake_and_terminal_replay_needs_no_watch() {
+    let root = root();
+    let mut owner = WorkspaceOwner::create(&root, "Followers").unwrap();
+    let (a, first) = admit(&mut owner);
+    let (b, second) = admit(&mut owner);
+    assert!(owner.subscribe_turn(b, first, None).is_err());
+    let follow = |owner: &mut WorkspaceOwner, session, turn| {
+        owner
+            .subscribe_turn(session, turn, None)
+            .unwrap()
+            .1
+            .unwrap()
+    };
+    let mut first_watch = follow(&mut owner, a, first);
+    let mut peer = follow(&mut owner, a, first);
+    let mut other = follow(&mut owner, b, second);
+    assert!(owner.update_turn(a, first, delta("early", 5)).is_err());
+    assert!(!first_watch.has_changed().unwrap());
+    owner
+        .update_turn(a, first, TurnUpdate::Prepare("hello"))
+        .unwrap();
+    assert!(first_watch.has_changed().unwrap());
+    assert!(peer.has_changed().unwrap());
+    first_watch.borrow_and_update();
+    peer.borrow_and_update();
+    assert!(!other.has_changed().unwrap());
+    owner.update_turn(a, first, TurnUpdate::Cancel).unwrap();
+    first_watch.changed().await.unwrap();
+    peer.changed().await.unwrap();
+    assert!(first_watch.changed().await.is_err());
+    assert!(!other.has_changed().unwrap());
+    let (page, watch) = owner.subscribe_turn(a, first, None).unwrap();
+    assert!(page.terminal && watch.is_none());
+    owner.recover_turns().unwrap();
+    other.changed().await.unwrap();
+    assert!(other.changed().await.is_err());
+    owner.close().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn history_reads_only_unsummarised_text_and_preserves_decoded_lengths_after_reopen() {
+    use ethos_domain::workspace::turn::{HistoryContent, HistoryKind};
+    let root = root();
+    let mut owner = WorkspaceOwner::create(&root, "History").unwrap();
+    let id = owner.manifest().id;
+    let (session, first) = admit(&mut owner);
+    let input = "🦫\n\"".repeat(1024);
+    owner
+        .update_turn(session, first, TurnUpdate::Prepare(&input))
+        .unwrap();
+    let provider = Provider::OpenAi(Default::default());
+    let active = finished_turn(&mut owner, session, first, &provider);
+    let before = owner.turn_history(session, active).unwrap();
+    assert!(matches!(&before[1].content,HistoryContent::Effective(s) if s==&input));
+    assert!(matches!(&before[3].content,HistoryContent::Final(s) if s=="a complete answer"));
+    let request = owner
+        .prepare_request(
+            session,
+            active,
+            RequestSnapshot {
+                assembly: None,
+                generation: &generation(&provider),
+                purpose: Purpose::Summary,
+                metadata: &Default::default(),
+                input_tokens_estimate: 8000,
+                sources: &[],
+                budget: &json!({}),
+            },
+        )
+        .unwrap();
+    owner
+        .complete_summary(session, active, completion(&request), &draft(first))
+        .unwrap();
+    owner.close().unwrap();
+    // Simulate a version 2 workspace created before the projection index.
+    let db =
+        rusqlite::Connection::open(root.join(id.to_string()).join("workspace.sqlite")).unwrap();
+    db.execute_batch("DROP INDEX session_history").unwrap();
+    drop(db);
+    let owner = WorkspaceOwner::open(&root, id).unwrap();
+    let after = owner.turn_history(session, active).unwrap();
+    assert_eq!(before.len(), after.len());
+    let expected = [
+        (HistoryKind::Original, 5),
+        (HistoryKind::Effective, input.len() as u64),
+        (HistoryKind::Delta, 17),
+        (HistoryKind::Final, 17),
+        (HistoryKind::Original, 4),
+    ];
+    for (event, (kind, n)) in after.iter().zip(expected) {
+        assert!(matches!(event.content,HistoryContent::Omitted(k, bytes) if k==kind && bytes==n));
+    }
+    assert!(matches!(&after[5].content, HistoryContent::Effective(s) if s=="next"));
+    assert_eq!(
+        owner.turn_events(session, first, None).unwrap().events[1].payload["text"],
+        input
+    );
+    owner.close().unwrap();
     fs::remove_dir_all(root).unwrap();
 }

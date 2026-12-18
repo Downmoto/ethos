@@ -1,6 +1,7 @@
 //! Host CLI dispatch and presentation of live or stopped instance state.
 
 mod api;
+mod are_service;
 mod cli;
 mod control;
 mod daemon;
@@ -37,6 +38,7 @@ async fn main() -> std::process::ExitCode {
                 ErrorCode::InstanceBusy
                 | ErrorCode::SessionBusy
                 | ErrorCode::Unavailable
+                | ErrorCode::SummaryFailed
                 | ErrorCode::ProviderCredentialMissing
                 | ErrorCode::WorkspaceOverloaded => 3,
                 ErrorCode::CriticalFailure

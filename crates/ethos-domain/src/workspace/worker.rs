@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, Condvar, Mutex},
     time::Instant,
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 const MAX_ACCEPTED_OPERATIONS: usize = 16;
 
@@ -16,21 +17,29 @@ struct WorkState {
 
 /// One workspace's owner, bounded work, and shutdown tracking.
 pub struct WorkspaceCell {
+    id: super::WorkspaceId,
     owner: Mutex<Option<WorkspaceOwner>>,
     state: Mutex<WorkState>,
     drained: Condvar,
+    capacity: Arc<Semaphore>,
 }
 
 impl WorkspaceCell {
     pub(super) fn new(owner: WorkspaceOwner) -> Self {
         Self {
+            id: owner.manifest().id,
             owner: Mutex::new(Some(owner)),
             state: Mutex::new(WorkState {
                 accepting: true,
                 pending: 0,
             }),
             drained: Condvar::new(),
+            capacity: Arc::new(Semaphore::new(MAX_ACCEPTED_OPERATIONS)),
         }
+    }
+
+    pub fn id(&self) -> super::WorkspaceId {
+        self.id
     }
 
     /// Acquires queue capacity before spawning; accepted work survives caller cancellation.
@@ -39,22 +48,56 @@ impl WorkspaceCell {
         T: Send + 'static,
         F: FnOnce(&mut WorkspaceOwner) -> Result<T, Error> + Send + 'static,
     {
-        let accepted = {
-            let mut state = self.state.lock().map_err(|_| poisoned())?;
-            if state.pending == MAX_ACCEPTED_OPERATIONS {
-                return Err(Error::new(
+        let permit = self
+            .capacity
+            .clone()
+            .try_acquire_owned()
+            .map_err(|error| match error {
+                TryAcquireError::NoPermits => Error::new(
                     ErrorCode::WorkspaceOverloaded,
                     "workspace operation queue is full",
-                ));
-            }
+                ),
+                TryAcquireError::Closed => closing(),
+            })?;
+        self.dispatch(permit, operation).await
+    }
+
+    /// Already admitted turns wait in FIFO order. Their runtime owns cancellation
+    /// and the shutdown deadline. No blocking task is spawned while waiting.
+    pub async fn run_admitted<T, F>(self: &Arc<Self>, operation: F) -> Result<T, Error>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut WorkspaceOwner) -> Result<T, Error> + Send + 'static,
+    {
+        let permit = self
+            .capacity
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| closing())?;
+        self.dispatch(permit, operation).await
+    }
+
+    async fn dispatch<T, F>(
+        self: &Arc<Self>,
+        permit: OwnedSemaphorePermit,
+        operation: F,
+    ) -> Result<T, Error>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut WorkspaceOwner) -> Result<T, Error> + Send + 'static,
+    {
+        let accepted = {
+            let mut state = self.state.lock().map_err(|_| poisoned())?;
             if !state.accepting {
-                return Err(Error::new(ErrorCode::Unavailable, "workspace is closing"));
+                return Err(closing());
             }
             state.pending += 1;
             Accepted(Arc::clone(self))
         };
         tokio::task::spawn_blocking(move || {
             // Move the full guard into the task so dropping queued work also releases capacity.
+            let _permit = permit;
             let accepted = accepted;
             accepted.0.with_owner(operation)
         })
@@ -87,6 +130,7 @@ impl WorkspaceCell {
 
     pub(super) fn close_admission(&self) {
         self.state.lock().unwrap().accepting = false;
+        self.capacity.close();
     }
 
     pub(super) fn drain(&self, deadline: Instant) -> Result<(), Error> {
@@ -134,6 +178,10 @@ impl Drop for Accepted {
             self.0.drained.notify_all();
         }
     }
+}
+
+fn closing() -> Error {
+    Error::new(ErrorCode::Unavailable, "workspace is closing")
 }
 
 fn poisoned() -> Error {

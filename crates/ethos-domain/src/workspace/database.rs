@@ -16,11 +16,17 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+mod history;
 mod ledger;
 mod lifecycle;
 mod summaries;
+mod turns;
 
-const SUMMARY_SCHEMA: &str = include_str!("database/summaries.sql");
+const CONTEXT_SCHEMA: &str = concat!(
+    include_str!("database/summaries.sql"),
+    include_str!("database/assemblies.sql"),
+    include_str!("database/history.sql"),
+);
 
 const SCHEMA_VERSION: i64 = 2;
 const SESSION_PAGE_SIZE: usize = 100;
@@ -48,7 +54,7 @@ impl WorkspaceDatabase {
         let tx = connection.transaction().map_err(db_error)?;
         tx.execute_batch(include_str!("schema.sql"))
             .map_err(db_error)?;
-        tx.execute_batch(SUMMARY_SCHEMA).map_err(db_error)?;
+        tx.execute_batch(CONTEXT_SCHEMA).map_err(db_error)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(db_error)?;
         tx.execute(
@@ -150,9 +156,12 @@ impl WorkspaceDatabase {
                 "workspace.sqlite has broken record references",
             ));
         }
-        // Slice 4 workspaces already use schema v2. Add the summary table
+        // Earlier workspaces already use schema v2. Add the context tables
         // only after verifying identity, schema and integrity.
-        connection.execute_batch(SUMMARY_SCHEMA).map_err(db_error)?;
+        connection.execute_batch(CONTEXT_SCHEMA).map_err(db_error)?;
+        connection
+            .prepare("SELECT request_id, assembled_request_json FROM context_assemblies LIMIT 0")
+            .map_err(db_error)?;
         connection.prepare("SELECT request_id,session_id,first_turn,last_turn,first_sequence,last_sequence,
             text,prompt_revision,source_ids_json,parent_ids_json,before_tokens,after_tokens,superseded_by
             FROM context_summaries LIMIT 0").map_err(db_error)?;
@@ -251,27 +260,27 @@ impl WorkspaceDatabase {
         Ok(SessionPage { items, next_cursor })
     }
 
-    pub(super) fn admit_turn(
-        &mut self,
-        session: &Session,
+    pub(super) fn check_turn_admission(
+        &self,
+        session: SessionId,
+        key: &str,
+        text: &str,
+    ) -> Result<Option<TurnId>, Error> {
+        Self::check_admission(
+            &self.connection,
+            &session.to_string(),
+            key,
+            &encode_json(&TextEvent { text })?,
+        )
+    }
+
+    fn check_admission(
+        connection: &Connection,
+        session_id: &str,
         idempotency_key: &str,
         input: &str,
-        agent: &AgentDefinition,
-        provider: &Provider,
-    ) -> Result<TurnAdmission, Error> {
-        if idempotency_key.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::InvalidRequest,
-                "idempotency key must not be empty",
-            ));
-        }
-        let input = encode_json(&TextEvent { text: input })?;
-        let session_id = session.id.to_string();
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
-        let existing = tx
+    ) -> Result<Option<TurnId>, Error> {
+        let existing = connection
             .query_row(
                 "SELECT t.id, e.payload_json FROM turns t
              LEFT JOIN session_events e ON e.session_id = t.session_id AND e.turn_id = t.id
@@ -298,20 +307,48 @@ impl WorkspaceDatabase {
             let id = id
                 .parse()
                 .map_err(|_| Error::new(ErrorCode::InvalidConfig, "invalid stored turn ID"))?;
-            return Ok(TurnAdmission::Replay(id));
+            return Ok(Some(id));
         }
-        let active: Option<String> = tx
+        let active: Option<String> = connection
             .query_row(
                 "SELECT active_turn_id FROM sessions WHERE id = ?1",
-                [&session_id],
+                [session_id],
                 |row| row.get(0),
             )
-            .map_err(db_error)?;
+            .optional()
+            .map_err(db_error)?
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "session not found"))?;
         if active.is_some() {
             return Err(Error::new(
                 ErrorCode::SessionBusy,
                 "session already has an active turn",
             ));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn admit_turn(
+        &mut self,
+        session: &Session,
+        idempotency_key: &str,
+        input: &str,
+        agent: &AgentDefinition,
+        provider: &Provider,
+    ) -> Result<TurnAdmission, Error> {
+        if idempotency_key.trim().is_empty() {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "idempotency key must not be empty",
+            ));
+        }
+        let input = encode_json(&TextEvent { text: input })?;
+        let session_id = session.id.to_string();
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        if let Some(id) = Self::check_admission(&tx, &session_id, idempotency_key, &input)? {
+            return Ok(TurnAdmission::Replay(id));
         }
         if agent.workspace_id != session.workspace_id || agent.id != session.agent_id {
             return Err(Error::new(

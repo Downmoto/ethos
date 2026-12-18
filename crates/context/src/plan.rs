@@ -10,6 +10,8 @@ use std::collections::{HashMap, HashSet};
 pub enum Decision {
     Included,
     OriginalInput,
+    RejectedOverflow,
+    CancelledInput,
     PartialOutput,
     Duplicate,
     HistoricalInstruction,
@@ -112,7 +114,7 @@ impl<'a, T> Record<'a, T> {
         decision: Decision,
     ) -> ContextSource<'a> {
         let authority = match kind {
-            Kind::System | Kind::Security => Authority::System,
+            Kind::System | Kind::Security | Kind::SummaryTask => Authority::System,
             Kind::Agent | Kind::Capability => Authority::Agent,
             Kind::Effective | Kind::Original => Authority::User,
             Kind::Final | Kind::Delta => Authority::Assistant,
@@ -194,6 +196,67 @@ impl<'a> ContextSource<'a> {
 }
 
 impl<'a> ContextRequest<'a> {
+    fn instruction(&self, kind: Kind, i: Instruction<'a>) -> ContextSource<'a> {
+        Record {
+            scope: self.scope,
+            id: i.id,
+            revision: i.revision,
+            events: &[],
+            value: i.text,
+        }
+        .item(
+            kind,
+            Some(self.turn),
+            Retention::Required,
+            Content::Text(i.text),
+            Decision::Included,
+        )
+    }
+
+    fn instructions(&self) -> Vec<ContextSource<'a>> {
+        let agent = self.agent.instructions.map(|text| Instruction {
+            id: self.agent.id,
+            revision: self.agent.revision,
+            text,
+        });
+        [
+            (Kind::System, self.system),
+            (Kind::Security, Some(self.security)),
+            (Kind::Agent, agent),
+        ]
+        .into_iter()
+        .filter_map(|(kind, i)| i.map(|i| self.instruction(kind, i)))
+        .collect()
+    }
+
+    /// The summary prompt and trailing task surround the selected history.
+    pub fn summary_instructions(
+        &self,
+        estimator: &dyn TokenEstimate,
+        task: &'a str,
+    ) -> (Vec<ContextSource<'a>>, ContextSource<'a>) {
+        let mut prefix = self.instructions();
+        let instruction = |id, text| Instruction {
+            id,
+            text,
+            revision: crate::SUMMARY_PROMPT_REVISION,
+        };
+        prefix.push(self.instruction(
+            Kind::System,
+            instruction("summary-prompt", crate::SUMMARY_PROMPT),
+        ));
+        let mut suffix = self.instruction(Kind::SummaryTask, instruction("summary-task", task));
+        for source in prefix.iter_mut().chain([&mut suffix]) {
+            let Content::Text(text) = source.content else {
+                unreachable!()
+            };
+            let tokens = estimator.estimate_message(text);
+            source.trace.tokens = tokens;
+            source.trace.selected_tokens = tokens;
+        }
+        (prefix, suffix)
+    }
+
     /// Build from a fresh read-only snapshot. A budget shortfall never yields a partial plan.
     pub fn build(&self, estimator: &dyn TokenEstimate) -> Result<ContextPlan<'a>, PlanError> {
         let (plan, excess) = self.evaluate(estimator)?;
@@ -210,34 +273,7 @@ impl<'a> ContextRequest<'a> {
         &self,
         estimator: &dyn TokenEstimate,
     ) -> Result<(ContextPlan<'a>, u64), PlanError> {
-        let mut items = Vec::new();
-        let agent = self.agent.instructions.map(|text| Instruction {
-            id: self.agent.id,
-            revision: self.agent.revision,
-            text,
-        });
-        for (kind, instruction) in [
-            (Kind::System, self.system),
-            (Kind::Security, Some(self.security)),
-            (Kind::Agent, agent),
-        ] {
-            if let Some(i) = instruction {
-                let record = Record {
-                    scope: self.scope,
-                    id: i.id,
-                    revision: i.revision,
-                    events: &[],
-                    value: i.text,
-                };
-                items.push(record.item(
-                    kind,
-                    Some(self.turn),
-                    Retention::Required,
-                    Content::Text(i.text),
-                    Decision::Included,
-                ));
-            }
-        }
+        let mut items = self.instructions();
         for (kind, candidates) in [
             (Kind::Capability, self.capabilities),
             (Kind::Project, self.project),
@@ -398,6 +434,29 @@ impl<'a> Turn<'a> {
             use Event::*;
             use Retention::*;
             let (kind, retention, content, mut reason) = match record.value {
+                Omitted(kind, tokens) => {
+                    let (kind, retention, decision) = match kind {
+                        HistoryKind::Original => (Kind::Original, Audit, OriginalInput),
+                        HistoryKind::Delta => (Kind::Delta, Audit, PartialOutput),
+                        HistoryKind::Reasoning => (Kind::Reasoning, Audit, Decision::Reasoning),
+                        HistoryKind::Effective if self.state == State::Cancelled => {
+                            (Kind::Effective, Audit, CancelledInput)
+                        }
+                        HistoryKind::Effective if self.state == State::Overflow => {
+                            (Kind::Effective, History, RejectedOverflow)
+                        }
+                        HistoryKind::Effective if summarised => {
+                            input = true;
+                            (Kind::Effective, History, Summarised)
+                        }
+                        HistoryKind::Final if summarised => {
+                            output = true;
+                            (Kind::Final, History, Summarised)
+                        }
+                        _ => return Err(PlanError::InvalidHistory),
+                    };
+                    (kind, retention, Content::Estimate(tokens), decision)
+                }
                 Original(s) => (Kind::Original, Audit, Content::Text(s), OriginalInput),
                 Delta(s) => (Kind::Delta, Audit, Content::Text(s), PartialOutput),
                 Event::Reasoning(s) => (
@@ -412,11 +471,16 @@ impl<'a> Turn<'a> {
                     Content::Text(s),
                     HistoricalInstruction,
                 ),
+                Effective(s) if self.state == State::Cancelled => {
+                    (Kind::Effective, Audit, Content::Text(s), CancelledInput)
+                }
                 Effective(s) => (
                     Kind::Effective,
                     if active { Required } else { History },
                     Content::Text(s),
-                    if std::mem::replace(&mut input, true) {
+                    if self.state == State::Overflow {
+                        RejectedOverflow
+                    } else if std::mem::replace(&mut input, true) {
                         Duplicate
                     } else {
                         Included
@@ -497,6 +561,7 @@ fn fit<'a>(
     for selection in &mut items {
         let trace = &mut selection.trace;
         trace.tokens = match selection.content {
+            Content::Estimate(tokens) => tokens,
             Content::Text(text) => estimator.estimate_message(text),
             Content::Exchange(exchange) => estimator.estimate_exchange(&exchange),
             Content::Receipt(receipt) => estimator.estimate_receipt(&receipt),

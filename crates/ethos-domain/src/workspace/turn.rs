@@ -35,8 +35,8 @@ impl fmt::Display for TurnId {
 
 /// Only a newly admitted turn starts execution.
 #[derive(Debug, PartialEq, Eq)]
-pub enum TurnAdmission {
-    Created(TurnId),
+pub enum TurnAdmission<T = TurnId> {
+    Created(T),
     Replay(TurnId),
 }
 
@@ -45,18 +45,35 @@ pub(super) struct TextEvent<'a> {
     pub text: &'a str,
 }
 
+/// Maximum UTF-8 bytes in one persisted text or reasoning batch.
+pub const MAX_DELTA_BYTES: usize = 64 * 1024;
+
 /// A single durable operation on the session's active turn.
 #[derive(Debug)]
 pub enum TurnUpdate<'a> {
-    /// Record the effective input, identical to the original in 0.3.0.
-    Prepare,
+    /// Record the effective input after the pre-context stage.
+    Prepare(&'a str),
     StartStreaming {
         request_id: &'a str,
     },
-    /// One coalesced batch of assistant text.
-    Delta(&'a str),
+    /// Cumulative provider bytes before middleware, including reasoning.
+    Output {
+        text: &'a str,
+        reasoning: bool,
+        observed_bytes: u64,
+    },
     /// Submit only after the adapter reports Done. Flush all text batches first.
     Complete(super::request::RequestCompletion<'a>),
+    /// Fail before dispatch only if the expected pending attempt still matches.
+    FailPreparation {
+        request_id: Option<&'a str>,
+        code: &'a str,
+    },
+    /// Record provider accounting when a terminal response is rejected.
+    RejectResponse {
+        code: &'a str,
+        result: super::request::RequestCompletion<'a>,
+    },
     Fail {
         code: &'a str,
     },
@@ -80,4 +97,76 @@ pub(super) struct FinalMessage<'a> {
 #[derive(serde::Serialize)]
 pub(super) struct FailureEvent<'a> {
     pub code: &'a str,
+}
+
+/// State used for conversation selection. Only a preparing turn is active here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryState {
+    Active,
+    Completed,
+    Interrupted,
+    Failed,
+    Overflow,
+    Cancelled,
+}
+
+/// Conversation events used for selection and the omission trace.
+pub struct HistoryEvent {
+    pub turn: TurnId,
+    pub state: HistoryState,
+    pub sequence: u64,
+    pub content: HistoryContent,
+}
+
+pub enum HistoryContent {
+    Effective(String),
+    Final(String),
+    Interrupted,
+    /// Trace-only sources retain the decoded byte length in place of their text.
+    Omitted(HistoryKind, u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryKind {
+    Original,
+    Delta,
+    Reasoning,
+    Effective,
+    Final,
+}
+
+/// Durable turn projection. Output remains partial until completion.
+#[derive(Debug, serde::Serialize)]
+pub struct TurnStatus {
+    pub state: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub terminal_cause: Option<String>,
+    pub output: String,
+    pub finish_reason: Option<String>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+impl TurnStatus {
+    pub fn terminal(&self) -> bool {
+        terminal(&self.state)
+    }
+}
+
+pub(super) fn terminal(state: &str) -> bool {
+    matches!(state, "completed" | "cancelled" | "failed" | "interrupted")
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct TurnEvent {
+    pub sequence: u64,
+    pub kind: String,
+    pub payload: serde_json::Value,
+}
+
+pub struct EventPage {
+    pub events: std::collections::VecDeque<TurnEvent>,
+    pub terminal: bool,
+    pub full: bool,
 }

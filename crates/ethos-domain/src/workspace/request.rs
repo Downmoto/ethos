@@ -20,9 +20,23 @@ impl Purpose {
     }
 }
 
+/// SQLite stores signed integers. Each usage breakdown belongs to its total.
+pub fn valid_usage(usage: &Usage) -> bool {
+    i64::try_from(usage.input_tokens).is_ok()
+        && i64::try_from(usage.output_tokens).is_ok()
+        && usage
+            .cached_input_tokens
+            .is_none_or(|n| n <= usage.input_tokens)
+        && usage
+            .reasoning_output_tokens
+            .is_none_or(|n| n <= usage.output_tokens)
+}
+
 /// The encoded body is captured directly from the adapter before credentials are applied.
 pub struct RequestSnapshot<'a> {
     pub purpose: Purpose,
+    /// Original encoding when outbound middleware changed the request.
+    pub assembly: Option<&'a PreparedGeneration>,
     pub generation: &'a PreparedGeneration,
     pub sources: &'a [Value],
     pub budget: &'a Value,
@@ -64,4 +78,25 @@ pub struct StoredSummary {
     pub provider: String,
     pub model: String,
     pub created_at: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_breakdowns_and_totals_must_fit_the_ledger() {
+        let max = i64::MAX as u64;
+        let mut usage = Usage {
+            input_tokens: max,
+            output_tokens: max,
+            cached_input_tokens: Some(max),
+            reasoning_output_tokens: Some(max),
+        };
+        assert!(valid_usage(&usage));
+        usage.output_tokens -= 1;
+        assert!(!valid_usage(&usage));
+        usage.output_tokens = max + 1;
+        assert!(!valid_usage(&usage));
+    }
 }
