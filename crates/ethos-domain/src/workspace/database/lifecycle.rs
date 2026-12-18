@@ -118,23 +118,61 @@ fn apply(
             }
             ("streaming", None)
         }
-        ("streaming", Delta(text)) if !text.is_empty() && text.len() <= MAX_DELTA_BYTES => {
-            return event("assistant_delta", &encode_json(&TextEvent { text })?);
+        (
+            "streaming" | "preparing",
+            Output {
+                text,
+                reasoning,
+                observed_bytes,
+            },
+        ) if text.len() <= MAX_DELTA_BYTES && (state == "streaming" || reasoning) => {
+            let summary = state == "preparing";
+            let request: String = tx
+                .query_row(
+                    "UPDATE model_requests SET output_tokens_estimate = ?2
+                 WHERE turn_id=?1 AND purpose=?3 AND state=?4
+                   AND coalesce(output_tokens_estimate,0) <= ?2 RETURNING id",
+                    params![
+                        turn,
+                        observed_bytes,
+                        if summary { "summary" } else { "generation" },
+                        if summary { "prepared" } else { "streaming" }
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_error)?
+                .ok_or_else(invalid_transition)?;
+            // Middleware can suppress all visible text while the provider still did work.
+            if text.is_empty() {
+                return Ok(());
+            }
+            let kind = if reasoning {
+                "provider_reasoning"
+            } else {
+                "assistant_delta"
+            };
+            let payload = if summary {
+                encode_json(&serde_json::json!({"request_id": request, "text": text}))?
+            } else {
+                encode_json(&TextEvent { text })?
+            };
+            return event(kind, &payload);
         }
-        ("preparing", Reasoning(text)) if !text.is_empty() && text.len() <= MAX_DELTA_BYTES => {
-            let request: String = tx.query_row(
-                "SELECT id FROM model_requests WHERE turn_id=?1 AND purpose='summary' AND state='prepared'",
-                [turn], |row| row.get(0),
-            ).optional().map_err(db_error)?.ok_or_else(invalid_transition)?;
-            return event(
-                "provider_reasoning",
-                &encode_json(&serde_json::json!({
-                    "request_id": request, "text": text
-                }))?,
-            );
-        }
-        ("streaming", Reasoning(text)) if !text.is_empty() && text.len() <= MAX_DELTA_BYTES => {
-            return event("provider_reasoning", &encode_json(&TextEvent { text })?);
+        ("preparing" | "streaming", RejectResponse { code, result }) if !code.trim().is_empty() => {
+            super::ledger::account(
+                tx,
+                session,
+                turn,
+                if state == "preparing" {
+                    crate::workspace::request::Purpose::Summary
+                } else {
+                    crate::workspace::request::Purpose::Generation
+                },
+                result,
+            )?;
+            event("failure", &encode_json(&FailureEvent { code })?)?;
+            ("failed", Some(code))
         }
         ("streaming", Complete(result)) => {
             super::ledger::complete(

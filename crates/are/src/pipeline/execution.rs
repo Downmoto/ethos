@@ -1,10 +1,10 @@
 //! A single recorded generation attempt. Only a provider terminal signal can
 //! promote durable output batches to a final assistant message.
 
-use super::{ActiveTurn, Middleware, PreparedCall};
+use super::{ActiveTurn, Attempt, Failure, Middleware, PreparedCall, StageError};
 use ethos_core::Error;
 use ethos_domain::workspace::{
-    request::RequestCompletion,
+    request::{RequestCompletion, valid_usage},
     turn::{MAX_DELTA_BYTES, TurnUpdate},
 };
 use model_provider::{
@@ -49,50 +49,55 @@ impl From<model_provider::Error> for ExecutionError {
 impl PreparedCall<'_> {
     /// Claim the recorded attempt before sending its bytes exactly once.
     pub async fn execute(self) -> Result<(), ExecutionError> {
+        self.execute_tracked().await.map_err(StageError::into_error)
+    }
+
+    pub(crate) async fn execute_tracked(self) -> Result<(), StageError<ExecutionError>> {
         let turn = &self.turn.turn;
         let request_id = self.request_id.clone();
         let session = turn.session;
         let id = turn.id;
-        turn.workspace
-            .run(move |owner| {
-                if let Err(error) = owner.update_turn(
+        let claim = turn
+            .workspace
+            .run_admitted(move |owner| {
+                owner.update_turn(
                     session,
                     id,
                     TurnUpdate::StartStreaming {
                         request_id: &request_id,
                     },
-                ) {
-                    owner.update_turn(
-                        session,
-                        id,
-                        TurnUpdate::FailPreparation {
-                            request_id: Some(&request_id),
-                            code: error.code.as_str(),
-                        },
-                    )?;
-                    return Err(error);
-                }
-                Ok(())
+                )
             })
-            .await?;
-
-        let result = turn
-            .stream(self.request_id, self.generation, self.stages)
             .await;
-        if let Err(error) = &result {
-            let code = error.code();
-            turn.workspace
-                .run(move |owner| owner.update_turn(session, id, TurnUpdate::Fail { code }))
-                .await?;
+        if let Err(error) = claim {
+            return Err(turn
+                .fail(
+                    error.code.as_str(),
+                    Failure::Claim(self.request_id),
+                    error.into(),
+                )
+                .await);
         }
-        result
+        let mut attempt = Attempt {
+            id: self.request_id,
+            ..Default::default()
+        };
+        match turn
+            .stream(&mut attempt, self.generation, self.stages)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) => Err(turn
+                .fail(error.code(), Failure::Generation(attempt), error)
+                .await),
+        }
     }
 }
 
 impl ActiveTurn {
     async fn stream(
         &self,
-        request_id: String,
+        attempt: &mut Attempt,
         generation: PreparedGeneration,
         stages: &dyn Middleware,
     ) -> Result<(), ExecutionError> {
@@ -103,6 +108,7 @@ impl ActiveTurn {
         let mut finish = None;
         let mut usage = None;
         let mut output_bytes = 0u64;
+        let mut unsupported = false;
         loop {
             let read = stream.next_event();
             tokio::pin!(read);
@@ -113,7 +119,8 @@ impl ActiveTurn {
                 match timeout_at(deadline, &mut read).await {
                     Ok(event) => event,
                     Err(_) => {
-                        self.persist(std::mem::take(&mut output), false).await?;
+                        self.persist(std::mem::take(&mut output), false, output_bytes)
+                            .await?;
                         read.await
                     }
                 }
@@ -123,15 +130,24 @@ impl ActiveTurn {
             if !output.is_empty()
                 && (Instant::now() >= deadline || !matches!(event, Ok(Some(Text(_) | Refusal(_)))))
             {
-                self.persist(std::mem::take(&mut output), false).await?;
+                self.persist(std::mem::take(&mut output), false, output_bytes)
+                    .await?;
+            }
+            // Drain rejected tool responses through the provider deadline for accounting.
+            // No further content reaches middleware, subscribers or tool dispatch.
+            if unsupported && !matches!(event, Ok(Some(_))) {
+                return Err(ExecutionError::UnsupportedToolCall);
             }
             match event?.ok_or(ExecutionError::MissingTerminal)? {
+                Text(text) | Refusal(text) | Reasoning(text) if unsupported => {
+                    output_bytes = output_bytes.saturating_add(text.len() as u64);
+                }
                 Text(text) | Refusal(text) => {
                     output_bytes = output_bytes.saturating_add(text.len() as u64);
                     let text = match stages.output(text) {
                         Ok(text) => text,
                         Err(error) => {
-                            self.persist(output, false).await?;
+                            self.persist(output, false, output_bytes).await?;
                             return Err(error.into());
                         }
                     };
@@ -139,27 +155,36 @@ impl ActiveTurn {
                         deadline = Instant::now() + FLUSH_INTERVAL;
                     }
                     output.push_str(&text);
-                    if output.len() >= MAX_DELTA_BYTES {
-                        self.persist(std::mem::take(&mut output), false).await?;
+                    if output.is_empty() || output.len() >= MAX_DELTA_BYTES {
+                        self.persist(std::mem::take(&mut output), false, output_bytes)
+                            .await?;
                     }
                 }
                 Reasoning(text) => {
                     output_bytes = output_bytes.saturating_add(text.len() as u64);
-                    self.persist(text, true).await?;
+                    self.persist(text, true, output_bytes).await?;
                 }
-                ToolCall(_) | Finish(FinishReason::ToolCalls) => {
-                    return Err(ExecutionError::UnsupportedToolCall);
+                ToolCall(_) => unsupported = true,
+                Finish(reason) => {
+                    unsupported |= reason == FinishReason::ToolCalls;
+                    finish = Some(reason);
                 }
-                Finish(reason) => finish = Some(reason),
                 Usage(observed) => usage = Some(observed),
                 Done => break,
             }
         }
         let reason = finish.ok_or(ExecutionError::MissingTerminal)?;
+        if unsupported {
+            attempt.bytes = output_bytes;
+            attempt.usage = usage.filter(valid_usage);
+            attempt.finish = Some(reason.as_str().to_owned());
+            return Err(ExecutionError::UnsupportedToolCall);
+        }
+        let request_id = attempt.id.clone();
         let session = self.session;
         let turn = self.id;
         self.workspace
-            .run(move |owner| {
+            .run_admitted(move |owner| {
                 owner.update_turn(
                     session,
                     turn,
@@ -175,25 +200,32 @@ impl ActiveTurn {
         Ok(())
     }
 
-    pub(super) async fn persist(&self, text: String, reasoning: bool) -> Result<(), Error> {
+    pub(super) async fn persist(
+        &self,
+        text: String,
+        reasoning: bool,
+        observed_bytes: u64,
+    ) -> Result<(), Error> {
         let session = self.session;
         let turn = self.id;
         let mut rest = text.as_str();
-        while !rest.is_empty() {
+        loop {
             let (chunk, tail) = rest.split_at(rest.floor_char_boundary(MAX_DELTA_BYTES));
             let batch = chunk.to_owned();
             self.workspace
-                .run(move |owner| {
-                    let update = if reasoning {
-                        TurnUpdate::Reasoning(&batch)
-                    } else {
-                        TurnUpdate::Delta(&batch)
+                .run_admitted(move |owner| {
+                    let update = TurnUpdate::Output {
+                        text: &batch,
+                        reasoning,
+                        observed_bytes,
                     };
                     owner.update_turn(session, turn, update)
                 })
                 .await?;
+            if tail.is_empty() {
+                return Ok(());
+            }
             rest = tail;
         }
-        Ok(())
     }
 }

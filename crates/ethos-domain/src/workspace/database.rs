@@ -25,6 +25,7 @@ mod turns;
 const CONTEXT_SCHEMA: &str = concat!(
     include_str!("database/summaries.sql"),
     include_str!("database/assemblies.sql"),
+    include_str!("database/history.sql"),
 );
 
 const SCHEMA_VERSION: i64 = 2;
@@ -259,13 +260,13 @@ impl WorkspaceDatabase {
         Ok(SessionPage { items, next_cursor })
     }
 
-    pub(super) fn replay_turn(
+    pub(super) fn check_turn_admission(
         &self,
         session: SessionId,
         key: &str,
         text: &str,
     ) -> Result<Option<TurnId>, Error> {
-        Self::replay(
+        Self::check_admission(
             &self.connection,
             &session.to_string(),
             key,
@@ -273,7 +274,7 @@ impl WorkspaceDatabase {
         )
     }
 
-    fn replay(
+    fn check_admission(
         connection: &Connection,
         session_id: &str,
         idempotency_key: &str,
@@ -308,6 +309,21 @@ impl WorkspaceDatabase {
                 .map_err(|_| Error::new(ErrorCode::InvalidConfig, "invalid stored turn ID"))?;
             return Ok(Some(id));
         }
+        let active: Option<String> = connection
+            .query_row(
+                "SELECT active_turn_id FROM sessions WHERE id = ?1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "session not found"))?;
+        if active.is_some() {
+            return Err(Error::new(
+                ErrorCode::SessionBusy,
+                "session already has an active turn",
+            ));
+        }
         Ok(None)
     }
 
@@ -331,21 +347,8 @@ impl WorkspaceDatabase {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
-        if let Some(id) = Self::replay(&tx, &session_id, idempotency_key, &input)? {
+        if let Some(id) = Self::check_admission(&tx, &session_id, idempotency_key, &input)? {
             return Ok(TurnAdmission::Replay(id));
-        }
-        let active: Option<String> = tx
-            .query_row(
-                "SELECT active_turn_id FROM sessions WHERE id = ?1",
-                [&session_id],
-                |row| row.get(0),
-            )
-            .map_err(db_error)?;
-        if active.is_some() {
-            return Err(Error::new(
-                ErrorCode::SessionBusy,
-                "session already has an active turn",
-            ));
         }
         if agent.workspace_id != session.workspace_id || agent.id != session.agent_id {
             return Err(Error::new(

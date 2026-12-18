@@ -298,7 +298,15 @@ async fn assembly_uses_complete_history_and_requests_compaction_before_dropping_
                 request_id: &request_id,
             },
         )?;
-        owner.update_turn(session, first_id, TurnUpdate::Delta("reply"))?;
+        owner.update_turn(
+            session,
+            first_id,
+            TurnUpdate::Output {
+                text: "reply",
+                reasoning: false,
+                observed_bytes: 5,
+            },
+        )?;
         owner.update_turn(
             session,
             first_id,
@@ -513,9 +521,10 @@ async fn outbound_checks_precede_the_atomic_snapshot_and_use_the_final_text() {
     };
     assert_eq!(latest(&original), "hello");
     assert_eq!(latest(&body), "hello there!");
+    // The overflowed turn is retained only in the trace.
     assert_eq!(
         tokens,
-        (SECURITY.text.len() + 8 + 4 * ("hello".len() + 8) + "hello there!".len() + 8) as u64
+        (SECURITY.text.len() + 8 + 3 * ("hello".len() + 8) + "hello there!".len() + 8) as u64
     );
     drop(db);
     registry.close().unwrap();

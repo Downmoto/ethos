@@ -95,6 +95,7 @@ impl ContextRequest<'_> {
         excess: u64,
         input_limit: u64,
         output_limit: u64,
+        input_slack: u64,
     ) -> Result<SummaryJob<'a>, PlanError> {
         let mut history: HashMap<TurnId, Vec<_>> = HashMap::new();
         let parents: HashMap<_, _> = self
@@ -139,7 +140,8 @@ impl ContextRequest<'_> {
                         } else if !chunk.sources.is_empty() {
                             break;
                         }
-                        if size > input_limit {
+                        // Only a single indivisible unit can borrow from the default reserve.
+                        if size.saturating_sub(input_limit) > input_slack {
                             return Err(PlanError::ContextOverflow);
                         }
                     }
@@ -151,7 +153,9 @@ impl ContextRequest<'_> {
                         turn.id
                     };
                     // Retain the newest possible suffix even when a larger job fits.
-                    if chunk.input_tokens.saturating_sub(output_limit) >= excess {
+                    if chunk.input_tokens >= input_limit
+                        || chunk.input_tokens.saturating_sub(output_limit) >= excess
+                    {
                         break;
                     }
                 }
@@ -160,7 +164,13 @@ impl ContextRequest<'_> {
                 }
             }
             if chunk.input_tokens > 1 && output_limit > 0 {
-                chunk.output_limit = output_limit.min(chunk.input_tokens - 1);
+                let borrowed = chunk.input_tokens.saturating_sub(input_limit);
+                chunk.output_limit = output_limit
+                    .saturating_sub(borrowed)
+                    .min(chunk.input_tokens - 1);
+                if chunk.output_limit == 0 {
+                    return Err(PlanError::ContextOverflow);
+                }
                 if chunk.sources.len() == 1 && chunk.sources[0].kind() == Kind::Summary {
                     single_summary.get_or_insert(chunk);
                 } else {
@@ -200,7 +210,7 @@ impl ContextRequest<'_> {
                 ..*self
             };
             let next = request
-                .compact_once(estimator, input_limit, output_limit, async |job| {
+                .compact_once(estimator, input_limit, output_limit, 0, async |job| {
                     if committed.len() >= MAX_SUMMARY_CALLS {
                         return Err(PlanError::ContextOverflow);
                     }
@@ -217,18 +227,20 @@ impl ContextRequest<'_> {
 
     /// Select and validate one replacement when the caller rebuilds from durable
     /// history after each commit. The caller enforces the per-turn attempt cap.
+    /// Input slack trades output reserve for an oversized unit, token for token.
     pub async fn compact_once(
         &self,
         estimator: &(dyn TokenEstimate + Sync),
         input_limit: u64,
         output_limit: u64,
+        input_slack: u64,
         generate: impl AsyncFnOnce(&SummaryJob<'_>) -> Result<SummaryReply, PlanError>,
     ) -> Result<Option<CommittedSummary>, PlanError> {
         let (plan, excess) = self.evaluate(estimator)?;
         if excess == 0 {
             return Ok(None);
         }
-        let job = self.job(&plan, excess, input_limit, output_limit)?;
+        let job = self.job(&plan, excess, input_limit, output_limit, input_slack)?;
         let reply = generate(&job).await?;
         if reply.finish_reason != "stop"
             || reply.text.trim().is_empty()

@@ -898,3 +898,49 @@ async fn compaction_stops_on_commit_failure_and_does_not_discard_the_latest_requ
         PlanError::ContextOverflow
     );
 }
+
+#[test]
+fn projected_conversation_requires_a_covering_summary_and_retains_trace_costs() {
+    let past = [
+        record("old", Event::Omitted(HistoryKind::Effective, 25)),
+        record("answer", Event::Omitted(HistoryKind::Final, 40)),
+        record("private", Event::Omitted(HistoryKind::Reasoning, 100)),
+    ];
+    let latest = [record("next", Event::Effective("hi"))];
+    let turns = [
+        Turn {
+            id: turn(1),
+            state: State::Completed,
+            events: &past,
+        },
+        active(&latest),
+    ];
+    let mut req = request(&turns);
+    assert_eq!(
+        req.build(&ByteEstimate).unwrap_err(),
+        PlanError::InvalidHistory
+    );
+    let summaries = [Summary {
+        source: record("replacement", "gist"),
+        first_turn: turn(1),
+        last_turn: turn(1),
+        superseded: false,
+    }];
+    req.summaries = &summaries;
+    let plan = req.build(&ByteEstimate).unwrap();
+    for (id, cost, decision) in [
+        ("old", 25, Decision::Summarised),
+        ("answer", 40, Decision::Summarised),
+        ("private", 100, Decision::Reasoning),
+    ] {
+        let item = plan.trace().find(|item| item.id == id).unwrap();
+        assert_eq!(
+            (item.tokens, item.selected_tokens, item.decision),
+            (cost, 0, decision)
+        );
+    }
+    assert!(
+        plan.sources()
+            .all(|s| !matches!(s.content(), Content::Estimate(_)))
+    );
+}

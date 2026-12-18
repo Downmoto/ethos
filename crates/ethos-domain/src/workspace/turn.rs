@@ -56,16 +56,23 @@ pub enum TurnUpdate<'a> {
     StartStreaming {
         request_id: &'a str,
     },
-    /// One coalesced batch of assistant text.
-    Delta(&'a str),
-    /// Inspection only. Never part of the assistant message.
-    Reasoning(&'a str),
+    /// Cumulative provider bytes before middleware, including reasoning.
+    Output {
+        text: &'a str,
+        reasoning: bool,
+        observed_bytes: u64,
+    },
     /// Submit only after the adapter reports Done. Flush all text batches first.
     Complete(super::request::RequestCompletion<'a>),
     /// Fail before dispatch only if the expected pending attempt still matches.
     FailPreparation {
         request_id: Option<&'a str>,
         code: &'a str,
+    },
+    /// Record provider accounting when a terminal response is rejected.
+    RejectResponse {
+        code: &'a str,
+        result: super::request::RequestCompletion<'a>,
     },
     Fail {
         code: &'a str,
@@ -99,6 +106,7 @@ pub enum HistoryState {
     Completed,
     Interrupted,
     Failed,
+    Overflow,
     Cancelled,
 }
 
@@ -111,12 +119,20 @@ pub struct HistoryEvent {
 }
 
 pub enum HistoryContent {
-    Original(String),
     Effective(String),
-    Delta(String),
     Final(String),
-    Reasoning(String),
     Interrupted,
+    /// Trace-only sources retain the decoded byte length in place of their text.
+    Omitted(HistoryKind, u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryKind {
+    Original,
+    Delta,
+    Reasoning,
+    Effective,
+    Final,
 }
 
 /// Durable turn projection. Output remains partial until completion.
@@ -151,5 +167,6 @@ pub struct TurnEvent {
 
 pub struct EventPage {
     pub events: std::collections::VecDeque<TurnEvent>,
-    pub finished: bool,
+    pub terminal: bool,
+    pub full: bool,
 }

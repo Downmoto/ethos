@@ -2,7 +2,7 @@
 
 use crate::{
     limits,
-    pipeline::{Middleware, QueuedTurn},
+    pipeline::{Middleware, QueuedTurn, StageError},
     prepare_agent,
 };
 use context::Instruction;
@@ -234,29 +234,19 @@ impl AreHandle {
                 .running
                 .insert(key, cancel.clone());
             let _ = reply.send(Ok(key));
-            let update = tokio::select! {
+            let outcome = tokio::select! {
                 biased;
-                _ = cancel.notified() => TurnUpdate::Cancel,
-                _ = interrupt.wait_for(|stop| *stop) => TurnUpdate::Interrupt,
-                result = runtime.execute(key, queued) => match result {
-                    Ok(()) => {
-                        task.permit.take();
-                        return;
-                    }
-                    Err(code) => TurnUpdate::Fail { code },
-                },
-            };
-            // A concurrent final commit may have won the race with cancellation.
-            if cell
-                .run(move |owner| {
-                    if !owner.turn_terminal(session, key.turn)? {
-                        owner.update_turn(session, key.turn, update)?;
+                // Only a committed cancellation can signal this task.
+                _ = cancel.notified() => Ok(()),
+                _ = async { let _ = interrupt.wait_for(|stop| *stop).await; } => cell.run_admitted(move |owner| {
+                    if !owner.turn_terminal(session,key.turn)? {
+                        owner.update_turn(session,key.turn,TurnUpdate::Interrupt)?;
                     }
                     Ok(())
-                })
-                .await
-                .is_ok()
-            {
+                }).await,
+                result = runtime.execute(key, queued) => result,
+            };
+            if outcome.is_ok() {
                 task.permit.take();
             }
         });
@@ -288,11 +278,8 @@ impl AreHandle {
 
     pub async fn subscribe(&self, key: TurnKey, after: Option<u64>) -> Result<Subscription, Error> {
         let cell = self.resolve(key.workspace)?;
-        let (changes, page) = cell
-            .run(move |owner| {
-                let changes = owner.turn_changes();
-                Ok((changes, owner.turn_events(key.session, key.turn, after)?))
-            })
+        let (page, changes) = cell
+            .run(move |owner| owner.subscribe_turn(key.session, key.turn, after))
             .await?;
         Ok(Subscription {
             cell,
@@ -348,7 +335,7 @@ impl Runtime {
     ) -> Result<TurnAdmission<QueuedTurn>, Error> {
         let lookup = cell
             .run(move |owner| {
-                if let Some(turn) = owner.replay_turn(session, &key, &input)? {
+                if let Some(turn) = owner.check_turn_admission(session, &key, &input)? {
                     return Ok(TurnAdmission::Replay(turn));
                 }
                 let definition = owner.agent(owner.session(session)?.agent_id)?;
@@ -367,41 +354,48 @@ impl Runtime {
         agent.admit(cell.clone(), session, key, input).await
     }
 
-    async fn execute(&self, key: TurnKey, queued: QueuedTurn) -> Result<(), &'static str> {
-        let mut turn = queued
-            .prepare(self.stages.as_ref())
-            .await
-            .map_err(|e| e.code.as_str())?;
+    async fn refresh_agent(&self, agent: &mut crate::PreparedAgent) -> Result<(), Error> {
+        let credential = if agent.provider.id() == ProviderId::Ollama {
+            agent.credential.clone()
+        } else {
+            None
+        };
+        agent.metadata = self
+            .metadata
+            .resolve(agent.provider.clone(), agent.model_name.clone(), credential)
+            .await?;
+        let config = self.config.borrow().clone();
+        agent.limits = limits::resolve(
+            &agent.provider,
+            &agent.model_name,
+            &agent.metadata,
+            config.config.are.fallback_context_tokens,
+            config.are_fallback_source,
+        )?;
+        Ok(())
+    }
+
+    /// The pipeline owns failure writes. Only an unresolved outcome fails the runtime.
+    async fn execute(&self, key: TurnKey, queued: QueuedTurn) -> Result<(), Error> {
+        let mut turn = match queued.prepare_tracked(self.stages.as_ref()).await {
+            Ok(turn) => turn,
+            Err(error) => return error.outcome(),
+        };
         loop {
-            let agent = turn.agent_mut();
-            let credential = if agent.provider.id() == ProviderId::Ollama {
-                agent.credential.clone()
-            } else {
-                None
-            };
-            agent.metadata = self
-                .metadata
-                .resolve(agent.provider.clone(), agent.model_name.clone(), credential)
-                .await
-                .map_err(|e| e.code.as_str())?;
-            let config = self.config.borrow().clone();
-            agent.limits = limits::resolve(
-                &agent.provider,
-                &agent.model_name,
-                &agent.metadata,
-                config.config.are.fallback_context_tokens,
-                config.are_fallback_source,
-            )
-            .map_err(|e| e.code.as_str())?;
+            let refreshed = self.refresh_agent(turn.agent_mut()).await;
+            if let Err(error) = turn.fail_on_error(refreshed, None).await {
+                return error.outcome();
+            }
             let (system, security) = self.policy.instructions(key);
-            let call = turn
+            match turn
                 .prepare_next(system, security, self.stages.as_ref(), |r| {
                     self.policy.authorise(key, r)
                 })
                 .await
-                .map_err(|e| e.code.as_str())?;
-            if let Some(call) = call {
-                return call.execute().await.map_err(|e| e.code());
+            {
+                Err(error) => return error.outcome(),
+                Ok(Some(call)) => return call.execute_tracked().await.or_else(StageError::outcome),
+                Ok(None) => continue,
             }
         }
     }
@@ -412,7 +406,7 @@ pub struct Subscription {
     cell: Arc<WorkspaceCell>,
     key: TurnKey,
     after: Option<u64>,
-    changes: watch::Receiver<()>,
+    changes: Option<watch::Receiver<()>>,
     page: EventPage,
 }
 
@@ -423,8 +417,21 @@ impl Subscription {
                 self.after = Some(event.sequence);
                 return Ok(Some(event));
             }
-            if self.page.finished {
-                return Ok(None);
+            if !self.page.full {
+                if self.page.terminal {
+                    return Ok(None);
+                }
+                self.changes
+                    .as_mut()
+                    .ok_or_else(unavailable)?
+                    .changed()
+                    .await
+                    .map_err(|_| unavailable())?;
+                // Retry the read without another wake-up if this future is dropped.
+                self.page.full = true;
+            }
+            if let Some(changes) = &mut self.changes {
+                changes.borrow_and_update();
             }
             let key = self.key;
             let after = self.after;
@@ -432,9 +439,6 @@ impl Subscription {
                 .cell
                 .run(move |owner| owner.turn_events(key.session, key.turn, after))
                 .await?;
-            if self.page.events.is_empty() && !self.page.finished {
-                self.changes.changed().await.map_err(|_| unavailable())?;
-            }
         }
     }
 }

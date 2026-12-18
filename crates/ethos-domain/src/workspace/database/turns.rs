@@ -99,7 +99,8 @@ impl WorkspaceDatabase {
             });
         }
         Ok(EventPage {
-            finished: terminal && events.len() < PAGE,
+            terminal,
+            full: events.len() == PAGE,
             events,
         })
     }

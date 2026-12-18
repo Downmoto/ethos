@@ -142,6 +142,7 @@ impl<'a> Exchange<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Event<'a> {
+    Omitted(HistoryKind, u64),
     Original(&'a str),
     Effective(&'a str),
     Delta(&'a str),
@@ -161,7 +162,7 @@ pub struct Record<'a, T> {
     pub value: T,
 }
 
-pub use ethos_domain::workspace::turn::HistoryState as State;
+pub use ethos_domain::workspace::turn::{HistoryKind, HistoryState as State};
 
 /// Chronological session snapshot, including the current turn last.
 pub struct Turn<'a> {
@@ -187,6 +188,7 @@ pub enum Kind {
     Project,
     Memory,
     Summary,
+    SummaryTask,
     Original,
     Effective,
     Delta,
@@ -223,6 +225,7 @@ pub enum Retention {
 #[derive(Clone, Copy, Debug)]
 pub enum Content<'a> {
     Text(&'a str),
+    Estimate(u64),
     Exchange(Exchange<'a>),
     Receipt(ToolReceipt<'a>),
     /// Adapter-owned replay state, never rendered as ordinary text.

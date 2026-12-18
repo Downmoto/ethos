@@ -177,6 +177,19 @@ async fn exercise(
     let deltas = events(&db, "assistant_delta");
     let finals = events(&db, "assistant_final");
     if expected_error.is_some() {
+        let observed: (Option<u64>, Option<u64>) = db
+            .query_row(
+                "SELECT output_tokens_estimate,output_tokens FROM model_requests",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let bytes = frames
+            .iter()
+            .filter_map(|f| f["message"]["content"].as_str())
+            .map(|s| s.len() as u64)
+            .sum::<u64>();
+        assert_eq!(observed, ((bytes > 0).then_some(bytes), None));
         assert!(finals.is_empty());
         assert_eq!(events(&db, "failure"), [json!({"code":expected_error})]);
     } else {
@@ -275,15 +288,27 @@ async fn large_text_splits_on_utf8_boundaries() {
 
 #[tokio::test]
 async fn summary_and_generation_have_distinct_snapshots_and_usage() {
-    compact_conversation(false).await;
+    compact_conversation(SummaryCase::Valid).await;
 }
 
 #[tokio::test]
 async fn failed_summary_preserves_history_and_never_sends_generation() {
-    compact_conversation(true).await;
+    compact_conversation(SummaryCase::Interrupted).await;
 }
 
-async fn compact_conversation(interrupt: bool) {
+#[tokio::test]
+async fn rejected_summary_keeps_reported_usage_and_cost_without_replacing_history() {
+    compact_conversation(SummaryCase::Blank).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SummaryCase {
+    Valid,
+    Interrupted,
+    Blank,
+}
+
+async fn compact_conversation(case: SummaryCase) {
     use ethos_core::metadata::ModelMetadataSnapshot;
     use ethos_core::metadata_cache::CachedMetadata;
     use std::sync::Arc;
@@ -350,7 +375,7 @@ async fn compact_conversation(interrupt: bool) {
     let client = async {
         run("one", "a".repeat(450)).await.unwrap();
         let result = run("two", "b".repeat(400)).await;
-        if !interrupt {
+        if case == SummaryCase::Valid {
             assert!(result.is_ok(), "{result:?}");
         }
         result
@@ -381,16 +406,19 @@ async fn compact_conversation(interrupt: bool) {
                 assert_eq!(messages[2]["content"], "b".repeat(400));
                 assert!(!stored.contains(&"a".repeat(450)));
             }
-            let mut frame = if interrupt && index == 1 {
+            let mut frame = if case == SummaryCase::Interrupted && index == 1 {
                 json!({"message":{"content":"incomplete"},"done":false})
             } else {
                 json!({"message":{"content":reply},"done":true,"done_reason":"stop","prompt_eval_count":10+index,"eval_count":5+index})
             };
             if index == 1 {
+                if case == SummaryCase::Blank {
+                    frame["message"]["content"] = json!("  ");
+                }
                 frame["message"]["thinking"] = json!("private summary reasoning");
             }
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n{frame}\n").as_bytes()).await.unwrap();
-            if interrupt && index == 1 {
+            if case != SummaryCase::Valid && index == 1 {
                 break;
             }
         }
@@ -416,13 +444,41 @@ async fn compact_conversation(interrupt: bool) {
     assert_eq!(original[1]["text"], "b".repeat(400));
     let replies = events(&db, "assistant_final");
     assert_eq!(replies[0]["text"], "previous");
-    if interrupt {
+    if case != SummaryCase::Valid {
         assert_eq!(result.unwrap_err().code, ErrorCode::SummaryFailed);
         assert_eq!(replies.len(), 1);
         assert!(events(&db, "summary_created").is_empty());
         assert_eq!(events(&db, "failure"), [json!({"code":"summary_failed"})]);
         let failed:bool=db.query_row("SELECT r.state='failed' AND s.active_turn_id IS NULL FROM model_requests r JOIN sessions s ON s.id=r.session_id WHERE r.purpose='summary'",[],|r|r.get(0)).unwrap();
         assert!(failed);
+        let estimated: u64 = db
+            .query_row(
+                "SELECT output_tokens_estimate FROM model_requests WHERE purpose='summary'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let text = if case == SummaryCase::Blank {
+            "  "
+        } else {
+            "incomplete"
+        };
+        assert_eq!(
+            estimated,
+            ("private summary reasoning".len() + text.len()) as u64
+        );
+        if case == SummaryCase::Blank {
+            let accounted: bool = db
+                .query_row(
+                    "SELECT input_tokens=11 AND output_tokens=6 AND finish_reason='stop'
+                AND cost_basis='provider_usage' AND abs(estimated_cost_usd-0.000023)<1e-12
+                FROM model_requests WHERE purpose='summary'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(accounted);
+        }
     } else {
         result.unwrap();
         assert_eq!(replies.len(), 2);

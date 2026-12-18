@@ -12,8 +12,10 @@ use super::{
     turn::{TurnAdmission, TurnId, TurnUpdate},
 };
 use ethos_core::{Error, ErrorCode, config::Provider, home::validate_private_path};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use tokio::sync::watch;
 
 const LOCK: &str = "workspace.lock";
 const MANIFEST: &str = "workspace.toml";
@@ -33,7 +35,7 @@ pub struct WorkspaceOwner {
     database: WorkspaceDatabase,
     path: PathBuf,
     _lock: File,
-    turn_changes: tokio::sync::watch::Sender<()>,
+    turn_changes: HashMap<TurnId, watch::Sender<()>>,
 }
 
 impl WorkspaceOwner {
@@ -100,7 +102,7 @@ impl WorkspaceOwner {
             database,
             path: published,
             _lock: lock,
-            turn_changes: tokio::sync::watch::channel(()).0,
+            turn_changes: HashMap::new(),
         })
     }
 
@@ -150,7 +152,7 @@ impl WorkspaceOwner {
             database,
             path,
             _lock: lock,
-            turn_changes: tokio::sync::watch::channel(()).0,
+            turn_changes: HashMap::new(),
         })
     }
 
@@ -291,15 +293,15 @@ impl WorkspaceOwner {
         self.database.get_session(self.manifest.id, id)
     }
 
-    /// Check for a replay before resolving a possibly changed agent or credential.
+    /// Check replay and session availability before resolving a possibly changed agent or credential.
     /// Admission repeats the check in its write transaction.
-    pub fn replay_turn(
+    pub fn check_turn_admission(
         &self,
         session: SessionId,
         key: &str,
         text: &str,
     ) -> Result<Option<TurnId>, Error> {
-        self.database.replay_turn(session, key, text)
+        self.database.check_turn_admission(session, key, text)
     }
 
     pub fn turn(&self, session: SessionId, turn: TurnId) -> Result<super::turn::TurnStatus, Error> {
@@ -311,9 +313,30 @@ impl WorkspaceOwner {
         self.database.turn_terminal(session, turn)
     }
 
-    /// Notifications carry no data. Always read committed events by sequence.
-    pub fn turn_changes(&self) -> tokio::sync::watch::Receiver<()> {
-        self.turn_changes.subscribe()
+    /// The page read and registration share the workspace lock. Finished turns
+    /// only need replay, even when their history spans multiple pages.
+    pub fn subscribe_turn(
+        &mut self,
+        session: SessionId,
+        turn: TurnId,
+        after: Option<u64>,
+    ) -> Result<(super::turn::EventPage, Option<watch::Receiver<()>>), Error> {
+        let page = self.turn_events(session, turn, after)?;
+        let changes = (!page.terminal).then(|| {
+            self.turn_changes
+                .entry(turn)
+                .or_insert_with(|| watch::channel(()).0)
+                .subscribe()
+        });
+        Ok((page, changes))
+    }
+
+    fn notify_turn(&mut self, turn: TurnId, terminal: bool) {
+        if let Some(changes) = self.turn_changes.get(&turn)
+            && (changes.send(()).is_err() || terminal)
+        {
+            self.turn_changes.remove(&turn);
+        }
     }
 
     pub fn turn_events(
@@ -359,7 +382,7 @@ impl WorkspaceOwner {
     ) -> Result<(), Error> {
         self.database
             .complete_summary(session, turn, result, summary)?;
-        self.turn_changes.send_replace(());
+        self.notify_turn(turn, false);
         Ok(())
     }
 
@@ -396,15 +419,30 @@ impl WorkspaceOwner {
         turn: TurnId,
         update: TurnUpdate<'_>,
     ) -> Result<(), Error> {
+        use TurnUpdate::*;
+        let terminal = match update {
+            Prepare(_) | StartStreaming { .. } | Output { .. } => false,
+            Complete(_)
+            | FailPreparation { .. }
+            | RejectResponse { .. }
+            | Fail { .. }
+            | Cancel
+            | Interrupt => true,
+        };
+        let publishes = !matches!(update, Output { text: "", .. });
         self.database.update_turn(session, turn, update)?;
-        self.turn_changes.send_replace(());
+        if publishes {
+            self.notify_turn(turn, terminal);
+        }
         Ok(())
     }
 
     /// Reconcile unfinished work before accepting submissions after a restart.
     pub fn recover_turns(&mut self) -> Result<(), Error> {
         self.database.recover_turns()?;
-        self.turn_changes.send_replace(());
+        for (_, changes) in self.turn_changes.drain() {
+            changes.send_replace(());
+        }
         Ok(())
     }
 

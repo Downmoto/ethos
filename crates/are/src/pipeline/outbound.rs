@@ -1,6 +1,6 @@
 //! Validate, transform and record the exact provider bytes before dispatch.
 
-use super::{Assembly, Generation, Middleware, PreparingTurn};
+use super::{Assembly, Generation, Middleware, PreparingTurn, StageError};
 use context::Instruction;
 use ethos_core::{Error, ErrorCode};
 use ethos_domain::workspace::request::{Purpose, RequestSnapshot};
@@ -41,7 +41,8 @@ impl PreparingTurn {
         loop {
             if let Some(call) = self
                 .prepare_next(system, security, stages, &mut authorise)
-                .await?
+                .await
+                .map_err(StageError::into_error)?
             {
                 return Ok(call);
             }
@@ -55,7 +56,7 @@ impl PreparingTurn {
         security: Instruction<'_>,
         stages: &'a dyn Middleware,
         mut authorise: impl FnMut(&ModelRequest) -> Result<(), Error>,
-    ) -> Result<Option<PreparedCall<'a>>, Error> {
+    ) -> Result<Option<PreparedCall<'a>>, StageError<Error>> {
         let mut pending = None;
         let result = self
             .build(system, security, async |request| {
@@ -101,6 +102,15 @@ impl PreparingTurn {
             ));
         }
         stages.pre_provider(purpose, &mut plan.request.messages)?;
+        // The summary task has system authority even on providers that need a user suffix.
+        if matches!(purpose, Purpose::Summary)
+            && !matches!(plan.request.messages.last(), Some(Message::User(text)) if text == super::summary::SUMMARY_TASK)
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "middleware changed the summary task",
+            ));
+        }
         for (message, role) in plan.request.messages.iter().zip(roles) {
             if Role::of(message)? != role {
                 return Err(Error::new(
@@ -116,12 +126,13 @@ impl PreparingTurn {
         let session = self.turn.session;
         let turn = self.id();
         let metadata = agent.metadata.clone();
-        let budget = serde_json::to_value(&plan.budget)
+        let mut budget = serde_json::to_value(&plan.budget)
             .map_err(|_| Error::new(ErrorCode::InvalidConfig, "cannot encode request budget"))?;
+        budget["effective_output_tokens"] = serde_json::json!(plan.request.max_output_tokens);
         let (request_id, generation) = self
             .turn
             .workspace
-            .run(move |owner| {
+            .run_admitted(move |owner| {
                 let request_id = owner.prepare_request(
                     session,
                     turn,

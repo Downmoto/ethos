@@ -1,13 +1,13 @@
 //! Assemble a generation request from the admitted definition and fresh session history.
 
-use super::PreparingTurn;
+use super::{Failure, PreparingTurn, StageError};
 use crate::budget::{self, RequestBudget};
 use context::{
     AgentSnapshot, Content, ContextRequest, Event, Instruction, Kind, PlanError, Record, Scope,
     Summary, SummaryRange, Turn,
 };
 use ethos_core::{Error, ErrorCode};
-use ethos_domain::workspace::turn::{HistoryContent, TurnUpdate};
+use ethos_domain::workspace::turn::HistoryContent;
 use model_provider::generation::{Message, ModelRequest};
 use serde_json::Value;
 
@@ -36,33 +36,23 @@ impl PreparingTurn {
         security: Instruction<'_>,
     ) -> Result<Assembly, Error> {
         let result = self.build(system, security, async |_| Ok(())).await;
-        self.fail_on_error(result, None).await
+        self.fail_on_error(result, None)
+            .await
+            .map_err(StageError::into_error)
     }
 
-    pub(super) async fn fail_on_error<T>(
+    pub(crate) async fn fail_on_error<T>(
         &self,
         result: Result<T, Error>,
-        pending: Option<String>,
-    ) -> Result<T, Error> {
-        if let Err(error) = &result {
-            let code = error.code.as_str();
-            let session = self.turn.session;
-            let id = self.id();
-            self.turn
-                .workspace
-                .run(move |owner| {
-                    owner.update_turn(
-                        session,
-                        id,
-                        TurnUpdate::FailPreparation {
-                            code,
-                            request_id: pending.as_deref(),
-                        },
-                    )
-                })
-                .await?;
+        pending: Option<super::Attempt>,
+    ) -> Result<T, StageError<Error>> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => Err(self
+                .turn
+                .fail(error.code.as_str(), Failure::Preparing(pending), error)
+                .await),
         }
-        result
     }
 
     pub(super) async fn build(
@@ -86,7 +76,7 @@ impl PreparingTurn {
         let (session, history, summaries) = self
             .turn
             .workspace
-            .run(move |owner| {
+            .run_admitted(move |owner| {
                 Ok((
                     owner.session(session)?,
                     owner.turn_history(session, id)?,
@@ -112,10 +102,10 @@ impl PreparingTurn {
                 revision: id.as_str(),
                 events: std::slice::from_ref(&event.sequence),
                 value: match &event.content {
-                    HistoryContent::Original(text) => Event::Original(text),
+                    HistoryContent::Omitted(kind, bytes) => {
+                        Event::Omitted(*kind, context::ByteEstimate::message_bytes(*bytes))
+                    }
                     HistoryContent::Effective(text) => Event::Effective(text),
-                    HistoryContent::Delta(text) => Event::Delta(text),
-                    HistoryContent::Reasoning(text) => Event::Reasoning(text),
                     HistoryContent::Final(text) => Event::Final(text),
                     HistoryContent::Interrupted => Event::Interrupted,
                 },
@@ -245,7 +235,7 @@ pub(super) fn message(source: &context::ContextSource<'_>) -> Result<Message, Er
     };
     Ok(match source.kind() {
         Kind::System | Kind::Security | Kind::Agent => Message::System(text.into()),
-        Kind::Effective => Message::User(text.into()),
+        Kind::Effective | Kind::SummaryTask => Message::User(text.into()),
         Kind::Final | Kind::Summary | Kind::Interrupted => Message::Assistant {
             content: Some(text.into()),
             tool_calls: Vec::new(),
