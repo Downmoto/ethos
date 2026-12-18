@@ -47,7 +47,14 @@ impl PreparingTurn {
             self.turn
                 .workspace
                 .run(move |owner| {
-                    owner.update_turn(session, id, TurnUpdate::FailPreparation { code })
+                    owner.update_turn(
+                        session,
+                        id,
+                        TurnUpdate::FailPreparation {
+                            code,
+                            request_id: None,
+                        },
+                    )
                 })
                 .await?;
         }
@@ -103,6 +110,7 @@ impl PreparingTurn {
                     HistoryContent::Original(text) => Event::Original(text),
                     HistoryContent::Effective(text) => Event::Effective(text),
                     HistoryContent::Delta(text) => Event::Delta(text),
+                    HistoryContent::Reasoning(text) => Event::Reasoning(text),
                     HistoryContent::Final(text) => Event::Final(text),
                     HistoryContent::Interrupted => Event::Interrupted,
                 },

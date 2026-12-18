@@ -3,12 +3,12 @@
 use super::{WorkspaceDatabase, db_error, encode_json, insert_event};
 use crate::workspace::{
     session::SessionId,
-    turn::{FailureEvent, FinalMessage, StateEvent, TextEvent, TurnId, TurnUpdate},
+    turn::{
+        FailureEvent, FinalMessage, MAX_DELTA_BYTES, StateEvent, TextEvent, TurnId, TurnUpdate,
+    },
 };
 use ethos_core::{Error, ErrorCode};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
-
-const MAX_DELTA_BYTES: usize = 64 * 1024;
 
 fn invalid_transition() -> Error {
     Error::new(
@@ -41,17 +41,12 @@ impl WorkspaceDatabase {
             .map_err(db_error)?
             .ok_or_else(invalid_transition)?;
         // A stale or competing preparation must never close another attempt.
-        let update = if let TurnUpdate::FailPreparation { code } = update {
-            if state != "preparing"
-                || tx
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM model_requests WHERE turn_id = ?1
-                 AND state IN ('prepared','streaming'))",
-                        [&turn],
-                        |row| row.get::<_, bool>(0),
-                    )
-                    .map_err(db_error)?
-            {
+        let update = if let TurnUpdate::FailPreparation { code, request_id } = update {
+            let pending = tx.query_row(
+                "SELECT id FROM model_requests WHERE turn_id = ?1 AND state IN ('prepared','streaming')",
+                [&turn], |row| row.get::<_, String>(0),
+            ).optional().map_err(db_error)?;
+            if state != "preparing" || pending.as_deref() != request_id {
                 return Err(invalid_transition());
             }
             TurnUpdate::Fail { code }
@@ -125,6 +120,9 @@ fn apply(
         }
         ("streaming", Delta(text)) if !text.is_empty() && text.len() <= MAX_DELTA_BYTES => {
             return event("assistant_delta", &encode_json(&TextEvent { text })?);
+        }
+        ("streaming", Reasoning(text)) if !text.is_empty() && text.len() <= MAX_DELTA_BYTES => {
+            return event("provider_reasoning", &encode_json(&TextEvent { text })?);
         }
         ("streaming", Complete(result)) => {
             super::ledger::complete(

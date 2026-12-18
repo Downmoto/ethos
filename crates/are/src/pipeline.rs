@@ -1,8 +1,10 @@
 //! Admission and ordered, in-process turn processing.
 
 mod assembly;
+mod execution;
 mod outbound;
 pub use assembly::{Assembly, Generation};
+pub use execution::ExecutionError;
 pub use outbound::PreparedCall;
 
 use crate::PreparedAgent;
@@ -25,6 +27,11 @@ pub trait Middleware: Send + Sync {
     /// Transform message content before the runtime checks policy and budget.
     fn pre_provider(&self, _purpose: Purpose, _messages: &mut [Message]) -> Result<(), Error> {
         Ok(())
+    }
+
+    /// Process visible provider text before storing a delta.
+    fn output(&self, text: String) -> Result<String, Error> {
+        Ok(text)
     }
 }
 
@@ -52,6 +59,12 @@ impl Middleware for MiddlewareChain {
         self.stages
             .iter()
             .try_for_each(|stage| stage.pre_provider(purpose, messages))
+    }
+
+    fn output(&self, text: String) -> Result<String, Error> {
+        self.stages
+            .iter()
+            .try_fold(text, |text, stage| stage.output(text))
     }
 }
 

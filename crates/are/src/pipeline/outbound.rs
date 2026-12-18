@@ -11,21 +11,33 @@ use model_provider::{
 
 /// The provider body and its durable attempt ID travel together.
 #[must_use = "the recorded attempt must be completed or closed"]
-pub struct PreparedCall {
-    pub request_id: String,
-    pub generation: PreparedGeneration,
+pub struct PreparedCall<'a> {
+    pub(super) turn: &'a PreparingTurn,
+    pub(super) stages: &'a dyn Middleware,
+    pub(super) request_id: String,
+    pub(super) generation: PreparedGeneration,
+}
+
+impl PreparedCall<'_> {
+    pub fn request_id(&self) -> &str {
+        &self.request_id
+    }
+
+    pub fn body(&self) -> &[u8] {
+        self.generation.body()
+    }
 }
 
 impl PreparingTurn {
     /// A shortfall leaves the turn preparing. No attempt is recorded until the
     /// final request passes the caller's current authorisation check.
-    pub async fn prepare_generation(
-        &self,
+    pub async fn prepare_generation<'a>(
+        &'a self,
         system: Option<Instruction<'_>>,
         security: Instruction<'_>,
-        stages: &dyn Middleware,
+        stages: &'a dyn Middleware,
         authorise: impl FnOnce(&ModelRequest) -> Result<(), Error>,
-    ) -> Result<Assembly<PreparedCall>, Error> {
+    ) -> Result<Assembly<PreparedCall<'a>>, Error> {
         match self.assemble(system, security).await? {
             Assembly::NeedsSummary {
                 excess_tokens,
@@ -43,13 +55,13 @@ impl PreparingTurn {
         }
     }
 
-    async fn record_call(
-        &self,
+    async fn record_call<'a>(
+        &'a self,
         purpose: Purpose,
         mut plan: Generation,
-        stages: &dyn Middleware,
+        stages: &'a dyn Middleware,
         authorise: impl FnOnce(&ModelRequest) -> Result<(), Error>,
-    ) -> Result<PreparedCall, Error> {
+    ) -> Result<PreparedCall<'a>, Error> {
         let agent = self.agent();
         let encode = |request: &ModelRequest| {
             agent
@@ -89,7 +101,8 @@ impl PreparingTurn {
         let metadata = agent.metadata.clone();
         let budget = serde_json::to_value(&plan.budget)
             .map_err(|_| Error::new(ErrorCode::InvalidConfig, "cannot encode request budget"))?;
-        self.turn
+        let (request_id, generation) = self
+            .turn
             .workspace
             .run(move |owner| {
                 let request_id = owner.prepare_request(
@@ -105,12 +118,15 @@ impl PreparingTurn {
                         metadata: &metadata,
                     },
                 )?;
-                Ok(PreparedCall {
-                    request_id,
-                    generation,
-                })
+                Ok((request_id, generation))
             })
-            .await
+            .await?;
+        Ok(PreparedCall {
+            turn: self,
+            stages,
+            request_id,
+            generation,
+        })
     }
 }
 

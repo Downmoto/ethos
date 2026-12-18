@@ -283,7 +283,7 @@ async fn assembly_uses_complete_history_and_requests_compaction_before_dropping_
     else {
         panic!()
     };
-    let request_id = call.request_id;
+    let request_id = call.request_id().to_owned();
     let db = Connection::open(root.join(id.to_string()).join("workspace.sqlite")).unwrap();
     assert_eq!(
         db.query_row("SELECT count(*) FROM context_assemblies", [], |r| r
@@ -502,11 +502,11 @@ async fn outbound_checks_precede_the_atomic_snapshot_and_use_the_final_text() {
          FROM model_requests r JOIN context_snapshots c ON r.id=c.request_id
          JOIN context_assemblies a ON r.id=a.request_id
          WHERE r.id=?1 AND r.state='prepared' AND r.purpose='generation'",
-            [&call.request_id],
+            [call.request_id()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
-    assert_eq!(call.generation.body(), body.as_bytes());
+    assert_eq!(call.body(), body.as_bytes());
     let latest = |json: &str| {
         serde_json::from_str::<serde_json::Value>(json).unwrap()["messages"]
             .as_array()

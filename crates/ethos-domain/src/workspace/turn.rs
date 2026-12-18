@@ -45,6 +45,9 @@ pub(super) struct TextEvent<'a> {
     pub text: &'a str,
 }
 
+/// Maximum UTF-8 bytes in one persisted text or reasoning batch.
+pub const MAX_DELTA_BYTES: usize = 64 * 1024;
+
 /// A single durable operation on the session's active turn.
 #[derive(Debug)]
 pub enum TurnUpdate<'a> {
@@ -55,10 +58,13 @@ pub enum TurnUpdate<'a> {
     },
     /// One coalesced batch of assistant text.
     Delta(&'a str),
+    /// Inspection only. Never part of the assistant message.
+    Reasoning(&'a str),
     /// Submit only after the adapter reports Done. Flush all text batches first.
     Complete(super::request::RequestCompletion<'a>),
-    /// Fail before dispatch only if there is no outstanding provider attempt.
+    /// Fail before dispatch only if the expected pending attempt still matches.
     FailPreparation {
+        request_id: Option<&'a str>,
         code: &'a str,
     },
     Fail {
@@ -109,5 +115,6 @@ pub enum HistoryContent {
     Effective(String),
     Delta(String),
     Final(String),
+    Reasoning(String),
     Interrupted,
 }

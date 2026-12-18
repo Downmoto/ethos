@@ -21,7 +21,7 @@ impl WorkspaceDatabase {
              JOIN session_events e ON e.session_id = s.id
              JOIN turns t ON t.id = e.turn_id AND t.session_id = s.id
              WHERE s.id = ?1 AND active.id = ?2 AND active.state = 'preparing'
-               AND (e.kind IN ('user_input_original','user_input_effective','assistant_delta','assistant_final')
+               AND (e.kind IN ('user_input_original','user_input_effective','assistant_delta','assistant_final','provider_reasoning')
                     OR (e.kind = 'turn_state' AND json_extract(e.payload_json, '$.state') = 'interrupted'))
              ORDER BY e.sequence"
         ).map_err(db_error)?;
@@ -49,6 +49,7 @@ impl WorkspaceDatabase {
                 "user_input_original" => HistoryContent::Original(string(4)?),
                 "user_input_effective" => HistoryContent::Effective(string(4)?),
                 "assistant_delta" => HistoryContent::Delta(string(4)?),
+                "provider_reasoning" => HistoryContent::Reasoning(string(4)?),
                 "assistant_final" => HistoryContent::Final(string(4)?),
                 "turn_state" => HistoryContent::Interrupted,
                 _ => {
