@@ -11,7 +11,7 @@ use axum::{
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use ethos_core::{
     Error, ErrorCode,
@@ -31,11 +31,13 @@ use serde_json::json;
 mod agents;
 mod projects;
 mod sessions;
+mod turns;
 mod workspaces;
 
 use agents::*;
 use projects::*;
 use sessions::*;
+use turns::*;
 use workspaces::*;
 
 #[derive(Clone)]
@@ -126,6 +128,18 @@ pub(super) fn router(
         .route(
             "/v1/workspaces/{workspace_id}/sessions/{session_id}",
             get(session_route),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/sessions/{session_id}/turns",
+            post(turn_submit_route),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/sessions/{session_id}/turns/{turn_id}",
+            get(turn_status_route),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/sessions/{session_id}/turns/{turn_id}/cancel",
+            post(turn_cancel_route),
         )
         .fallback(|| async { api_error(StatusCode::NOT_FOUND, "not_found") })
         .method_not_allowed_fallback(|| async {

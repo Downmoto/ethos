@@ -107,6 +107,18 @@ fn response_with_precondition(
     body: Option<&str>,
     if_match: Option<&str>,
 ) -> (u16, serde_json::Value, String) {
+    let headers = if_match.map(|value| ("If-Match", value));
+    response_with_headers(port, method, path, authorization, body, headers.as_slice())
+}
+
+fn response_with_headers(
+    port: u16,
+    method: &str,
+    path: &str,
+    authorization: Option<&str>,
+    body: Option<&str>,
+    headers: &[(&str, &str)],
+) -> (u16, serde_json::Value, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -125,8 +137,8 @@ fn response_with_precondition(
     if let Some(value) = authorization {
         write!(stream, "Authorization: {value}\r\n").unwrap();
     }
-    if let Some(value) = if_match {
-        write!(stream, "If-Match: {value}\r\n").unwrap();
+    for (name, value) in headers {
+        write!(stream, "{name}: {value}\r\n").unwrap();
     }
     write!(stream, "\r\n").unwrap();
     if let Some(body) = body {
@@ -144,7 +156,13 @@ fn response_with_precondition(
         .unwrap()
         .parse()
         .unwrap();
-    (status, serde_json::from_str(body).unwrap(), head.to_owned())
+    let value = if status == 204 {
+        assert!(body.is_empty());
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(body).unwrap()
+    };
+    (status, value, head.to_owned())
 }
 
 fn header<'a>(headers: &'a str, name: &str) -> &'a str {
@@ -1873,5 +1891,106 @@ fn unexpected_api_exit_fails_the_owner_closed() {
             .unwrap()
             .clean_shutdown
     );
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn turn_routes_require_auth_and_preserve_session_scoped_replay_and_cancellation() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    // Leave generation pending so the session stays busy until cancellation.
+    let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(path.join("config.toml"))
+        .unwrap();
+    writeln!(
+        config,
+        "\n[ollama]\nbase_url = \"http://{}/v1\"",
+        provider.local_addr().unwrap()
+    )
+    .unwrap();
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let auth = Some(authorization.as_str());
+    let mut workspace = WorkspaceOwner::create(&path.join("workspaces"), "Research").unwrap();
+    let workspace_id = workspace.manifest().id;
+    let agent = workspace
+        .create_agent(AgentSpec {
+            name: "Assistant".into(),
+            model: "ollama/fixture".into(),
+            options: Default::default(),
+            capabilities: vec![],
+        })
+        .unwrap();
+    let session = workspace.create_session(None, agent.id).unwrap().id;
+    let other = workspace.create_session(None, agent.id).unwrap().id;
+    workspace.close().unwrap();
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(&path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(&path, &mut owner);
+
+    let route = format!("/v1/workspaces/{workspace_id}/sessions/{session}/turns");
+    let submit = |headers: &[(&str, &str)], body: &str| {
+        response_with_headers(port, "POST", &route, auth, Some(body), headers)
+    };
+    let key = ("Idempotency-Key", "first");
+    let input = r#"{"content":"hello"}"#;
+    assert_eq!(request(port, "POST", &route, None).0, 401);
+    for headers in [vec![], vec![("Idempotency-Key", " ")], vec![key, key]] {
+        assert_eq!(submit(&headers, input).0, 400);
+    }
+    assert_eq!(submit(&[key], r#"{"content":[]}"#).0, 400);
+    assert_eq!(submit(&[key], r#"{"content":"hi","model":"other"}"#).0, 400);
+    let oversized = serde_json::json!({"content": "a".repeat(64 * 1024)}).to_string();
+    assert_eq!(submit(&[key], &oversized).0, 413);
+    let (code, created, headers) = submit(&[key], input);
+    assert_eq!(code, 202, "{created}");
+    let location = header(&headers, "location");
+    assert_eq!(
+        location,
+        format!("{route}/{}", created["id"].as_str().unwrap())
+    );
+    let (code, replay, headers) = submit(&[key], input);
+    assert_eq!(code, 202);
+    assert_eq!(replay, created);
+    assert_eq!(header(&headers, "location"), location);
+    let (code, conflict, _) = submit(&[key], r#"{"content":"different"}"#);
+    assert_eq!(code, 409);
+    assert_eq!(conflict["error"]["code"], "idempotency_conflict");
+    let (code, busy, _) = submit(&[("Idempotency-Key", "second")], input);
+    assert_eq!(code, 409);
+    assert_eq!(busy["error"]["code"], "session_busy");
+
+    let wrong = location.replace(&session.to_string(), &other.to_string());
+    assert_eq!(get(port, &wrong, auth).0, 404);
+    assert_eq!(
+        request(port, "POST", &format!("{wrong}/cancel"), auth).0,
+        404
+    );
+    let cancel = format!("{location}/cancel");
+    assert_eq!(get(port, location, None).0, 401);
+    assert_eq!(request(port, "POST", &cancel, None).0, 401);
+    for _ in 0..2 {
+        assert_eq!(request(port, "POST", &cancel, auth).0, 204);
+    }
+    let (code, status) = get(port, location, auth);
+    assert_eq!(code, 200);
+    assert_eq!(status["state"], "cancelled");
+    assert!(status["created_at"].is_string());
+    assert!(status["updated_at"].is_string());
+    assert_eq!(submit(&[key], input).1, created);
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
     fs::remove_dir_all(path).unwrap();
 }
