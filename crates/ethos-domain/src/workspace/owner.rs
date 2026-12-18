@@ -386,6 +386,33 @@ impl WorkspaceOwner {
         Ok(())
     }
 
+    /// Return raw session events in ascending durable sequence order.
+    pub fn session_events(
+        &self,
+        session: SessionId,
+        after: Option<u64>,
+    ) -> Result<super::session::SessionEventPage, Error> {
+        self.session(session)?;
+        self.database.session_events(session, after)
+    }
+
+    /// Preserve inspection when the original agent definition has since disappeared.
+    pub fn turn_context(
+        &self,
+        session: SessionId,
+        turn: TurnId,
+    ) -> Result<super::turn::TurnContext, Error> {
+        let mut context = self.database.turn_context(session, turn)?;
+        context.current_revision = match self.agent(context.agent_id.parse()?) {
+            Ok(agent) => Some(agent.revision.to_string()),
+            Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::InvalidConfig) => {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(context)
+    }
+
     /// Read the conversation while the workspace worker holds exclusive access.
     pub fn turn_history(
         &self,

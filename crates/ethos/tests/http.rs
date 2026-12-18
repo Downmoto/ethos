@@ -1911,6 +1911,7 @@ fn start_turn_daemon(path: &Path) -> Running {
 }
 
 struct TurnFixture {
+    workspace_id: WorkspaceId,
     path: std::path::PathBuf,
     port: u16,
     authorization: String,
@@ -1953,6 +1954,7 @@ fn turn_fixture() -> TurnFixture {
     let other = workspace.create_session(None, agent.id).unwrap().id;
     workspace.close().unwrap();
     TurnFixture {
+        workspace_id,
         path,
         port,
         authorization,
@@ -1973,6 +1975,7 @@ fn turn_routes_require_auth_and_preserve_session_scoped_replay_and_cancellation(
         other,
         route,
         _provider,
+        ..
     } = turn_fixture();
     let mut owner = start_turn_daemon(&path);
     let auth = Some(authorization.as_str());
@@ -2156,5 +2159,107 @@ fn turn_events_follow_resume_and_replay_after_restart() {
     assert_eq!(terminal["cause"], "restart");
     assert!(invoke(&f.path, &["stop"]).status.success());
     assert!(restarted.0.wait().unwrap().success());
+    fs::remove_dir_all(f.path).unwrap();
+}
+
+#[test]
+fn session_history_pages_raw_events_and_context_tracks_the_admitted_revision() {
+    let f = turn_fixture();
+    let mut workspace = WorkspaceOwner::open(&f.path.join("workspaces"), f.workspace_id).unwrap();
+    let mut session = workspace.session(f.session).unwrap();
+    for _ in 0..100 {
+        session = workspace
+            .append_session_event(f.session, session.revision, "note", r#"{"text":"earlier"}"#)
+            .unwrap();
+    }
+    let agent = workspace.agent(session.agent_id).unwrap();
+    workspace.close().unwrap();
+    let mut daemon = start_turn_daemon(&f.path);
+    let auth = Some(f.authorization.as_str());
+    let events = format!("{}/events", f.route.strip_suffix("/turns").unwrap());
+    assert_eq!(get(f.port, &events, None).0, 401);
+    for cursor in ["0", "-1", "abc", "9223372036854775808", "1&cursor=2"] {
+        assert_eq!(
+            get(f.port, &format!("{events}?cursor={cursor}"), auth).0,
+            400
+        );
+    }
+    let (code, page) = get(f.port, &events, auth);
+    assert_eq!(code, 200);
+    assert_eq!(page["items"].as_array().unwrap().len(), 100);
+    assert_eq!(page["items"][0]["payload"]["text"], "earlier");
+    assert!(page["items"][0]["turn_id"].is_null());
+    assert!(page["next_cursor"].is_null());
+    let (code, turn, headers) = response_with_headers(
+        f.port,
+        "POST",
+        &f.route,
+        auth,
+        Some(r#"{"content":"private input"}"#),
+        &[("Idempotency-Key", "context")],
+    );
+    assert_eq!(code, 202);
+    let location = header(&headers, "location");
+    let context = format!("{location}/context");
+    assert_eq!(get(f.port, &context, None).0, 401);
+    let other = |url: &str| url.replace(&f.session.to_string(), &f.other.to_string());
+    assert_eq!(get(f.port, &other(&context), auth).0, 404);
+    assert_eq!(
+        get(f.port, &other(&events), auth).1["items"],
+        serde_json::json!([])
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let snapshot = loop {
+        let (code, view) = get(f.port, &context, auth);
+        assert_eq!(code, 200, "{view}");
+        if !view["requests"].as_array().unwrap().is_empty() {
+            break view;
+        }
+        assert!(Instant::now() < deadline, "no generation snapshot");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(snapshot["current_revision"], agent.revision.to_string());
+    assert_eq!(snapshot["snapshot_revision"], snapshot["current_revision"]);
+    assert!(!snapshot.to_string().contains("private input"));
+    let generation = &snapshot["requests"][0];
+    assert_eq!(generation["purpose"], "generation");
+    assert!(generation["input_tokens"].is_null());
+    assert!(
+        generation["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["kind"] == "effective" && s["decision"] == "included")
+    );
+    assert_eq!(
+        request(f.port, "POST", &format!("{location}/cancel"), auth).0,
+        204
+    );
+    let page = get(f.port, &events, auth).1;
+    assert_eq!(page["next_cursor"], 100);
+    let tail = get(f.port, &format!("{events}?cursor=100"), auth).1;
+    assert!(tail["next_cursor"].is_null());
+    let items = tail["items"].as_array().unwrap();
+    assert_eq!(items[0]["payload"]["text"], "private input");
+    for (index, event) in items.iter().enumerate() {
+        assert_eq!(event["sequence"], 101 + index);
+        assert_eq!(event["turn_id"], turn["id"]);
+    }
+    assert_eq!(items.last().unwrap()["payload"]["state"], "cancelled");
+    let (code, _, _) = response_with_precondition(
+        f.port,
+        "PUT",
+        &format!("/v1/workspaces/{}/agents/{}", f.workspace_id, agent.id),
+        auth,
+        Some(r#"{"name":"Changed","model":"ollama/fixture","options":{},"capabilities":[]}"#),
+        Some(&format!("\"{}\"", agent.revision)),
+    );
+    assert_eq!(code, 200);
+    let changed = get(f.port, &context, auth).1;
+    assert_eq!(changed["snapshot_revision"], snapshot["snapshot_revision"]);
+    assert!(changed["current_revision"].is_string());
+    assert_ne!(changed["current_revision"], changed["snapshot_revision"]);
+    assert!(invoke(&f.path, &["stop"]).status.success());
+    assert!(daemon.0.wait().unwrap().success());
     fs::remove_dir_all(f.path).unwrap();
 }

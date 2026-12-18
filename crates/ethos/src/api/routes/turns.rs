@@ -142,3 +142,18 @@ pub(super) async fn turn_events_route(
     )
         .into_response())
 }
+
+pub(super) async fn turn_context_route(
+    State(state): State<ApiState>,
+    Path(ids): Path<(String, String, String)>,
+) -> Result<Response, ApiFailure> {
+    let key = turn_key(ids)?;
+    let context = state
+        .workspaces
+        .get(key.workspace)
+        .map_err(workspace_error)?
+        .run(move |owner| owner.turn_context(key.session, key.turn))
+        .await
+        .map_err(turn_error)?;
+    Ok(Json(context).into_response())
+}

@@ -523,6 +523,23 @@ fn completion_commits_ordered_output_usage_and_terminal_event_together() {
     let accounted: bool = db.query_row("SELECT input_tokens=11 AND output_tokens=7 AND cached_input_tokens=5
         AND reasoning_output_tokens=3 AND finish_reason='length' AND ended_at IS NOT NULL FROM model_requests", [], |row| row.get(0)).unwrap();
     assert!(accounted);
+    let context = owner.turn_context(session, turn).unwrap();
+    let [request] = context.requests.as_slice() else {
+        panic!("expected one generation")
+    };
+    assert_eq!(request.request_id, request_id);
+    assert_eq!(request.input_tokens_estimate, Some(8));
+    assert_eq!(request.output_tokens_estimate, Some(6));
+    assert_eq!(request.input_tokens, Some(11));
+    assert_eq!(request.output_tokens, Some(7));
+    assert_eq!(request.cached_input_tokens, Some(5));
+    assert_eq!(request.reasoning_output_tokens, Some(3));
+    assert_eq!(request.budget["limit"], 4096);
+    assert!(
+        !serde_json::to_string(&context)
+            .unwrap()
+            .contains("hello 🦀")
+    );
     assert!(owner.update_turn(session, turn, Cancel).is_err());
     owner.recover_turns().unwrap();
     assert_eq!(record(&db, turn), after);
@@ -1057,6 +1074,58 @@ fn summary_replacement_is_atomic_and_keeps_history_and_lineage_after_restart() {
     owner.close().unwrap();
     let mut owner = WorkspaceOwner::open(&root, id).unwrap();
     owner.recover_turns().unwrap();
+    assert!(
+        owner
+            .turn_context(session, first)
+            .unwrap()
+            .summaries
+            .is_empty()
+    );
+    let context = owner.turn_context(session, active).unwrap();
+    assert_eq!(context.requests.len(), 3);
+    assert_eq!(context.requests[2].state, "unknown");
+    assert_eq!(context.summaries.len(), 2);
+    assert_eq!(context.summaries[0].request_id, parent);
+    assert_eq!(context.summaries[1].request_id, child);
+    assert_eq!(context.summaries[1].parents, json!([parent]));
+
+    // A later request references only the replacement. Its ancestors must still
+    // be visible without including summary text or unrelated requests.
+    let agent = owner
+        .agent(owner.session(session).unwrap().agent_id)
+        .unwrap();
+    let TurnAdmission::Created(next) = owner
+        .admit_turn(session, "later", "later", &agent, &provider)
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    owner
+        .update_turn(session, next, TurnUpdate::Prepare("later"))
+        .unwrap();
+    owner
+        .prepare_request(
+            session,
+            next,
+            RequestSnapshot {
+                assembly: None,
+                purpose: Purpose::Generation,
+                generation: &generation(&provider),
+                metadata: &Default::default(),
+                sources: &[json!({"kind":"summary","id":child})],
+                budget: &json!({}),
+                input_tokens_estimate: 20,
+            },
+        )
+        .unwrap();
+    let later = owner.turn_context(session, next).unwrap();
+    assert_eq!(later.requests.len(), 1);
+    assert_eq!(later.summaries.len(), 2);
+    assert_eq!(later.summaries[0].request_id, parent);
+    assert_eq!(later.summaries[1].request_id, child);
+    owner
+        .update_turn(session, next, TurnUpdate::Cancel)
+        .unwrap();
     let stored = owner.summaries(session).unwrap();
     assert_eq!(stored.len(), 2);
     assert_eq!(stored[0].superseded_by.as_ref(), Some(&child));

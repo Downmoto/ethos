@@ -130,6 +130,10 @@ pub(super) fn router(
             get(session_route),
         )
         .route(
+            "/v1/workspaces/{workspace_id}/sessions/{session_id}/events",
+            get(session_events_route),
+        )
+        .route(
             "/v1/workspaces/{workspace_id}/sessions/{session_id}/turns",
             post(turn_submit_route),
         )
@@ -144,6 +148,10 @@ pub(super) fn router(
         .route(
             "/v1/workspaces/{workspace_id}/sessions/{session_id}/turns/{turn_id}/events",
             get(turn_events_route),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/sessions/{session_id}/turns/{turn_id}/context",
+            get(turn_context_route),
         )
         .fallback(|| async { api_error(StatusCode::NOT_FOUND, "not_found") })
         .method_not_allowed_fallback(|| async {

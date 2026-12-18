@@ -17,6 +17,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 mod history;
+mod inspection;
 mod ledger;
 mod lifecycle;
 mod summaries;

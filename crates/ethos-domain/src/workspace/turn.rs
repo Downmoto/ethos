@@ -170,3 +170,45 @@ pub struct EventPage {
     pub terminal: bool,
     pub full: bool,
 }
+
+/// Historical request decisions without the assembled or outbound prompt.
+#[derive(Debug, serde::Serialize)]
+pub struct TurnContext {
+    pub agent_id: String,
+    pub snapshot_revision: String,
+    pub current_revision: Option<String>,
+    pub requests: Vec<RequestContext>,
+    pub summaries: Vec<SummaryLineage>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct RequestContext {
+    pub request_id: String,
+    pub purpose: String,
+    pub state: String,
+    pub provider_id: String,
+    pub model_name: String,
+    pub sources: serde_json::Value,
+    pub budget: serde_json::Value,
+    pub input_tokens_estimate: Option<u64>,
+    pub output_tokens_estimate: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub reasoning_output_tokens: Option<u64>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct SummaryLineage {
+    pub request_id: String,
+    pub first_sequence: u64,
+    pub last_sequence: u64,
+    pub source_ids: serde_json::Value,
+    pub parents: serde_json::Value,
+    pub prompt_revision: String,
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+    pub provider_id: String,
+    pub model_name: String,
+    pub created_at: String,
+}
