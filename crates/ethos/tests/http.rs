@@ -2,7 +2,7 @@ use ethos_domain::workspace::{
     WorkspaceId, agent::AgentSpec, owner::WorkspaceOwner, session::SessionId,
 };
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
@@ -1894,8 +1894,33 @@ fn unexpected_api_exit_fails_the_owner_closed() {
     fs::remove_dir_all(path).unwrap();
 }
 
-#[test]
-fn turn_routes_require_auth_and_preserve_session_scoped_replay_and_cancellation() {
+fn start_turn_daemon(path: &Path) -> Running {
+    let mut owner = Running(
+        Command::new(env!("CARGO_BIN_EXE_ethos"))
+            .arg("--home")
+            .arg(path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(path, &mut owner);
+
+    owner
+}
+
+struct TurnFixture {
+    path: std::path::PathBuf,
+    port: u16,
+    authorization: String,
+    session: SessionId,
+    other: SessionId,
+    route: String,
+    _provider: TcpListener,
+}
+
+fn turn_fixture() -> TurnFixture {
     let path = home();
     init(&path);
     let port = network::assign_api_port(&path);
@@ -1914,7 +1939,6 @@ fn turn_routes_require_auth_and_preserve_session_scoped_replay_and_cancellation(
     let token = invoke(&path, &["api", "token", "create"]);
     assert!(token.status.success());
     let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
-    let auth = Some(authorization.as_str());
     let mut workspace = WorkspaceOwner::create(&path.join("workspaces"), "Research").unwrap();
     let workspace_id = workspace.manifest().id;
     let agent = workspace
@@ -1928,19 +1952,30 @@ fn turn_routes_require_auth_and_preserve_session_scoped_replay_and_cancellation(
     let session = workspace.create_session(None, agent.id).unwrap().id;
     let other = workspace.create_session(None, agent.id).unwrap().id;
     workspace.close().unwrap();
-    let mut owner = Running(
-        Command::new(env!("CARGO_BIN_EXE_ethos"))
-            .arg("--home")
-            .arg(&path)
-            .arg("run")
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    wait_ready(&path, &mut owner);
+    TurnFixture {
+        path,
+        port,
+        authorization,
+        session,
+        other,
+        route: format!("/v1/workspaces/{workspace_id}/sessions/{session}/turns"),
+        _provider: provider,
+    }
+}
 
-    let route = format!("/v1/workspaces/{workspace_id}/sessions/{session}/turns");
+#[test]
+fn turn_routes_require_auth_and_preserve_session_scoped_replay_and_cancellation() {
+    let TurnFixture {
+        path,
+        port,
+        authorization,
+        session,
+        other,
+        route,
+        _provider,
+    } = turn_fixture();
+    let mut owner = start_turn_daemon(&path);
+    let auth = Some(authorization.as_str());
     let submit = |headers: &[(&str, &str)], body: &str| {
         response_with_headers(port, "POST", &route, auth, Some(body), headers)
     };
@@ -1993,4 +2028,133 @@ fn turn_routes_require_auth_and_preserve_session_scoped_replay_and_cancellation(
     assert!(invoke(&path, &["stop"]).status.success());
     assert!(owner.0.wait().unwrap().success());
     fs::remove_dir_all(path).unwrap();
+}
+
+// HTTP/1.0 gives us a close-delimited body without a chunk decoder.
+fn open_events(f: &TurnFixture, path: &str, after: Option<u64>) -> BufReader<TcpStream> {
+    let mut socket = TcpStream::connect(("127.0.0.1", f.port)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(
+        socket,
+        "GET {path} HTTP/1.0\r\nHost: localhost\r\nAuthorization: {}\r\n",
+        f.authorization
+    )
+    .unwrap();
+    if let Some(id) = after {
+        write!(socket, "Last-Event-ID: {id}\r\n").unwrap();
+    }
+    write!(socket, "\r\n").unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+    }
+    assert!(headers.starts_with("HTTP/1.0 200"), "{headers}");
+    assert_eq!(header(&headers, "content-type"), "text/event-stream");
+    assert_eq!(header(&headers, "x-accel-buffering"), "no");
+    reader
+}
+
+fn read_frame(reader: &mut BufReader<TcpStream>) -> Option<(u64, String, serde_json::Value)> {
+    let mut frame = String::new();
+    while !frame.ends_with("\n\n") {
+        if reader.read_line(&mut frame).unwrap() == 0 {
+            assert!(frame.is_empty());
+            return None;
+        }
+    }
+    Some((
+        header(&frame, "id").parse().unwrap(),
+        header(&frame, "event").to_owned(),
+        serde_json::from_str(header(&frame, "data")).unwrap(),
+    ))
+}
+
+#[test]
+fn turn_events_follow_resume_and_replay_after_restart() {
+    let f = turn_fixture();
+    let mut owner = start_turn_daemon(&f.path);
+    let auth = Some(f.authorization.as_str());
+    let submit = |key| {
+        let (code, _, headers) = response_with_headers(
+            f.port,
+            "POST",
+            &f.route,
+            auth,
+            Some(r#"{"content":"hello\nworld"}"#),
+            &[("Idempotency-Key", key)],
+        );
+        assert_eq!(code, 202);
+        header(&headers, "location").to_owned()
+    };
+    let first = submit("first");
+    let events = format!("{first}/events");
+    assert_eq!(get(f.port, &events, None).0, 401);
+    let cursor = "Last-Event-ID";
+    for invalid in [
+        vec![(cursor, "")],
+        vec![(cursor, "+1")],
+        vec![(cursor, "abc")],
+        vec![(cursor, "18446744073709551616")],
+        vec![(cursor, "1"), (cursor, "2")],
+    ] {
+        assert_eq!(
+            response_with_headers(f.port, "GET", &events, auth, None, &invalid).0,
+            400
+        );
+    }
+    let mut live = open_events(&f, &events, None);
+    let (id, kind, payload) = read_frame(&mut live).unwrap();
+    assert_eq!(kind, "user_input_original");
+    assert_eq!(payload["text"], "hello\nworld");
+    drop(live);
+    let mut resumed = open_events(&f, &events, Some(id));
+    assert_eq!(
+        request(f.port, "POST", &format!("{first}/cancel"), auth).0,
+        204
+    );
+    let frames: Vec<_> = std::iter::from_fn(|| read_frame(&mut resumed)).collect();
+    let mut last = id;
+    for (sequence, _, _) in &frames {
+        assert_eq!(*sequence, last + 1);
+        last = *sequence;
+    }
+    let terminal = frames.last().unwrap();
+    assert_eq!(terminal.1, "turn_state");
+    assert_eq!(terminal.2["state"], "cancelled");
+    let mut replay = open_events(&f, &events, Some(id));
+    assert!(std::iter::from_fn(|| read_frame(&mut replay)).eq(frames));
+    assert!(read_frame(&mut open_events(&f, &events, Some(last))).is_none());
+
+    let second = submit("second");
+    let events = format!("{second}/events");
+    assert_eq!(
+        response_with_headers(
+            f.port,
+            "GET",
+            &events,
+            auth,
+            None,
+            &[(cursor, &last.to_string())]
+        )
+        .0,
+        422
+    );
+    let mut active = open_events(&f, &events, None);
+    let (start, _, _) = read_frame(&mut active).unwrap();
+    owner.0.kill().unwrap();
+    owner.0.wait().unwrap();
+    let mut restarted = start_turn_daemon(&f.path);
+    let mut recovered = open_events(&f, &events, Some(start));
+    let (_, kind, terminal) = std::iter::from_fn(|| read_frame(&mut recovered))
+        .last()
+        .unwrap();
+    assert_eq!(kind, "turn_state");
+    assert_eq!(terminal["state"], "interrupted");
+    assert_eq!(terminal["cause"], "restart");
+    assert!(invoke(&f.path, &["stop"]).status.success());
+    assert!(restarted.0.wait().unwrap().success());
+    fs::remove_dir_all(f.path).unwrap();
 }

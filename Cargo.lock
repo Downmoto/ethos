@@ -319,6 +319,7 @@ dependencies = [
  "clap",
  "ethos-core",
  "ethos-domain",
+ "futures-util",
  "model_provider",
  "rusqlite",
  "serde",

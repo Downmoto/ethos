@@ -1,6 +1,7 @@
 //! Lifecycle ownership of the local HTTP listener.
 
 mod routes;
+mod stream_io;
 
 use crate::workspace_service::WorkspaceHandle;
 use ethos_core::{
@@ -140,12 +141,19 @@ impl ApiHandle {
             .map_err(api_io)?;
         let listener = TcpListener::from_std(listener).map_err(api_io)?;
         let shutdown = Arc::clone(&self.shutdown);
+        // API shutdown precedes ARE drain. Release followers before waiting for HTTP.
+        let (stop_streams, streams) = tokio::sync::watch::channel(());
         let server = axum::serve(
-            listener,
+            stream_io::ApiListener(listener),
             routes::router(health, self.workspaces.clone(), self.credential.clone())
-                .layer(axum::Extension(self.are.clone())),
+                .layer(axum::Extension(self.are.clone()))
+                .layer(axum::Extension(streams))
+                .into_make_service_with_connect_info::<stream_io::StreamDeadline>(),
         )
-        .with_graceful_shutdown(async move { shutdown.notified().await });
+        .with_graceful_shutdown(async move {
+            shutdown.notified().await;
+            drop(stop_streams);
+        });
         #[cfg(feature = "test-fixtures")]
         if crate::fixtures::api_exit_armed() {
             tokio::select! {

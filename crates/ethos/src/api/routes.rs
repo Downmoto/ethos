@@ -141,6 +141,10 @@ pub(super) fn router(
             "/v1/workspaces/{workspace_id}/sessions/{session_id}/turns/{turn_id}/cancel",
             post(turn_cancel_route),
         )
+        .route(
+            "/v1/workspaces/{workspace_id}/sessions/{session_id}/turns/{turn_id}/events",
+            get(turn_events_route),
+        )
         .fallback(|| async { api_error(StatusCode::NOT_FOUND, "not_found") })
         .method_not_allowed_fallback(|| async {
             api_error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
