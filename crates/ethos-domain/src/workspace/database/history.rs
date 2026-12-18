@@ -66,9 +66,15 @@ impl WorkspaceDatabase {
                 content,
             });
         }
-        if events.last().is_none_or(|event| {
-            event.turn != turn || !matches!(event.content, HistoryContent::Effective(_))
-        }) {
+        // Summary attempts can append inspection metadata after the current input.
+        if events
+            .iter()
+            .rev()
+            .find(|event| !matches!(event.content, HistoryContent::Reasoning(_)))
+            .is_none_or(|event| {
+                event.turn != turn || !matches!(event.content, HistoryContent::Effective(_))
+            })
+        {
             return Err(Error::new(
                 ErrorCode::InvalidRequest,
                 "turn is not preparing in this session",

@@ -121,6 +121,18 @@ fn apply(
         ("streaming", Delta(text)) if !text.is_empty() && text.len() <= MAX_DELTA_BYTES => {
             return event("assistant_delta", &encode_json(&TextEvent { text })?);
         }
+        ("preparing", Reasoning(text)) if !text.is_empty() && text.len() <= MAX_DELTA_BYTES => {
+            let request: String = tx.query_row(
+                "SELECT id FROM model_requests WHERE turn_id=?1 AND purpose='summary' AND state='prepared'",
+                [turn], |row| row.get(0),
+            ).optional().map_err(db_error)?.ok_or_else(invalid_transition)?;
+            return event(
+                "provider_reasoning",
+                &encode_json(&serde_json::json!({
+                    "request_id": request, "text": text
+                }))?,
+            );
+        }
         ("streaming", Reasoning(text)) if !text.is_empty() && text.len() <= MAX_DELTA_BYTES => {
             return event("provider_reasoning", &encode_json(&TextEvent { text })?);
         }

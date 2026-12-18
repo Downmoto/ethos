@@ -12,8 +12,8 @@ use model_provider::generation::{Message, ModelRequest};
 use serde_json::Value;
 
 /// A shortfall requires compaction and a fresh build before dispatch.
-pub enum Assembly<T = Box<Generation>> {
-    Ready(T),
+pub enum Assembly {
+    Ready(Box<Generation>),
     NeedsSummary {
         excess_tokens: u64,
         eligible_ranges: Vec<SummaryRange>,
@@ -35,11 +35,15 @@ impl PreparingTurn {
         system: Option<Instruction<'_>>,
         security: Instruction<'_>,
     ) -> Result<Assembly, Error> {
-        let result = self.build(system, security).await;
-        self.fail_on_error(result).await
+        let result = self.build(system, security, async |_| Ok(())).await;
+        self.fail_on_error(result, None).await
     }
 
-    pub(super) async fn fail_on_error<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
+    pub(super) async fn fail_on_error<T>(
+        &self,
+        result: Result<T, Error>,
+        pending: Option<String>,
+    ) -> Result<T, Error> {
         if let Err(error) = &result {
             let code = error.code.as_str();
             let session = self.turn.session;
@@ -52,7 +56,7 @@ impl PreparingTurn {
                         id,
                         TurnUpdate::FailPreparation {
                             code,
-                            request_id: None,
+                            request_id: pending.as_deref(),
                         },
                     )
                 })
@@ -61,10 +65,11 @@ impl PreparingTurn {
         result
     }
 
-    async fn build(
+    pub(super) async fn build(
         &self,
         system: Option<Instruction<'_>>,
         security: Instruction<'_>,
+        on_shortfall: impl AsyncFnOnce(&ContextRequest<'_>) -> Result<(), Error>,
     ) -> Result<Assembly, Error> {
         let agent = self.agent();
         let options = &agent.definition.spec.options;
@@ -176,6 +181,7 @@ impl PreparingTurn {
                 excess_tokens,
                 eligible_ranges,
             }) => {
+                on_shortfall(&request).await?;
                 return Ok(Assembly::NeedsSummary {
                     excess_tokens,
                     eligible_ranges,
@@ -205,23 +211,7 @@ impl Generation {
         budget: RequestBudget,
         temperature: Option<f64>,
     ) -> Result<Self, Error> {
-        let messages = plan
-            .sources()
-            .map(|source| {
-                let Content::Text(text) = source.content() else {
-                    return Err(unsupported());
-                };
-                Ok(match source.kind() {
-                    Kind::System | Kind::Security | Kind::Agent => Message::System(text.into()),
-                    Kind::Effective => Message::User(text.into()),
-                    Kind::Final | Kind::Summary | Kind::Interrupted => Message::Assistant {
-                        content: Some(text.into()),
-                        tool_calls: Vec::new(),
-                    },
-                    _ => return Err(unsupported()),
-                })
-            })
-            .collect::<Result<_, Error>>()?;
+        let messages = plan.sources().map(message).collect::<Result<_, Error>>()?;
         let sources = plan
             .trace()
             .map(serde_json::to_value)
@@ -247,4 +237,19 @@ fn unsupported() -> Error {
         ErrorCode::InvalidRequest,
         "unsupported context source for text generation",
     )
+}
+
+pub(super) fn message(source: &context::ContextSource<'_>) -> Result<Message, Error> {
+    let Content::Text(text) = source.content() else {
+        return Err(unsupported());
+    };
+    Ok(match source.kind() {
+        Kind::System | Kind::Security | Kind::Agent => Message::System(text.into()),
+        Kind::Effective => Message::User(text.into()),
+        Kind::Final | Kind::Summary | Kind::Interrupted => Message::Assistant {
+            content: Some(text.into()),
+            tool_calls: Vec::new(),
+        },
+        _ => return Err(unsupported()),
+    })
 }

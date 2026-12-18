@@ -29,6 +29,7 @@ pub enum ErrorCode {
     DependencyUnavailable,
     ProviderCredentialMissing,
     ContextOverflow,
+    SummaryFailed,
     SessionBusy,
     IdempotencyConflict,
 }
@@ -50,6 +51,7 @@ impl ErrorCode {
             Self::DependencyUnavailable => "dependency_unavailable",
             Self::ProviderCredentialMissing => "provider_credential_missing",
             Self::ContextOverflow => "context_overflow",
+            Self::SummaryFailed => "summary_failed",
             Self::SessionBusy => "session_busy",
             Self::IdempotencyConflict => "idempotency_conflict",
         }

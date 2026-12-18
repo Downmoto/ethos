@@ -175,7 +175,7 @@ impl ActiveTurn {
         Ok(())
     }
 
-    async fn persist(&self, text: String, reasoning: bool) -> Result<(), Error> {
+    pub(super) async fn persist(&self, text: String, reasoning: bool) -> Result<(), Error> {
         let session = self.session;
         let turn = self.id;
         let mut rest = text.as_str();

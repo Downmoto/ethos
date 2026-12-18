@@ -3,6 +3,7 @@
 mod assembly;
 mod execution;
 mod outbound;
+mod summary;
 pub use assembly::{Assembly, Generation};
 pub use execution::ExecutionError;
 pub use outbound::PreparedCall;

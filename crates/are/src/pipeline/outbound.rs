@@ -29,33 +29,33 @@ impl PreparedCall<'_> {
 }
 
 impl PreparingTurn {
-    /// A shortfall leaves the turn preparing. No attempt is recorded until the
-    /// final request passes the caller's current authorisation check.
+    /// Compact older history as needed, rebuilding from the committed snapshot
+    /// after every summary. Every attempt passes through the same policy check.
     pub async fn prepare_generation<'a>(
         &'a self,
         system: Option<Instruction<'_>>,
         security: Instruction<'_>,
         stages: &'a dyn Middleware,
-        authorise: impl FnOnce(&ModelRequest) -> Result<(), Error>,
-    ) -> Result<Assembly<PreparedCall<'a>>, Error> {
-        match self.assemble(system, security).await? {
-            Assembly::NeedsSummary {
-                excess_tokens,
-                eligible_ranges,
-            } => Ok(Assembly::NeedsSummary {
-                excess_tokens,
-                eligible_ranges,
-            }),
-            Assembly::Ready(plan) => {
+        mut authorise: impl FnMut(&ModelRequest) -> Result<(), Error>,
+    ) -> Result<PreparedCall<'a>, Error> {
+        loop {
+            let mut pending = None;
+            let result = self
+                .build(system, security, async |request| {
+                    self.summarise(request, stages, &mut authorise, &mut pending)
+                        .await
+                })
+                .await;
+            if let Assembly::Ready(plan) = self.fail_on_error(result, pending).await? {
                 let result = self
                     .record_call(Purpose::Generation, *plan, stages, authorise)
                     .await;
-                self.fail_on_error(result).await.map(Assembly::Ready)
+                return self.fail_on_error(result, None).await;
             }
         }
     }
 
-    async fn record_call<'a>(
+    pub(super) async fn record_call<'a>(
         &'a self,
         purpose: Purpose,
         mut plan: Generation,

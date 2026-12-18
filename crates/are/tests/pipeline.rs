@@ -276,13 +276,10 @@ async fn assembly_uses_complete_history_and_requests_compaction_before_dropping_
     };
     let first = first.prepare(&chain).await.unwrap();
     let first_id = first.id();
-    let Assembly::Ready(call) = first
+    let call = first
         .prepare_generation(None, SECURITY, &chain, |_| Ok(()))
         .await
-        .unwrap()
-    else {
-        panic!()
-    };
+        .unwrap();
     let request_id = call.request_id().to_owned();
     let db = Connection::open(root.join(id.to_string()).join("workspace.sqlite")).unwrap();
     assert_eq!(
@@ -482,13 +479,10 @@ async fn outbound_checks_precede_the_atomic_snapshot_and_use_the_final_text() {
     }
 
     let accepted = prepare("accepted").await;
-    let Assembly::Ready(call) = accepted
+    let call = accepted
         .prepare_generation(None, SECURITY, &chain, |_| Ok(()))
         .await
-        .unwrap()
-    else {
-        panic!()
-    };
+        .unwrap();
     // A second preparation must leave the existing attempt intact.
     assert!(
         accepted
