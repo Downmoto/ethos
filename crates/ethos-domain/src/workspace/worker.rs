@@ -16,6 +16,7 @@ struct WorkState {
 
 /// One workspace's owner, bounded work, and shutdown tracking.
 pub struct WorkspaceCell {
+    id: super::WorkspaceId,
     owner: Mutex<Option<WorkspaceOwner>>,
     state: Mutex<WorkState>,
     drained: Condvar,
@@ -24,6 +25,7 @@ pub struct WorkspaceCell {
 impl WorkspaceCell {
     pub(super) fn new(owner: WorkspaceOwner) -> Self {
         Self {
+            id: owner.manifest().id,
             owner: Mutex::new(Some(owner)),
             state: Mutex::new(WorkState {
                 accepting: true,
@@ -31,6 +33,10 @@ impl WorkspaceCell {
             }),
             drained: Condvar::new(),
         }
+    }
+
+    pub fn id(&self) -> super::WorkspaceId {
+        self.id
     }
 
     /// Acquires queue capacity before spawning; accepted work survives caller cancellation.

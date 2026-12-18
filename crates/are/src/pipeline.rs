@@ -16,7 +16,13 @@ use ethos_domain::workspace::{
     turn::{TurnAdmission, TurnId, TurnUpdate},
     worker::WorkspaceCell,
 };
-use model_provider::generation::Message;
+use model_provider::generation::{FunctionCall, Message};
+
+/// Reserved for an authorised tool result in a later milestone.
+pub struct ToolResult {
+    pub call_id: String,
+    pub content: String,
+}
 use std::sync::Arc;
 
 /// In-process stages run outside the workspace worker.
@@ -27,6 +33,14 @@ pub trait Middleware: Send + Sync {
 
     /// Transform message content before the runtime checks policy and budget.
     fn pre_provider(&self, _purpose: Purpose, _messages: &mut [Message]) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Reserved for capability-enabled turns. These hooks grant no authority.
+    fn tool_request(&self, _call: &mut FunctionCall) -> Result<(), Error> {
+        Ok(())
+    }
+    fn tool_result(&self, _result: &mut ToolResult) -> Result<(), Error> {
         Ok(())
     }
 
@@ -60,6 +74,14 @@ impl Middleware for MiddlewareChain {
         self.stages
             .iter()
             .try_for_each(|stage| stage.pre_provider(purpose, messages))
+    }
+
+    fn tool_request(&self, call: &mut FunctionCall) -> Result<(), Error> {
+        self.stages.iter().try_for_each(|s| s.tool_request(call))
+    }
+
+    fn tool_result(&self, result: &mut ToolResult) -> Result<(), Error> {
+        self.stages.iter().try_for_each(|s| s.tool_result(result))
     }
 
     fn output(&self, text: String) -> Result<String, Error> {
@@ -159,6 +181,10 @@ impl QueuedTurn {
 impl PreparingTurn {
     pub fn id(&self) -> TurnId {
         self.turn.id
+    }
+
+    pub(crate) fn agent_mut(&mut self) -> &mut PreparedAgent {
+        &mut self.turn.agent
     }
 
     pub fn agent(&self) -> &PreparedAgent {

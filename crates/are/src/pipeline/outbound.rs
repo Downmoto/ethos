@@ -39,20 +39,37 @@ impl PreparingTurn {
         mut authorise: impl FnMut(&ModelRequest) -> Result<(), Error>,
     ) -> Result<PreparedCall<'a>, Error> {
         loop {
-            let mut pending = None;
-            let result = self
-                .build(system, security, async |request| {
-                    self.summarise(request, stages, &mut authorise, &mut pending)
-                        .await
-                })
-                .await;
-            if let Assembly::Ready(plan) = self.fail_on_error(result, pending).await? {
-                let result = self
-                    .record_call(Purpose::Generation, *plan, stages, authorise)
-                    .await;
-                return self.fail_on_error(result, None).await;
+            if let Some(call) = self
+                .prepare_next(system, security, stages, &mut authorise)
+                .await?
+            {
+                return Ok(call);
             }
         }
+    }
+
+    /// None means a summary was committed. Refresh request inputs before rebuilding.
+    pub(crate) async fn prepare_next<'a>(
+        &'a self,
+        system: Option<Instruction<'_>>,
+        security: Instruction<'_>,
+        stages: &'a dyn Middleware,
+        mut authorise: impl FnMut(&ModelRequest) -> Result<(), Error>,
+    ) -> Result<Option<PreparedCall<'a>>, Error> {
+        let mut pending = None;
+        let result = self
+            .build(system, security, async |request| {
+                self.summarise(request, stages, &mut authorise, &mut pending)
+                    .await
+            })
+            .await;
+        if let Assembly::Ready(plan) = self.fail_on_error(result, pending).await? {
+            let result = self
+                .record_call(Purpose::Generation, *plan, stages, authorise)
+                .await;
+            return self.fail_on_error(result, None).await.map(Some);
+        }
+        Ok(None)
     }
 
     pub(super) async fn record_call<'a>(

@@ -33,6 +33,7 @@ pub struct WorkspaceOwner {
     database: WorkspaceDatabase,
     path: PathBuf,
     _lock: File,
+    turn_changes: tokio::sync::watch::Sender<()>,
 }
 
 impl WorkspaceOwner {
@@ -99,6 +100,7 @@ impl WorkspaceOwner {
             database,
             path: published,
             _lock: lock,
+            turn_changes: tokio::sync::watch::channel(()).0,
         })
     }
 
@@ -148,6 +150,7 @@ impl WorkspaceOwner {
             database,
             path,
             _lock: lock,
+            turn_changes: tokio::sync::watch::channel(()).0,
         })
     }
 
@@ -288,6 +291,40 @@ impl WorkspaceOwner {
         self.database.get_session(self.manifest.id, id)
     }
 
+    /// Check for a replay before resolving a possibly changed agent or credential.
+    /// Admission repeats the check in its write transaction.
+    pub fn replay_turn(
+        &self,
+        session: SessionId,
+        key: &str,
+        text: &str,
+    ) -> Result<Option<TurnId>, Error> {
+        self.database.replay_turn(session, key, text)
+    }
+
+    pub fn turn(&self, session: SessionId, turn: TurnId) -> Result<super::turn::TurnStatus, Error> {
+        self.database.turn(session, turn)
+    }
+
+    /// Inspect terminal state without assembling the entire output.
+    pub fn turn_terminal(&self, session: SessionId, turn: TurnId) -> Result<bool, Error> {
+        self.database.turn_terminal(session, turn)
+    }
+
+    /// Notifications carry no data. Always read committed events by sequence.
+    pub fn turn_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.turn_changes.subscribe()
+    }
+
+    pub fn turn_events(
+        &self,
+        session: SessionId,
+        turn: TurnId,
+        after: Option<u64>,
+    ) -> Result<super::turn::EventPage, Error> {
+        self.database.turn_events(session, turn, after)
+    }
+
     /// Claims the session and records the original input and prepared definition together.
     pub fn admit_turn(
         &mut self,
@@ -321,7 +358,9 @@ impl WorkspaceOwner {
         summary: &SummaryDraft,
     ) -> Result<(), Error> {
         self.database
-            .complete_summary(session, turn, result, summary)
+            .complete_summary(session, turn, result, summary)?;
+        self.turn_changes.send_replace(());
+        Ok(())
     }
 
     /// Read the conversation while the workspace worker holds exclusive access.
@@ -357,12 +396,16 @@ impl WorkspaceOwner {
         turn: TurnId,
         update: TurnUpdate<'_>,
     ) -> Result<(), Error> {
-        self.database.update_turn(session, turn, update)
+        self.database.update_turn(session, turn, update)?;
+        self.turn_changes.send_replace(());
+        Ok(())
     }
 
     /// Reconcile unfinished work before accepting submissions after a restart.
     pub fn recover_turns(&mut self) -> Result<(), Error> {
-        self.database.recover_turns()
+        self.database.recover_turns()?;
+        self.turn_changes.send_replace(());
+        Ok(())
     }
 
     /// Adds an internal history row and advances the session revision together.

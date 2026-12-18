@@ -1,3 +1,4 @@
+mod support;
 use are::{
     PreparedAgent, limits,
     pipeline::{Middleware, MiddlewareChain},
@@ -12,8 +13,9 @@ use model_provider::provider::{OllamaProvider, Provider};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::DirBuilderExt, time::Duration};
+use support::read_request;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::AsyncWriteExt,
     net::TcpListener,
     time::{sleep, timeout},
 };
@@ -42,25 +44,6 @@ fn events(db: &Connection, kind: &str) -> Vec<Value> {
         .unwrap()
         .map(|s| serde_json::from_str(&s.unwrap()).unwrap())
         .collect()
-}
-
-async fn read_request(listener: &TcpListener) -> (BufReader<tokio::net::TcpStream>, Vec<u8>) {
-    let (socket, _) = listener.accept().await.unwrap();
-    let mut socket = BufReader::new(socket);
-    let mut length = None;
-    loop {
-        let mut header = String::new();
-        assert!(socket.read_line(&mut header).await.unwrap() > 0);
-        if header == "\r\n" {
-            break;
-        }
-        if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
-            length = Some(value.trim().parse::<usize>().unwrap());
-        }
-    }
-    let mut body = vec![0; length.unwrap()];
-    socket.read_exact(&mut body).await.unwrap();
-    (socket, body)
 }
 
 async fn exercise(

@@ -14,14 +14,20 @@ pub struct AreService {
     workspaces: WorkspaceHandle,
     startup_deadline: Instant,
     ready: bool,
+    handle: are::AreHandle,
 }
 
 impl AreService {
-    pub fn new(workspaces: WorkspaceHandle, startup_deadline: Instant) -> Self {
+    pub fn new(
+        workspaces: WorkspaceHandle,
+        startup_deadline: Instant,
+        handle: are::AreHandle,
+    ) -> Self {
         Self {
             workspaces,
             startup_deadline,
             ready: false,
+            handle,
         }
     }
 
@@ -76,7 +82,7 @@ impl Service for AreService {
     }
 
     fn health(&self) -> Result<(), Error> {
-        if self.ready {
+        if self.ready && self.handle.healthy() {
             Ok(())
         } else {
             Err(Error::new(
@@ -86,8 +92,9 @@ impl Service for AreService {
         }
     }
 
-    fn stop(&mut self, _deadline: Instant) -> Result<StopOutcome, Error> {
+    fn stop(&mut self, deadline: Instant) -> Result<StopOutcome, Error> {
         self.ready = false;
+        tokio::runtime::Handle::current().block_on(self.handle.shutdown(deadline))?;
         Ok(StopOutcome::Completed)
     }
 }

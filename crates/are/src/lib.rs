@@ -2,8 +2,7 @@
 //!
 //! The ARE owns admission, session concurrency, durable transitions, and typed
 //! middleware boundaries. Provider work and live subscribers run outside the
-//! workspace database worker. Runtime implementation follows durable storage
-//! and the context manager in the milestone sequence.
+//! workspace database worker.
 
 use ethos_core::{
     Error, ErrorCode,
@@ -18,6 +17,8 @@ use model_provider::provider::Provider;
 pub mod budget;
 pub mod limits;
 pub mod pipeline;
+mod runtime;
+pub use runtime::{AreHandle, Policy, Subscription, TextPolicy, TurnKey};
 
 /// Validated definition and instance configuration captured before admission.
 /// Deliberately omits Debug because it owns a credential snapshot.

@@ -118,3 +118,38 @@ pub enum HistoryContent {
     Reasoning(String),
     Interrupted,
 }
+
+/// Durable turn projection. Output remains partial until completion.
+#[derive(Debug, serde::Serialize)]
+pub struct TurnStatus {
+    pub state: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub terminal_cause: Option<String>,
+    pub output: String,
+    pub finish_reason: Option<String>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+impl TurnStatus {
+    pub fn terminal(&self) -> bool {
+        terminal(&self.state)
+    }
+}
+
+pub(super) fn terminal(state: &str) -> bool {
+    matches!(state, "completed" | "cancelled" | "failed" | "interrupted")
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct TurnEvent {
+    pub sequence: u64,
+    pub kind: String,
+    pub payload: serde_json::Value,
+}
+
+pub struct EventPage {
+    pub events: std::collections::VecDeque<TurnEvent>,
+    pub finished: bool,
+}

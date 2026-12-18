@@ -20,6 +20,7 @@ mod history;
 mod ledger;
 mod lifecycle;
 mod summaries;
+mod turns;
 
 const CONTEXT_SCHEMA: &str = concat!(
     include_str!("database/summaries.sql"),
@@ -258,27 +259,27 @@ impl WorkspaceDatabase {
         Ok(SessionPage { items, next_cursor })
     }
 
-    pub(super) fn admit_turn(
-        &mut self,
-        session: &Session,
+    pub(super) fn replay_turn(
+        &self,
+        session: SessionId,
+        key: &str,
+        text: &str,
+    ) -> Result<Option<TurnId>, Error> {
+        Self::replay(
+            &self.connection,
+            &session.to_string(),
+            key,
+            &encode_json(&TextEvent { text })?,
+        )
+    }
+
+    fn replay(
+        connection: &Connection,
+        session_id: &str,
         idempotency_key: &str,
         input: &str,
-        agent: &AgentDefinition,
-        provider: &Provider,
-    ) -> Result<TurnAdmission, Error> {
-        if idempotency_key.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::InvalidRequest,
-                "idempotency key must not be empty",
-            ));
-        }
-        let input = encode_json(&TextEvent { text: input })?;
-        let session_id = session.id.to_string();
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
-        let existing = tx
+    ) -> Result<Option<TurnId>, Error> {
+        let existing = connection
             .query_row(
                 "SELECT t.id, e.payload_json FROM turns t
              LEFT JOIN session_events e ON e.session_id = t.session_id AND e.turn_id = t.id
@@ -305,6 +306,32 @@ impl WorkspaceDatabase {
             let id = id
                 .parse()
                 .map_err(|_| Error::new(ErrorCode::InvalidConfig, "invalid stored turn ID"))?;
+            return Ok(Some(id));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn admit_turn(
+        &mut self,
+        session: &Session,
+        idempotency_key: &str,
+        input: &str,
+        agent: &AgentDefinition,
+        provider: &Provider,
+    ) -> Result<TurnAdmission, Error> {
+        if idempotency_key.trim().is_empty() {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "idempotency key must not be empty",
+            ));
+        }
+        let input = encode_json(&TextEvent { text: input })?;
+        let session_id = session.id.to_string();
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        if let Some(id) = Self::replay(&tx, &session_id, idempotency_key, &input)? {
             return Ok(TurnAdmission::Replay(id));
         }
         let active: Option<String> = tx
