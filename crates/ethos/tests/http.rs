@@ -2,7 +2,7 @@ use ethos_domain::workspace::{
     WorkspaceId, agent::AgentSpec, owner::WorkspaceOwner, session::SessionId,
 };
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
@@ -11,6 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[path = "support/network.rs"]
 mod network;
+
+#[path = "http/turn_lifecycle.rs"]
+mod turn_lifecycle;
 
 fn home() -> std::path::PathBuf {
     static NEXT_HOME: AtomicUsize = AtomicUsize::new(0);
@@ -107,6 +110,18 @@ fn response_with_precondition(
     body: Option<&str>,
     if_match: Option<&str>,
 ) -> (u16, serde_json::Value, String) {
+    let headers = if_match.map(|value| ("If-Match", value));
+    response_with_headers(port, method, path, authorization, body, headers.as_slice())
+}
+
+fn response_with_headers(
+    port: u16,
+    method: &str,
+    path: &str,
+    authorization: Option<&str>,
+    body: Option<&str>,
+    headers: &[(&str, &str)],
+) -> (u16, serde_json::Value, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -125,8 +140,8 @@ fn response_with_precondition(
     if let Some(value) = authorization {
         write!(stream, "Authorization: {value}\r\n").unwrap();
     }
-    if let Some(value) = if_match {
-        write!(stream, "If-Match: {value}\r\n").unwrap();
+    for (name, value) in headers {
+        write!(stream, "{name}: {value}\r\n").unwrap();
     }
     write!(stream, "\r\n").unwrap();
     if let Some(body) = body {
@@ -144,7 +159,13 @@ fn response_with_precondition(
         .unwrap()
         .parse()
         .unwrap();
-    (status, serde_json::from_str(body).unwrap(), head.to_owned())
+    let value = if status == 204 {
+        assert!(body.is_empty());
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(body).unwrap()
+    };
+    (status, value, head.to_owned())
 }
 
 fn header<'a>(headers: &'a str, name: &str) -> &'a str {
@@ -200,6 +221,20 @@ fn workspace_get_checks_identity_and_isolation() {
     );
     wait_ready(&path, &mut owner);
 
+    for route in ["/v1/usage", "/v1/usage/requests"] {
+        let (status, error) = get(port, route, Some(&authorization));
+        assert_eq!(status, 503);
+        assert_eq!(error["error"]["code"], "workspace_isolated");
+        assert_eq!(
+            get(
+                port,
+                &format!("{route}?workspace_id={good_id}"),
+                Some(&authorization)
+            )
+            .0,
+            200
+        );
+    }
     let (status, body, headers) = response(
         port,
         "GET",
@@ -1873,5 +1908,577 @@ fn unexpected_api_exit_fails_the_owner_closed() {
             .unwrap()
             .clean_shutdown
     );
+    fs::remove_dir_all(path).unwrap();
+}
+
+fn start_turn_daemon(path: &Path) -> Running {
+    start_turn_daemon_with(path, &mut Command::new(env!("CARGO_BIN_EXE_ethos")))
+}
+
+fn start_turn_daemon_with(path: &Path, command: &mut Command) -> Running {
+    let mut owner = Running(
+        command
+            .arg("--home")
+            .arg(path)
+            .arg("run")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_ready(path, &mut owner);
+    owner
+}
+
+struct TurnFixture {
+    workspace_id: WorkspaceId,
+    path: std::path::PathBuf,
+    port: u16,
+    authorization: String,
+    session: SessionId,
+    other: SessionId,
+    route: String,
+    provider: TcpListener,
+}
+
+fn turn_fixture() -> TurnFixture {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    // Leave generation pending so the session stays busy until cancellation.
+    let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(path.join("config.toml"))
+        .unwrap();
+    writeln!(
+        config,
+        "\n[ollama]\nbase_url = \"http://{}/v1\"",
+        provider.local_addr().unwrap()
+    )
+    .unwrap();
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let mut workspace = WorkspaceOwner::create(&path.join("workspaces"), "Research").unwrap();
+    let workspace_id = workspace.manifest().id;
+    let agent = workspace
+        .create_agent(AgentSpec {
+            name: "Assistant".into(),
+            model: "ollama/fixture".into(),
+            options: Default::default(),
+            capabilities: vec![],
+        })
+        .unwrap();
+    let session = workspace.create_session(None, agent.id).unwrap().id;
+    let other = workspace.create_session(None, agent.id).unwrap().id;
+    workspace.close().unwrap();
+    TurnFixture {
+        workspace_id,
+        path,
+        port,
+        authorization,
+        session,
+        other,
+        route: format!("/v1/workspaces/{workspace_id}/sessions/{session}/turns"),
+        provider,
+    }
+}
+
+#[test]
+fn malformed_stored_credential_rejects_admission_without_blaming_the_message() {
+    let f = turn_fixture();
+    assert!(
+        invoke(
+            &f.path,
+            &["provider", "credential", "set", "ollama", "fixture"]
+        )
+        .status
+        .success()
+    );
+    fs::write(
+        f.path.join("secrets/providers/ollama"),
+        b"private-fixture\n",
+    )
+    .unwrap();
+    let mut owner = start_turn_daemon(&f.path);
+    let auth = Some(f.authorization.as_str());
+    let (status, body, _) = response_with_headers(
+        f.port,
+        "POST",
+        &f.route,
+        auth,
+        Some(r#"{"content":"hello"}"#),
+        &[("Idempotency-Key", "first")],
+    );
+    assert_eq!(status, 503);
+    assert_eq!(body["error"]["code"], "provider_credential_invalid");
+    assert!(!body.to_string().contains("private-fixture"));
+    let history = format!("{}/events", f.route.strip_suffix("/turns").unwrap());
+    assert_eq!(
+        get(f.port, &history, auth).1["items"],
+        serde_json::json!([])
+    );
+    assert!(invoke(&f.path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(f.path).unwrap();
+}
+
+#[test]
+fn turn_routes_require_auth_and_preserve_session_scoped_replay_and_cancellation() {
+    let TurnFixture {
+        path,
+        port,
+        authorization,
+        session,
+        other,
+        route,
+        provider: _provider,
+        ..
+    } = turn_fixture();
+    let mut owner = start_turn_daemon(&path);
+    let auth = Some(authorization.as_str());
+    let submit = |headers: &[(&str, &str)], body: &str| {
+        response_with_headers(port, "POST", &route, auth, Some(body), headers)
+    };
+    let key = ("Idempotency-Key", "first");
+    let input = r#"{"content":"hello"}"#;
+    assert_eq!(request(port, "POST", &route, None).0, 401);
+    for headers in [vec![], vec![("Idempotency-Key", " ")], vec![key, key]] {
+        assert_eq!(submit(&headers, input).0, 400);
+    }
+    assert_eq!(submit(&[key], r#"{"content":[]}"#).0, 400);
+    assert_eq!(submit(&[key], r#"{"content":"hi","model":"other"}"#).0, 400);
+    let oversized = serde_json::json!({"content": "a".repeat(64 * 1024)}).to_string();
+    assert_eq!(submit(&[key], &oversized).0, 413);
+    let (code, created, headers) = submit(&[key], input);
+    assert_eq!(code, 202, "{created}");
+    let location = header(&headers, "location");
+    assert_eq!(
+        location,
+        format!("{route}/{}", created["id"].as_str().unwrap())
+    );
+    let (code, replay, headers) = submit(&[key], input);
+    assert_eq!(code, 202);
+    assert_eq!(replay, created);
+    assert_eq!(header(&headers, "location"), location);
+    let (code, conflict, _) = submit(&[key], r#"{"content":"different"}"#);
+    assert_eq!(code, 409);
+    assert_eq!(conflict["error"]["code"], "idempotency_conflict");
+    let (code, busy, _) = submit(&[("Idempotency-Key", "second")], input);
+    assert_eq!(code, 409);
+    assert_eq!(busy["error"]["code"], "session_busy");
+
+    let wrong = location.replace(&session.to_string(), &other.to_string());
+    assert_eq!(get(port, &wrong, auth).0, 404);
+    assert_eq!(
+        request(port, "POST", &format!("{wrong}/cancel"), auth).0,
+        404
+    );
+    let cancel = format!("{location}/cancel");
+    assert_eq!(get(port, location, None).0, 401);
+    assert_eq!(request(port, "POST", &cancel, None).0, 401);
+    for _ in 0..2 {
+        assert_eq!(request(port, "POST", &cancel, auth).0, 204);
+    }
+    let (code, status) = get(port, location, auth);
+    assert_eq!(code, 200);
+    assert_eq!(status["state"], "cancelled");
+    assert!(status["created_at"].is_string());
+    assert!(status["updated_at"].is_string());
+    assert_eq!(submit(&[key], input).1, created);
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
+}
+
+// HTTP/1.0 gives us a close-delimited body without a chunk decoder.
+fn open_events(f: &TurnFixture, path: &str, after: Option<u64>) -> BufReader<TcpStream> {
+    let mut socket = TcpStream::connect(("127.0.0.1", f.port)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(
+        socket,
+        "GET {path} HTTP/1.0\r\nHost: localhost\r\nAuthorization: {}\r\n",
+        f.authorization
+    )
+    .unwrap();
+    if let Some(id) = after {
+        write!(socket, "Last-Event-ID: {id}\r\n").unwrap();
+    }
+    write!(socket, "\r\n").unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+    }
+    assert!(headers.starts_with("HTTP/1.0 200"), "{headers}");
+    assert_eq!(header(&headers, "content-type"), "text/event-stream");
+    assert_eq!(header(&headers, "x-accel-buffering"), "no");
+    reader
+}
+
+fn read_frame(reader: &mut BufReader<TcpStream>) -> Option<(u64, String, serde_json::Value)> {
+    let mut frame = String::new();
+    while !frame.ends_with("\n\n") {
+        if reader.read_line(&mut frame).unwrap() == 0 {
+            assert!(frame.is_empty());
+            return None;
+        }
+    }
+    Some((
+        header(&frame, "id").parse().unwrap(),
+        header(&frame, "event").to_owned(),
+        serde_json::from_str(header(&frame, "data")).unwrap(),
+    ))
+}
+
+#[test]
+fn turn_events_follow_resume_and_replay_after_restart() {
+    let f = turn_fixture();
+    let mut owner = start_turn_daemon(&f.path);
+    let auth = Some(f.authorization.as_str());
+    let submit = |key| {
+        let (code, _, headers) = response_with_headers(
+            f.port,
+            "POST",
+            &f.route,
+            auth,
+            Some(r#"{"content":"hello\nworld"}"#),
+            &[("Idempotency-Key", key)],
+        );
+        assert_eq!(code, 202);
+        header(&headers, "location").to_owned()
+    };
+    let first = submit("first");
+    let events = format!("{first}/events");
+    assert_eq!(get(f.port, &events, None).0, 401);
+    let cursor = "Last-Event-ID";
+    for invalid in [
+        vec![(cursor, "")],
+        vec![(cursor, "+1")],
+        vec![(cursor, "abc")],
+        vec![(cursor, "18446744073709551616")],
+        vec![(cursor, "1"), (cursor, "2")],
+    ] {
+        assert_eq!(
+            response_with_headers(f.port, "GET", &events, auth, None, &invalid).0,
+            400
+        );
+    }
+    let mut live = open_events(&f, &events, None);
+    let (id, kind, payload) = read_frame(&mut live).unwrap();
+    assert_eq!(kind, "user_input_original");
+    assert_eq!(payload["text"], "hello\nworld");
+    drop(live);
+    let mut resumed = open_events(&f, &events, Some(id));
+    assert_eq!(
+        request(f.port, "POST", &format!("{first}/cancel"), auth).0,
+        204
+    );
+    let frames: Vec<_> = std::iter::from_fn(|| read_frame(&mut resumed)).collect();
+    let mut last = id;
+    for (sequence, _, _) in &frames {
+        assert_eq!(*sequence, last + 1);
+        last = *sequence;
+    }
+    let terminal = frames.last().unwrap();
+    assert_eq!(terminal.1, "turn_state");
+    assert_eq!(terminal.2["state"], "cancelled");
+    let mut replay = open_events(&f, &events, Some(id));
+    assert!(std::iter::from_fn(|| read_frame(&mut replay)).eq(frames));
+    assert!(read_frame(&mut open_events(&f, &events, Some(last))).is_none());
+
+    let second = submit("second");
+    let events = format!("{second}/events");
+    assert_eq!(
+        response_with_headers(
+            f.port,
+            "GET",
+            &events,
+            auth,
+            None,
+            &[(cursor, &last.to_string())]
+        )
+        .0,
+        422
+    );
+    let mut active = open_events(&f, &events, None);
+    let (start, _, _) = read_frame(&mut active).unwrap();
+    owner.0.kill().unwrap();
+    owner.0.wait().unwrap();
+    let mut restarted = start_turn_daemon(&f.path);
+    let mut recovered = open_events(&f, &events, Some(start));
+    let (_, kind, terminal) = std::iter::from_fn(|| read_frame(&mut recovered))
+        .last()
+        .unwrap();
+    assert_eq!(kind, "turn_state");
+    assert_eq!(terminal["state"], "interrupted");
+    assert_eq!(terminal["cause"], "restart");
+    assert!(invoke(&f.path, &["stop"]).status.success());
+    assert!(restarted.0.wait().unwrap().success());
+    fs::remove_dir_all(f.path).unwrap();
+}
+
+#[test]
+fn session_history_pages_raw_events_and_context_tracks_the_admitted_revision() {
+    let f = turn_fixture();
+    let mut workspace = WorkspaceOwner::open(&f.path.join("workspaces"), f.workspace_id).unwrap();
+    let mut session = workspace.session(f.session).unwrap();
+    for _ in 0..100 {
+        session = workspace
+            .append_session_event(f.session, session.revision, "note", r#"{"text":"earlier"}"#)
+            .unwrap();
+    }
+    let agent = workspace.agent(session.agent_id).unwrap();
+    workspace.close().unwrap();
+    let mut daemon = start_turn_daemon(&f.path);
+    let auth = Some(f.authorization.as_str());
+    let events = format!("{}/events", f.route.strip_suffix("/turns").unwrap());
+    assert_eq!(get(f.port, &events, None).0, 401);
+    for cursor in ["0", "-1", "abc", "9223372036854775808", "1&cursor=2"] {
+        assert_eq!(
+            get(f.port, &format!("{events}?cursor={cursor}"), auth).0,
+            400
+        );
+    }
+    let (code, page) = get(f.port, &events, auth);
+    assert_eq!(code, 200);
+    assert_eq!(page["items"].as_array().unwrap().len(), 100);
+    assert_eq!(page["items"][0]["payload"]["text"], "earlier");
+    assert!(page["items"][0]["turn_id"].is_null());
+    assert!(page["next_cursor"].is_null());
+    let (code, turn, headers) = response_with_headers(
+        f.port,
+        "POST",
+        &f.route,
+        auth,
+        Some(r#"{"content":"private input"}"#),
+        &[("Idempotency-Key", "context")],
+    );
+    assert_eq!(code, 202);
+    let location = header(&headers, "location");
+    let context = format!("{location}/context");
+    assert_eq!(get(f.port, &context, None).0, 401);
+    let other = |url: &str| url.replace(&f.session.to_string(), &f.other.to_string());
+    assert_eq!(get(f.port, &other(&context), auth).0, 404);
+    assert_eq!(
+        get(f.port, &other(&events), auth).1["items"],
+        serde_json::json!([])
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let snapshot = loop {
+        let (code, view) = get(f.port, &context, auth);
+        assert_eq!(code, 200, "{view}");
+        if !view["requests"].as_array().unwrap().is_empty() {
+            break view;
+        }
+        assert!(Instant::now() < deadline, "no generation snapshot");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(snapshot["current_revision"], agent.revision.to_string());
+    assert_eq!(snapshot["snapshot_revision"], snapshot["current_revision"]);
+    assert!(!snapshot.to_string().contains("private input"));
+    let generation = &snapshot["requests"][0];
+    assert_eq!(generation["purpose"], "generation");
+    assert!(generation["input_tokens"].is_null());
+    assert!(
+        generation["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["kind"] == "effective" && s["decision"] == "included")
+    );
+    assert_eq!(
+        request(f.port, "POST", &format!("{location}/cancel"), auth).0,
+        204
+    );
+    let page = get(f.port, &events, auth).1;
+    assert_eq!(page["next_cursor"], 100);
+    let tail = get(f.port, &format!("{events}?cursor=100"), auth).1;
+    assert!(tail["next_cursor"].is_null());
+    let items = tail["items"].as_array().unwrap();
+    assert_eq!(items[0]["payload"]["text"], "private input");
+    for (index, event) in items.iter().enumerate() {
+        assert_eq!(event["sequence"], 101 + index);
+        assert_eq!(event["turn_id"], turn["id"]);
+    }
+    assert_eq!(items.last().unwrap()["payload"]["state"], "cancelled");
+    let (code, _, _) = response_with_precondition(
+        f.port,
+        "PUT",
+        &format!("/v1/workspaces/{}/agents/{}", f.workspace_id, agent.id),
+        auth,
+        Some(r#"{"name":"Changed","model":"ollama/fixture","options":{},"capabilities":[]}"#),
+        Some(&format!("\"{}\"", agent.revision)),
+    );
+    assert_eq!(code, 200);
+    let changed = get(f.port, &context, auth).1;
+    assert_eq!(changed["snapshot_revision"], snapshot["snapshot_revision"]);
+    assert!(changed["current_revision"].is_string());
+    assert_ne!(changed["current_revision"], changed["snapshot_revision"]);
+    assert!(invoke(&f.path, &["stop"]).status.success());
+    assert!(daemon.0.wait().unwrap().success());
+    fs::remove_dir_all(f.path).unwrap();
+}
+
+// Seed historical prices and missing observations without contacting a provider.
+fn usage_workspace(root: &Path, name: &str) -> (WorkspaceId, String, SessionId) {
+    let mut workspace = WorkspaceOwner::create(root, name).unwrap();
+    let id = workspace.manifest().id;
+    let agent = workspace
+        .create_agent(AgentSpec {
+            name: "Assistant".into(),
+            model: "ollama/fixture".into(),
+            options: Default::default(),
+            capabilities: vec![],
+        })
+        .unwrap();
+    let project = workspace.create_project("Notes").unwrap().id;
+    let session = workspace
+        .create_session(Some(project), agent.id)
+        .unwrap()
+        .id;
+    workspace.close().unwrap();
+    let mut db =
+        rusqlite::Connection::open(root.join(id.to_string()).join("workspace.sqlite")).unwrap();
+    let tx = db.transaction().unwrap();
+    // Identical request IDs in separate workspaces exercise the compound cursor.
+    for n in 0..50 {
+        tx.execute("INSERT INTO model_requests
+            (id,project_id,session_id,purpose,provider_id,model_name,api_surface,state,started_at,
+             input_tokens,output_tokens,cached_input_tokens,reasoning_output_tokens,
+             input_tokens_estimate,output_tokens_estimate,estimated_cost_usd,cost_basis,metadata_source,metadata_revision)
+            VALUES (?1,?2,?3,'generation','openai','team/model','chat','completed','2026-01-01T00:00:00.000Z',
+                    10,4,2,1,12,6,0.125,'provider_usage','models.dev','rev-1')",
+            rusqlite::params![format!("00000000-0000-4000-8000-{n:012}"),project.to_string(),session.to_string()]).unwrap();
+    }
+    tx.execute("INSERT INTO model_requests
+        (id,project_id,session_id,purpose,provider_id,model_name,api_surface,state,started_at,
+         input_tokens_estimate,output_tokens_estimate,estimated_cost_usd,cost_basis)
+        VALUES ('00000000-0000-4000-8000-000000000050',?1,?2,'summary','openai','team/model','chat','completed',
+                '2026-01-02T00:00:00.000Z',20,5,0.25,'estimated_usage')",
+        rusqlite::params![project.to_string(),session.to_string()]).unwrap();
+    tx.execute_batch("INSERT INTO model_requests
+        (id,project_id,purpose,provider_id,model_name,api_surface,state,started_at,input_tokens_estimate,estimated_cost_usd,cost_basis)
+        VALUES ('00000000-0000-4000-8000-000000000051','default','generation','ollama','team/model','chat','unknown','2026-01-03T00:00:00.000Z',7,NULL,'unknown'),
+               ('00000000-0000-4000-8000-000000000052','default','generation','openai','other','chat','completed','2026-01-04T00:00:00.000Z',8,0.5,'partial')").unwrap();
+    tx.commit().unwrap();
+    (id, project.to_string(), session)
+}
+
+#[test]
+fn usage_filters_and_pages_reconcile_across_workspace_ledgers() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let auth = Some(authorization.as_str());
+    let root = path.join("workspaces");
+    let (one, project, session) = usage_workspace(&root, "One");
+    let (two, _, _) = usage_workspace(&root, "Two");
+    let mut daemon = start_turn_daemon(&path);
+    let read = |url: &str| {
+        let (code, value) = get(port, url, auth);
+        assert_eq!(code, 200, "{url} {value}");
+        value
+    };
+    for route in ["/v1/usage", "/v1/usage/requests"] {
+        assert_eq!(get(port, route, None).0, 401);
+        for invalid in [
+            "workspace_id=bad",
+            "session_id=bad",
+            "project_id=bad",
+            "model=bad",
+            "until=2026-02-30T00:00:00Z",
+            "from=2026-01-02T00:00:00Z&until=2026-01-01T00:00:00Z",
+            "from=2026-01-01T00:00:00.0001Z",
+            "cursor=bad",
+            "unexpected=yes",
+        ] {
+            assert_eq!(
+                get(port, &format!("{route}?{invalid}"), auth).0,
+                400,
+                "{invalid}"
+            );
+        }
+    }
+    let totals = read("/v1/usage");
+    assert_eq!(totals["requests"], 106);
+    assert_eq!(totals["summary_requests"], 2);
+    assert_eq!(totals["missing_usage_requests"], 6);
+    assert_eq!(totals["missing_cost_requests"], 2);
+    assert_eq!(totals["estimated_usage_cost_requests"], 2);
+    assert_eq!(totals["partial_cost_requests"], 2);
+    assert_eq!(totals["input_tokens"], 1000);
+    assert_eq!(totals["estimated_cost_usd"], 14.0);
+    let first = read("/v1/usage/requests");
+    let mut rows = first["items"].as_array().unwrap().clone();
+    assert_eq!(rows.len(), 100);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let second = read(&format!("/v1/usage/requests?cursor={cursor}"));
+    assert!(second["next_cursor"].is_null());
+    rows.extend_from_slice(second["items"].as_array().unwrap());
+    assert_eq!(rows.len(), 106);
+    let key = |r: &serde_json::Value| (r["workspace_id"].to_string(), r["request_id"].to_string());
+    assert!(rows.windows(2).all(|pair| key(&pair[0]) < key(&pair[1])));
+    assert_eq!(rows[0]["metadata_revision"], "rev-1");
+    assert_eq!(rows[0]["metadata_source"], "models.dev");
+    assert_eq!(rows[50]["purpose"], "summary");
+    assert_eq!(rows[50]["missing_usage"], true);
+    assert_eq!(rows[51]["missing_cost"], true);
+    assert_eq!(rows[52]["partial_cost"], true);
+    for field in [
+        "input_tokens",
+        "output_tokens",
+        "cached_input_tokens",
+        "reasoning_output_tokens",
+        "input_tokens_estimate",
+        "output_tokens_estimate",
+    ] {
+        assert_eq!(
+            totals[field],
+            rows.iter().filter_map(|r| r[field].as_u64()).sum::<u64>()
+        );
+    }
+    assert_eq!(
+        totals["estimated_cost_usd"],
+        rows.iter()
+            .filter_map(|r| r["estimated_cost_usd"].as_f64())
+            .sum::<f64>()
+    );
+    for (filter, count) in [
+        (format!("workspace_id={one}"), 53),
+        (format!("project_id={project}"), 51),
+        (format!("session_id={session}"), 51),
+        (format!("workspace_id={two}&session_id={session}"), 0),
+        ("project_id=default".into(), 4),
+        ("model=ollama/team/model".into(), 2),
+        (
+            format!(
+                "workspace_id={one}&project_id={project}&session_id={session}&model=openai/team/model&from=2026-01-01T19:00:00-05:00&until=2026-01-03T00:00:00Z"
+            ),
+            1,
+        ),
+        ("until=2026-01-02T00:00:00Z".into(), 100),
+    ] {
+        assert_eq!(
+            read(&format!("/v1/usage?{filter}"))["requests"],
+            count,
+            "{filter}"
+        );
+        let page = read(&format!("/v1/usage/requests?{filter}"));
+        assert_eq!(page["items"].as_array().unwrap().len(), count);
+        assert!(page["next_cursor"].is_null());
+    }
+    let local = read("/v1/usage?model=ollama/team/model");
+    assert!(local["estimated_cost_usd"].is_null());
+    assert!(local["input_tokens"].is_null());
+    assert_eq!(local["input_tokens_estimate"], 14);
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(daemon.0.wait().unwrap().success());
     fs::remove_dir_all(path).unwrap();
 }

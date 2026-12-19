@@ -9,9 +9,9 @@ use ethos_core::{
     metadata_cache::provider::{self as cache, CachedProviderMetadata},
     provider_credentials,
 };
-use model_provider::provider::{OllamaProvider, Provider, ProviderId};
+use model_provider::provider::{Provider, ProviderId};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -32,7 +32,7 @@ enum CredentialSource {
 #[derive(Clone)]
 pub(super) struct Discovery {
     pub home: PathBuf,
-    pub ollama: OllamaProvider,
+    pub providers: BTreeMap<ProviderId, Provider>,
     pub workspaces: WorkspaceHandle,
 }
 
@@ -55,23 +55,20 @@ impl Discovery {
                 "model name must not be empty",
             ));
         }
-        if let Provider::Ollama(ollama) = &provider {
+        if provider.discovery().is_some() {
             let source = provider.url().map_err(|_| worker_error())?;
             let seen = snapshot
                 .state
                 .lock()
                 .unwrap()
                 .providers
-                .get(&model)
+                .get(&(provider.id(), model.clone()))
                 .is_some_and(|record| record.source == source.as_str());
             if !seen {
-                let selected = Self {
-                    ollama: ollama.clone(),
-                    ..self.clone()
-                };
-                let _ = selected
+                let _ = self
                     .refresh_model(
                         snapshot,
+                        &provider,
                         &model,
                         CredentialSource::Captured(credential),
                         cancel,
@@ -83,7 +80,7 @@ impl Discovery {
         snapshot_for(snapshot, &provider, &model)
     }
 
-    async fn saved_models(&self) -> Result<(BTreeSet<String>, bool), Error> {
+    async fn saved_models(&self) -> Result<(BTreeSet<(ProviderId, String)>, bool), Error> {
         let mut models = BTreeSet::new();
         let mut failed = false;
         for workspace in self.workspaces.list()? {
@@ -99,8 +96,10 @@ impl Discovery {
                 }
             };
             for agent in agents.items {
-                if let Ok((ProviderId::Ollama, model)) = agent.selected_model() {
-                    models.insert(model.to_owned());
+                if let Ok((id, model)) = agent.selected_model()
+                    && self.providers.contains_key(&id)
+                {
+                    models.insert((id, model.to_owned()));
                 }
             }
         }
@@ -130,7 +129,7 @@ impl Discovery {
                 .providers
                 .retain(|name, _| models.contains(name));
         }
-        for model in models {
+        for (id, model) in models {
             if Instant::now() >= deadline || *cancel.borrow() {
                 failed = true;
                 break;
@@ -138,6 +137,7 @@ impl Discovery {
             let result = self
                 .refresh_model(
                     snapshot,
+                    &self.providers[&id],
                     &model,
                     CredentialSource::Stored,
                     cancel.clone(),
@@ -165,13 +165,14 @@ impl Discovery {
     async fn refresh_model(
         &self,
         snapshot: &MetadataHandle,
+        provider: &Provider,
         model: &str,
         key: CredentialSource,
         cancel: watch::Receiver<bool>,
         deadline: Instant,
     ) -> Result<(), Error> {
         let home = self.home.clone();
-        let provider = Provider::Ollama(self.ollama.clone());
+        let selected = provider.clone();
         let source = provider.url().map_err(|_| worker_error())?.to_string();
         let name = model.to_owned();
         let loaded = tokio::task::spawn_blocking(move || {
@@ -180,7 +181,7 @@ impl Discovery {
                     path: home,
                     source: Source::Argument,
                 },
-                &provider,
+                &selected,
                 &name,
             )
         })
@@ -191,11 +192,14 @@ impl Discovery {
                     tracing::warn!(code = %error.code, "saved model cache could not be loaded");
                     None
                 });
-                let result = self.discover_and_save(model, key, cancel, deadline).await;
+                let result = self
+                    .discover_and_save(provider, model, key, cancel, deadline)
+                    .await;
                 (cached, result)
             }
             Err(_) => (None, Err(worker_error())),
         };
+        let model_key = (provider.id(), model.to_owned());
         let mut state = snapshot.state.lock().unwrap();
         let (cached, result) = match result {
             Ok(fresh) => (Some(Arc::new(fresh)), Ok(())),
@@ -203,7 +207,7 @@ impl Discovery {
                 let retained = cached.map(Arc::new).or_else(|| {
                     state
                         .providers
-                        .get(model)
+                        .get(&model_key)
                         .filter(|previous| previous.source == source)
                         .and_then(|previous| previous.cached.clone())
                 });
@@ -212,7 +216,7 @@ impl Discovery {
         };
         let failure = result.as_ref().err().map(|error| error.code);
         state.providers.insert(
-            model.to_owned(),
+            model_key,
             ProviderSnapshot {
                 source,
                 cached,
@@ -224,6 +228,7 @@ impl Discovery {
 
     async fn discover_and_save(
         &self,
+        provider: &Provider,
         model: &str,
         key: CredentialSource,
         mut cancel: watch::Receiver<bool>,
@@ -232,17 +237,19 @@ impl Discovery {
         if *cancel.borrow() || Instant::now() >= deadline {
             return Err(worker_error());
         }
+        let discovery = provider.discovery().ok_or_else(worker_error)?;
         let credential = match key {
             CredentialSource::Captured(credential) => credential,
             CredentialSource::Stored => {
                 let home = self.home.clone();
+                let selected = provider.clone();
                 tokio::task::spawn_blocking(move || {
-                    provider_credentials::read(
+                    provider_credentials::for_discovery(
                         &Home {
                             path: home,
                             source: Source::Argument,
                         },
-                        "ollama",
+                        &selected,
                     )
                 })
                 .await
@@ -251,10 +258,9 @@ impl Discovery {
         };
         let credential = credential.as_ref().map(|credential| credential.as_bytes());
         #[cfg(not(feature = "test-fixtures"))]
-        let discovery = self.ollama.discover_until(model, credential, deadline);
+        let discovery = discovery.discover_until(model, credential, deadline);
         #[cfg(feature = "test-fixtures")]
-        let discovery =
-            crate::fixtures::ollama_discovery(&self.ollama, model, credential, deadline);
+        let discovery = crate::fixtures::provider_discovery(discovery, model, credential, deadline);
         if *cancel.borrow() {
             return Err(worker_error());
         }
@@ -264,14 +270,13 @@ impl Discovery {
             result = discovery => result.map_err(|error| Error::new(ErrorCode::Unavailable, error.message))?,
         };
         let home = self.home.clone();
-        let provider = self.ollama.clone();
+        let provider = provider.clone();
         tokio::task::spawn_blocking(move || {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(|_| worker_error())?
                 .as_secs();
-            let candidate =
-                CachedProviderMetadata::new(&Provider::Ollama(provider), metadata, now)?;
+            let candidate = CachedProviderMetadata::new(&provider, metadata, now)?;
             cache::save(
                 &Home {
                     path: home,
@@ -293,10 +298,10 @@ pub(super) fn snapshot_for(
 ) -> Result<ModelMetadataSnapshot, Error> {
     let source = provider.url().map_err(|_| worker_error())?;
     let state = snapshot.state.lock().unwrap();
-    let record = if matches!(provider, Provider::Ollama(_)) {
+    let record = if provider.discovery().is_some() {
         state
             .providers
-            .get(model)
+            .get(&(provider.id(), model.to_owned()))
             .filter(|record| record.source == source.as_str())
     } else {
         None

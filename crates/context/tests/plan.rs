@@ -219,7 +219,7 @@ fn receipt(id: &str) -> ToolReceipt<'_> {
 
 #[test]
 fn keeps_exchanges_for_two_following_turns_and_reduces_early_only_under_pressure() {
-    let result = "x".repeat(500);
+    let result = "x".repeat(2000);
     let tool = [
         record("ask", Event::Effective("edit")),
         record("call", exchange(Some(&result))),
@@ -326,7 +326,7 @@ fn optional_sources_yield_to_history_and_history_requires_compaction() {
         plan.trace()
             .any(|t| t.decision == Decision::OptionalOverflow)
     );
-    assert_eq!(plan.sources().last().unwrap().trace().selected_tokens, 12);
+    assert_eq!(plan.sources().last().unwrap().trace().selected_tokens, 6);
     req.input_budget_tokens -= 1;
     assert_eq!(
         req.build(&ByteEstimate).unwrap_err(),
@@ -442,7 +442,7 @@ fn two_adapters_render_the_same_ordered_plan() {
 
 #[test]
 fn missing_or_mismatched_receipts_never_replace_tool_output() {
-    let text = "x".repeat(512);
+    let text = "x".repeat(2048);
     let tool = Exchange::new("patch", "c", "{}", Some(&text))
         .unwrap()
         .consumed_by("request")
@@ -572,7 +572,7 @@ fn executed_tools_remain_required_until_a_successful_request_consumes_them() {
     let pending = Exchange::new("patch", "c", "{}", None).unwrap();
     assert_eq!(pending.state(), ToolState::Requested);
     assert!(pending.consumed_by("response").is_err());
-    let text = "x".repeat(500);
+    let text = "x".repeat(2000);
     let executed = Exchange::new("patch", "c", "{}", Some(&text))
         .unwrap()
         .with_receipt(receipt("c"));
@@ -644,7 +644,7 @@ fn only_completed_ranges_are_candidates_and_interruption_only_history_overflows(
         active(&now),
     ];
     let mut req = request(&turns);
-    req.input_budget_tokens = 75;
+    req.input_budget_tokens = 36;
     let PlanError::NeedsSummary {
         eligible_ranges, ..
     } = req.build(&ByteEstimate).unwrap_err()
@@ -711,18 +711,18 @@ async fn compaction_merges_adjacent_chunks_after_rechecking_each_commit() {
         active(&now),
     ];
     let mut req = request(&turns);
-    req.input_budget_tokens = 48; // 36 mandatory plus one short summary
+    req.input_budget_tokens = 26; // 20 mandatory plus one short summary
     let calls = std::cell::Cell::new(0);
     let commits = std::cell::Cell::new(0);
     let summaries = req
         .compact(
             &ByteEstimate,
-            28,
-            12,
+            14,
+            6,
             async |job| {
                 assert_eq!(calls.get(), commits.get());
                 calls.set(calls.get() + 1);
-                assert!(job.input_tokens <= 28);
+                assert!(job.input_tokens <= 14);
                 assert!(
                     job.sources
                         .iter()
@@ -763,20 +763,23 @@ async fn failed_incomplete_and_non_reducing_summaries_never_commit_or_retry() {
         active(&now),
     ];
     let mut req = request(&turns);
-    req.input_budget_tokens = 48;
+    req.input_budget_tokens = 26;
     for (text, expected) in [
         ("failure", PlanError::SummaryFailed),
         ("truncated", PlanError::SummaryFailed),
         ("", PlanError::SummaryFailed),
         ("oversized", PlanError::SummaryFailed),
-        ("12345678901234567890", PlanError::ContextOverflow),
+        (
+            "123456789012345678901234567890123456",
+            PlanError::ContextOverflow,
+        ),
     ] {
         let mut calls = 0;
         let err = req
             .compact(
                 &ByteEstimate,
-                28,
-                12,
+                14,
+                6,
                 async |_| {
                     calls += 1;
                     if text == "failure" {
@@ -799,8 +802,8 @@ async fn failed_incomplete_and_non_reducing_summaries_never_commit_or_retry() {
     let result = req
         .compact(
             &ByteEstimate,
-            28,
-            12,
+            14,
+            6,
             async |_| panic!("already fits"),
             async |_| panic!(),
         )
@@ -825,13 +828,13 @@ async fn automatic_compaction_stops_after_eight_calls() {
         .collect();
     turns.push(active(&now));
     let mut req = request(&turns);
-    req.input_budget_tokens = 48;
+    req.input_budget_tokens = 26;
     let mut calls = 0;
     let result = req
         .compact(
             &ByteEstimate,
-            28,
-            12,
+            14,
+            6,
             async |_| {
                 calls += 1;
                 Ok(reply(calls, "gist"))
@@ -859,13 +862,13 @@ async fn compaction_stops_on_commit_failure_and_does_not_discard_the_latest_requ
         active(&now),
     ];
     let mut req = request(&turns);
-    req.input_budget_tokens = 48;
+    req.input_budget_tokens = 26;
     let mut calls = 0;
     let result = req
         .compact(
             &ByteEstimate,
-            28,
-            12,
+            14,
+            6,
             async |job| {
                 calls += 1;
                 assert!(
@@ -884,12 +887,12 @@ async fn compaction_stops_on_commit_failure_and_does_not_discard_the_latest_requ
         req.build(&ByteEstimate),
         Err(PlanError::NeedsSummary { .. })
     ));
-    req.input_budget_tokens = 35;
+    req.input_budget_tokens = 19;
     assert_eq!(
         req.compact(
             &ByteEstimate,
-            28,
-            12,
+            14,
+            6,
             async |_| panic!("mandatory overflow"),
             async |_| panic!()
         )

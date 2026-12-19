@@ -11,7 +11,7 @@ use axum::{
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use ethos_core::{
     Error, ErrorCode,
@@ -31,11 +31,15 @@ use serde_json::json;
 mod agents;
 mod projects;
 mod sessions;
+mod turns;
+mod usage;
 mod workspaces;
 
 use agents::*;
 use projects::*;
 use sessions::*;
+use turns::*;
+use usage::*;
 use workspaces::*;
 
 #[derive(Clone)]
@@ -95,6 +99,8 @@ pub(super) fn router(
     let state = ApiState { health, workspaces };
     Router::new()
         .route("/v1/health", get(health_route))
+        .route("/v1/usage", get(usage_route))
+        .route("/v1/usage/requests", get(usage_requests_route))
         .route(
             "/v1/workspaces",
             get(workspaces_route).post(create_workspace_route),
@@ -126,6 +132,30 @@ pub(super) fn router(
         .route(
             "/v1/workspaces/{workspace_id}/sessions/{session_id}",
             get(session_route),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/sessions/{session_id}/events",
+            get(session_events_route),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/sessions/{session_id}/turns",
+            post(turn_submit_route),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/sessions/{session_id}/turns/{turn_id}",
+            get(turn_status_route),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/sessions/{session_id}/turns/{turn_id}/cancel",
+            post(turn_cancel_route),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/sessions/{session_id}/turns/{turn_id}/events",
+            get(turn_events_route),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/sessions/{session_id}/turns/{turn_id}/context",
+            get(turn_context_route),
         )
         .fallback(|| async { api_error(StatusCode::NOT_FOUND, "not_found") })
         .method_not_allowed_fallback(|| async {

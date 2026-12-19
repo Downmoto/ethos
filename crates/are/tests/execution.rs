@@ -189,7 +189,7 @@ async fn exercise(
             .filter_map(|f| f["message"]["content"].as_str())
             .map(|s| s.len() as u64)
             .sum::<u64>();
-        assert_eq!(observed, ((bytes > 0).then_some(bytes), None));
+        assert_eq!(observed, ((bytes > 0).then_some(bytes.div_ceil(4)), None));
         assert!(finals.is_empty());
         assert_eq!(events(&db, "failure"), [json!({"code":expected_error})]);
     } else {
@@ -373,8 +373,8 @@ async fn compact_conversation(case: SummaryCase) {
         Ok::<(), Error>(())
     };
     let client = async {
-        run("one", "a".repeat(450)).await.unwrap();
-        let result = run("two", "b".repeat(400)).await;
+        run("one", "a".repeat(1800)).await.unwrap();
+        let result = run("two", "b".repeat(1600)).await;
         if case == SummaryCase::Valid {
             assert!(result.is_ok(), "{result:?}");
         }
@@ -398,13 +398,13 @@ async fn compact_conversation(case: SummaryCase) {
                 assert_eq!(messages[1]["content"], context::SUMMARY_PROMPT);
                 assert_eq!(messages[messages.len() - 2]["content"], "previous");
                 assert_eq!(messages.last().unwrap()["role"], "user");
-                assert!(!stored.contains(&"b".repeat(400)));
+                assert!(!stored.contains(&"b".repeat(1600)));
             } else if index == 2 {
                 assert_eq!(events(&db, "summary_created").len(), 1);
                 assert!(!stored.contains("private summary reasoning"));
                 assert_eq!(messages[1]["content"], "compact");
-                assert_eq!(messages[2]["content"], "b".repeat(400));
-                assert!(!stored.contains(&"a".repeat(450)));
+                assert_eq!(messages[2]["content"], "b".repeat(1600));
+                assert!(!stored.contains(&"a".repeat(1800)));
             }
             let mut frame = if case == SummaryCase::Interrupted && index == 1 {
                 json!({"message":{"content":"incomplete"},"done":false})
@@ -440,8 +440,8 @@ async fn compact_conversation(case: SummaryCase) {
         .unwrap();
     assert_eq!(reasoning[0]["request_id"], summary_id);
     let original = events(&db, "user_input_original");
-    assert_eq!(original[0]["text"], "a".repeat(450));
-    assert_eq!(original[1]["text"], "b".repeat(400));
+    assert_eq!(original[0]["text"], "a".repeat(1800));
+    assert_eq!(original[1]["text"], "b".repeat(1600));
     let replies = events(&db, "assistant_final");
     assert_eq!(replies[0]["text"], "previous");
     if case != SummaryCase::Valid {
@@ -465,7 +465,7 @@ async fn compact_conversation(case: SummaryCase) {
         };
         assert_eq!(
             estimated,
-            ("private summary reasoning".len() + text.len()) as u64
+            ("private summary reasoning".len().div_ceil(4) + text.len().div_ceil(4)) as u64
         );
         if case == SummaryCase::Blank {
             let accounted: bool = db
@@ -551,7 +551,7 @@ async fn live_ollama_summary_accounting() {
         let metadata = Default::default();
         let agent = PreparedAgent {
             definition: definition.clone(),
-            limits: limits::resolve(&provider, &model, &metadata, 3328, ValueSource::File).unwrap(),
+            limits: limits::resolve(&provider, &model, &metadata, 1856, ValueSource::File).unwrap(),
             model_name: model.clone(),
             credential: None,
             provider: provider.clone(),

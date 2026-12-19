@@ -13,7 +13,24 @@ pub fn valid_bearer_token(token: &[u8]) -> bool {
     !token.is_empty() && token.iter().all(|byte| byte.is_ascii_graphic())
 }
 
-pub use chat::{Generation, PreparedGeneration};
+pub use chat::{Generation, PreparedGeneration, PricingQualifiers};
+
+/// Wire format for a generation request and its streamed response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenerationProtocol {
+    ChatCompletions,
+    OllamaChat,
+}
+
+impl GenerationProtocol {
+    /// Stable API surface used by the catalogue and persisted request ledger.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ChatCompletions => "chat-completions",
+            Self::OllamaChat => "ollama-chat",
+        }
+    }
+}
 
 /// The provider implementations available in this build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -68,10 +85,14 @@ pub struct OpenAiProvider {
     pub trusted_local_transport: bool,
 }
 
+impl OpenAiProvider {
+    const DEFAULT_BASE_URL: &'static str = "https://api.openai.com/v1";
+}
+
 impl Default for OpenAiProvider {
     fn default() -> Self {
         Self {
-            base_url: "https://api.openai.com/v1".into(),
+            base_url: Self::DEFAULT_BASE_URL.into(),
             timeout_seconds: 120,
             trusted_local_transport: false,
         }
@@ -105,11 +126,76 @@ pub enum Provider {
     Ollama(OllamaProvider),
 }
 
-impl Provider {
-    pub fn generation_protocol(&self) -> &'static str {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialRequirement {
+    Required,
+    Optional,
+}
+
+impl CredentialRequirement {
+    fn bearer(self, credential: Option<&[u8]>, invalid: ErrorCode) -> Result<Option<&str>, Error> {
+        match credential {
+            Some(bytes) if valid_bearer_token(bytes) => {
+                Ok(Some(std::str::from_utf8(bytes).expect("validated ASCII")))
+            }
+            Some(_) => Err(Error::new(invalid, "invalid provider credential")),
+            None if self == Self::Required => Err(Error::new(
+                ErrorCode::Authentication,
+                "provider credential is required",
+            )),
+            None => Ok(None),
+        }
+    }
+}
+
+/// A provider-owned metadata endpoint, bound to the selected connection.
+#[derive(Clone, Copy)]
+pub enum ModelDiscovery<'a> {
+    Ollama(&'a OllamaProvider),
+}
+
+impl ModelDiscovery<'_> {
+    pub fn credential_requirement(self) -> CredentialRequirement {
         match self {
-            Self::OpenAi(_) => "chat-completions",
-            Self::Ollama(_) => "ollama-chat",
+            Self::Ollama(_) => CredentialRequirement::Optional,
+        }
+    }
+
+    pub async fn discover_until(
+        self,
+        model: &str,
+        credential: Option<&[u8]>,
+        deadline: std::time::Instant,
+    ) -> Result<crate::metadata::ProviderMetadata, Error> {
+        let token = self
+            .credential_requirement()
+            .bearer(credential, ErrorCode::InvalidConfig)?;
+        match self {
+            Self::Ollama(settings) => settings.discover_until(model, token, deadline).await,
+        }
+    }
+}
+
+impl Provider {
+    pub fn generation_protocol(&self) -> GenerationProtocol {
+        match self {
+            Self::OpenAi(_) => GenerationProtocol::ChatCompletions,
+            Self::Ollama(_) => GenerationProtocol::OllamaChat,
+        }
+    }
+
+    pub fn generation_credential(&self) -> CredentialRequirement {
+        match self {
+            Self::OpenAi(_) => CredentialRequirement::Required,
+            Self::Ollama(_) => CredentialRequirement::Optional,
+        }
+    }
+
+    /// Catalogue-only providers receive no discovery requests or credentials.
+    pub fn discovery(&self) -> Option<ModelDiscovery<'_>> {
+        match self {
+            Self::OpenAi(_) => None,
+            Self::Ollama(settings) => Some(ModelDiscovery::Ollama(settings)),
         }
     }
 

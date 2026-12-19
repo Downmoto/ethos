@@ -1,6 +1,6 @@
 //! Read bounded provider streams and emit provider-neutral events.
 
-use super::{ProviderId, WireError, failure, malformed, ollama, sse};
+use super::{GenerationProtocol, WireError, failure, malformed, ollama, sse};
 use crate::{
     Error, ErrorCode,
     generation::{FinishReason, FunctionDelta, GenerationEvent, Usage},
@@ -27,13 +27,13 @@ enum Decoder {
 }
 
 impl Generation {
-    pub(super) fn new(response: Response, provider: ProviderId) -> Self {
+    pub(super) fn new(response: Response, protocol: GenerationProtocol) -> Self {
         Self {
             response: Some(response),
             chunk: Vec::new().into_iter(),
-            decoder: match provider {
-                ProviderId::OpenAi => Decoder::Sse(sse::Decoder::default()),
-                ProviderId::Ollama => Decoder::Ndjson(Vec::new()),
+            decoder: match protocol {
+                GenerationProtocol::ChatCompletions => Decoder::Sse(sse::Decoder::default()),
+                GenerationProtocol::OllamaChat => Decoder::Ndjson(Vec::new()),
             },
             pending: VecDeque::new(),
             finished: false,

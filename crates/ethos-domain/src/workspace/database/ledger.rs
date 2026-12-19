@@ -7,7 +7,7 @@ use crate::workspace::{
     turn::TurnId,
 };
 use ethos_core::{Error, ErrorCode};
-use model_provider::metadata::download::SOURCE;
+use model_provider::{metadata::download::SOURCE, provider::PricingQualifiers};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 use uuid::Uuid;
@@ -39,13 +39,14 @@ impl WorkspaceDatabase {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
-        let (project, model): (String, String) = tx.query_row(
-            "SELECT s.project_id, t.model_name FROM sessions s JOIN turns t ON t.id = s.active_turn_id
+        let model = snapshot.generation.model();
+        let project: String = tx.query_row(
+            "SELECT s.project_id FROM sessions s JOIN turns t ON t.id = s.active_turn_id
              WHERE s.id = ?1 AND t.id = ?2 AND t.state = 'preparing' AND t.provider_id = ?3
-             AND t.connection_json = ?4 AND t.model_name = json_extract(?5, '$.model')
+             AND t.connection_json = ?4 AND t.model_name = ?5
              AND NOT EXISTS (SELECT 1 FROM model_requests WHERE turn_id = ?2 AND state IN ('prepared','streaming'))",
-            params![session, turn, provider.id().as_str(), encode_json(provider)?, body],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            params![session, turn, provider.id().as_str(), encode_json(provider)?, model],
+            |row| row.get(0),
         ).optional().map_err(db_error)?.ok_or_else(invalid)?;
         if matches!(snapshot.purpose, Purpose::Summary) {
             let attempts: usize = tx
@@ -62,20 +63,21 @@ impl WorkspaceDatabase {
                 ));
             }
         }
-        let protocol = provider.generation_protocol();
+        let protocol = snapshot.generation.protocol().as_str();
         let cache = snapshot.metadata.catalogue.as_ref();
         let prices = cache
-            .and_then(|c| c.metadata().find(provider.id().as_str(), &model))
+            .and_then(|c| c.metadata().find(provider.id().as_str(), model))
             .filter(|m| m.protocols.iter().any(|p| p == protocol) && !m.prices.is_empty())
             .map(|m| encode_json(&m.prices))
             .transpose()?;
         let id = Uuid::new_v4().to_string();
         tx.execute(
             "INSERT INTO model_requests (id, project_id, session_id, turn_id, purpose, provider_id,
-                model_name, api_surface, state, started_at, input_tokens_estimate, metadata_revision, metadata_source, price_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'prepared', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?9, ?10, ?11, ?12)",
+                model_name, api_surface, state, started_at, input_tokens_estimate, metadata_revision, metadata_source, price_json, pricing_qualifiers_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'prepared', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?9, ?10, ?11, ?12, ?13)",
             params![id, project, session, turn, snapshot.purpose.as_str(), provider.id().as_str(), model,
-                protocol, snapshot.input_tokens_estimate, cache.map(|c| c.revision()), cache.map(|_| SOURCE), prices],
+                protocol, snapshot.input_tokens_estimate, cache.map(|c| c.revision()), cache.map(|_| SOURCE), prices,
+                encode_json(snapshot.generation.pricing_qualifiers())?],
         ).map_err(db_error)?;
         tx.execute(
             "INSERT INTO context_snapshots (request_id, turn_id, sources_json, outbound_request_json, budget_json)
@@ -83,7 +85,9 @@ impl WorkspaceDatabase {
             params![id, turn, encode_json(&snapshot.sources)?, body, encode_json(snapshot.budget)?],
         ).map_err(db_error)?;
         if let Some(original) = snapshot.assembly {
-            if original.provider() != provider {
+            if original.provider() != provider
+                || original.protocol() != snapshot.generation.protocol()
+            {
                 return Err(invalid());
             }
             if original.body() != snapshot.generation.body() {
@@ -148,14 +152,14 @@ pub(super) fn account(
         Purpose::Generation => ("streaming", "streaming"),
         Purpose::Summary => ("prepared", "preparing"),
     };
-    let (prices, input, tier): (Option<String>, u64, Option<String>) = tx.query_row(
-        "SELECT r.price_json, r.input_tokens_estimate, json_extract(c.outbound_request_json, '$.service_tier')
-         FROM model_requests r JOIN context_snapshots c ON c.request_id = r.id
-         JOIN turns t ON t.id = r.turn_id JOIN sessions s ON s.active_turn_id = t.id
+    let (prices, input, qualifiers): (Option<String>, u64, String) = tx.query_row(
+        "SELECT r.price_json, r.input_tokens_estimate, r.pricing_qualifiers_json
+         FROM model_requests r JOIN turns t ON t.id = r.turn_id JOIN sessions s ON s.active_turn_id = t.id
          WHERE r.id = ?1 AND s.id = ?2 AND t.id = ?3 AND r.purpose = ?4 AND r.state = ?5 AND t.state = ?6",
         params![result.request_id, session, turn, purpose.as_str(), request_state, turn_state],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional().map_err(db_error)?.ok_or_else(invalid)?;
+    let qualifiers: PricingQualifiers = serde_json::from_str(&qualifiers).map_err(|_| invalid())?;
     let usage = result.usage;
     if usage.is_some_and(|u| !crate::workspace::request::valid_usage(u)) {
         return Err(invalid());
@@ -167,7 +171,7 @@ pub(super) fn account(
         .map_err(|_| invalid())?;
     let (cost, basis) = pricing::cost(
         prices.as_ref(),
-        tier.as_deref(),
+        &qualifiers,
         input,
         result.output_tokens_estimate,
         usage,

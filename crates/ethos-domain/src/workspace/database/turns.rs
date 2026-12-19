@@ -90,12 +90,10 @@ impl WorkspaceDatabase {
             .map_err(db_error)?;
         let mut events = std::collections::VecDeque::new();
         while let Some(row) = rows.next().map_err(db_error)? {
-            let json: String = row.get(2).map_err(db_error)?;
             events.push_back(TurnEvent {
                 sequence: row.get(0).map_err(db_error)?,
                 kind: row.get(1).map_err(db_error)?,
-                payload: serde_json::from_str(&json)
-                    .map_err(|_| Error::new(ErrorCode::InvalidConfig, "invalid turn event"))?,
+                payload: row.get(2).map_err(db_error)?,
             });
         }
         Ok(EventPage {

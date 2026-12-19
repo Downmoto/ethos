@@ -209,7 +209,7 @@ pub(crate) struct Attempt {
     pub id: String,
     finish: Option<String>,
     usage: Option<Usage>,
-    bytes: u64,
+    output_tokens: u64,
 }
 
 impl Attempt {
@@ -218,7 +218,7 @@ impl Attempt {
             request_id: &self.id,
             finish_reason: self.finish.as_deref().filter(|s| !s.trim().is_empty())?,
             usage: self.usage.as_ref(),
-            output_tokens_estimate: Some(self.bytes),
+            output_tokens_estimate: Some(self.output_tokens),
         })
     }
 }

@@ -1,4 +1,7 @@
-use model_provider::{ErrorCode, provider::OllamaProvider};
+use model_provider::{
+    ErrorCode,
+    provider::{OllamaProvider, Provider},
+};
 use std::time::{Duration, Instant};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -21,12 +24,12 @@ fn response(status: u16, body: &str) -> Vec<u8> {
 async fn server(
     prefix: &str,
     responses: Vec<Vec<u8>>,
-) -> (OllamaProvider, JoinHandle<Vec<(String, Vec<u8>)>>) {
+) -> (Provider, JoinHandle<Vec<(String, Vec<u8>)>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let provider = OllamaProvider {
+    let provider = Provider::Ollama(OllamaProvider {
         base_url: format!("http://{}{prefix}", listener.local_addr().unwrap()),
         ..Default::default()
-    };
+    });
     let serving = tokio::spawn(async move {
         let mut requests = Vec::new();
         for response in responses {
@@ -65,6 +68,8 @@ async fn discovery_preserves_names_authentication_and_proxy_prefixes() {
     ] {
         let (provider, serving) = server(prefix, vec![response(200, SHOW), response(200, r#"{"models":[{"name":"Namespace/model:tag","model":"Namespace/model:tag","context_length":4096}]}"#)]).await;
         let metadata = provider
+            .discovery()
+            .unwrap()
             .discover_until(
                 "Namespace/model:tag",
                 credential,
@@ -114,6 +119,8 @@ async fn unavailable_or_invalid_running_model_data_keeps_native_metadata() {
     ] {
         let (provider, serving) = server("", vec![response(200, SHOW), observation]).await;
         let metadata = provider
+            .discovery()
+            .unwrap()
             .discover_until("model", None, Instant::now() + DISCOVERY_BUDGET)
             .await
             .unwrap();
@@ -137,6 +144,8 @@ async fn rejects_missing_models_redirects_and_oversized_documents_without_echoin
     ] {
         let (provider, serving) = server("/v1", vec![reply]).await;
         let error = provider
+            .discovery()
+            .unwrap()
             .discover_until(
                 "model",
                 Some(b"fixture-token"),
@@ -155,6 +164,8 @@ async fn rejects_missing_models_redirects_and_oversized_documents_without_echoin
     let (provider, serving) = server("/v1", vec![redirect.into_bytes()]).await;
     assert_eq!(
         provider
+            .discovery()
+            .unwrap()
             .discover_until(
                 "model",
                 Some(b"fixture-token"),
@@ -176,11 +187,11 @@ async fn rejects_missing_models_redirects_and_oversized_documents_without_echoin
 #[tokio::test]
 async fn bounds_slow_discovery_and_redacts_invalid_credentials() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let provider = OllamaProvider {
+    let provider = Provider::Ollama(OllamaProvider {
         base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
         timeout_seconds: 1,
         ..Default::default()
-    };
+    });
     let serving = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut buffer = [0; 4096];
@@ -193,6 +204,8 @@ async fn bounds_slow_discovery_and_redacts_invalid_credentials() {
     });
     assert_eq!(
         provider
+            .discovery()
+            .unwrap()
             .discover_until("model", None, Instant::now() + DISCOVERY_BUDGET)
             .await
             .unwrap_err()
@@ -202,6 +215,8 @@ async fn bounds_slow_discovery_and_redacts_invalid_credentials() {
     serving.abort();
     let _ = serving.await;
     let error = provider
+        .discovery()
+        .unwrap()
         .discover_until(
             "model",
             Some(b"secret\xff"),
@@ -216,10 +231,10 @@ async fn bounds_slow_discovery_and_redacts_invalid_credentials() {
 #[tokio::test]
 async fn a_stalled_optional_observation_preserves_show_at_the_shared_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let provider = OllamaProvider {
+    let provider = Provider::Ollama(OllamaProvider {
         base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
         ..Default::default()
-    };
+    });
     let serving = tokio::spawn(async move {
         let (mut show, _) = listener.accept().await.unwrap();
         let mut buffer = [0; 4096];
@@ -232,6 +247,8 @@ async fn a_stalled_optional_observation_preserves_show_at_the_shared_deadline() 
         assert_eq!(ps.read(&mut buffer).await.unwrap(), 0);
     });
     let model = provider
+        .discovery()
+        .unwrap()
         .discover_until("model", None, Instant::now() + Duration::from_millis(750))
         .await
         .unwrap();

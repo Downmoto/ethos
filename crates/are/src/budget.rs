@@ -8,7 +8,9 @@ use serde::Serialize;
 
 pub const DEFAULT_OUTPUT_TOKENS: u64 = 1024;
 /// Space for protocol details and estimation differences beyond message framing.
-pub const SAFETY_MARGIN_TOKENS: u64 = 256;
+pub fn safety_margin_tokens(ceiling: u64) -> u64 {
+    ceiling.div_ceil(10).max(256)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,8 +90,9 @@ pub fn resolve_with<'a, E: TokenEstimate>(
     {
         return Err(overflow());
     }
+    let safety_margin_tokens = safety_margin_tokens(ceiling);
     let usable = ceiling
-        .checked_sub(SAFETY_MARGIN_TOKENS)
+        .checked_sub(safety_margin_tokens)
         .ok_or_else(overflow)?;
     let available_output = usable
         .checked_sub(required_input_estimate)
@@ -119,7 +122,7 @@ pub fn resolve_with<'a, E: TokenEstimate>(
         preferred_output_tokens,
         output_tokens,
         output_source,
-        safety_margin_tokens: SAFETY_MARGIN_TOKENS,
+        safety_margin_tokens,
         required_input_estimate,
         input_budget_tokens: (usable - output_tokens)
             .min(limits.input_ceiling_tokens.unwrap_or(u64::MAX)),

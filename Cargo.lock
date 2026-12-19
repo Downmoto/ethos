@@ -10,7 +10,7 @@ checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
 
 [[package]]
 name = "are"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "context",
  "ethos-core",
@@ -27,6 +27,12 @@ name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
+
+[[package]]
+name = "autocfg"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "aws-lc-rs"
@@ -159,6 +165,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
 
 [[package]]
+name = "chrono"
+version = "0.4.45"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "clap"
 version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -223,7 +238,7 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "context"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "ethos-domain",
  "serde",
@@ -311,14 +326,16 @@ dependencies = [
 
 [[package]]
 name = "ethos"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "are",
  "axum",
  "base64",
+ "chrono",
  "clap",
  "ethos-core",
  "ethos-domain",
+ "futures-util",
  "model_provider",
  "rusqlite",
  "serde",
@@ -330,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "ethos-core"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "getrandom 0.4.3",
  "libc",
@@ -346,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "ethos-domain"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "ethos-core",
  "libc",
@@ -909,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "model_provider"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "reqwest",
  "serde",
@@ -917,6 +934,15 @@ dependencies = [
  "tokio",
  "toml",
  "url",
+]
+
+[[package]]
+name = "num-traits"
+version = "0.2.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
+dependencies = [
+ "autocfg",
 ]
 
 [[package]]
@@ -1147,6 +1173,7 @@ dependencies = [
  "fallible-streaming-iterator",
  "hashlink",
  "libsqlite3-sys",
+ "serde_json",
  "smallvec",
 ]
 

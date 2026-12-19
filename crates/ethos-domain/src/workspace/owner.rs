@@ -10,6 +10,7 @@ use super::{
     revision::{self, FileRevision},
     session::{Session, SessionId, SessionPage},
     turn::{TurnAdmission, TurnId, TurnUpdate},
+    usage::{UsageFilter, UsageRequest, UsageTotals},
 };
 use ethos_core::{Error, ErrorCode, config::Provider, home::validate_private_path};
 use std::collections::HashMap;
@@ -384,6 +385,47 @@ impl WorkspaceOwner {
             .complete_summary(session, turn, result, summary)?;
         self.notify_turn(turn, false);
         Ok(())
+    }
+
+    pub fn usage_totals(&self, filter: &UsageFilter) -> Result<UsageTotals, Error> {
+        self.database.usage_totals(filter)
+    }
+
+    pub fn usage_requests(
+        &self,
+        filter: &UsageFilter,
+        after: Option<uuid::Uuid>,
+        limit: usize,
+    ) -> Result<Vec<UsageRequest>, Error> {
+        self.database
+            .usage_requests(self.manifest.id, filter, after, limit)
+    }
+
+    /// Return raw session events in ascending durable sequence order.
+    pub fn session_events(
+        &self,
+        session: SessionId,
+        after: Option<u64>,
+    ) -> Result<super::session::SessionEventPage, Error> {
+        self.session(session)?;
+        self.database.session_events(session, after)
+    }
+
+    /// Preserve inspection when the original agent definition has since disappeared.
+    pub fn turn_context(
+        &self,
+        session: SessionId,
+        turn: TurnId,
+    ) -> Result<super::turn::TurnContext, Error> {
+        let mut context = self.database.turn_context(session, turn)?;
+        context.current_revision = match self.agent(context.agent_id.parse()?) {
+            Ok(agent) => Some(agent.revision.to_string()),
+            Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::InvalidConfig) => {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(context)
     }
 
     /// Read the conversation while the workspace worker holds exclusive access.

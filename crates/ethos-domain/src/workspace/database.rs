@@ -17,10 +17,12 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 mod history;
+mod inspection;
 mod ledger;
 mod lifecycle;
 mod summaries;
 mod turns;
+mod usage;
 
 const CONTEXT_SCHEMA: &str = concat!(
     include_str!("database/summaries.sql"),
@@ -165,6 +167,13 @@ impl WorkspaceDatabase {
         connection.prepare("SELECT request_id,session_id,first_turn,last_turn,first_sequence,last_sequence,
             text,prompt_revision,source_ids_json,parent_ids_json,before_tokens,after_tokens,superseded_by
             FROM context_summaries LIMIT 0").map_err(db_error)?;
+        // Earlier v2 requests retain their original price and cost, with no inferred qualifiers.
+        if !connection
+            .column_exists(Some("main"), "model_requests", "pricing_qualifiers_json")
+            .map_err(db_error)?
+        {
+            connection.execute_batch("ALTER TABLE model_requests ADD COLUMN pricing_qualifiers_json TEXT CHECK (json_valid(pricing_qualifiers_json))").map_err(db_error)?;
+        }
         Ok(Self { connection })
     }
 

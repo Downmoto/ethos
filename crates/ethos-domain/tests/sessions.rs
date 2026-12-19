@@ -415,11 +415,11 @@ fn prepare_request(owner: &mut WorkspaceOwner, session: SessionId, turn: TurnId)
         .unwrap()
 }
 
-fn delta(text: &str, observed_bytes: u64) -> TurnUpdate<'_> {
+fn delta(text: &str, output_tokens_estimate: u64) -> TurnUpdate<'_> {
     TurnUpdate::Output {
         text,
         reasoning: false,
-        observed_bytes,
+        output_tokens_estimate,
     }
 }
 
@@ -523,6 +523,23 @@ fn completion_commits_ordered_output_usage_and_terminal_event_together() {
     let accounted: bool = db.query_row("SELECT input_tokens=11 AND output_tokens=7 AND cached_input_tokens=5
         AND reasoning_output_tokens=3 AND finish_reason='length' AND ended_at IS NOT NULL FROM model_requests", [], |row| row.get(0)).unwrap();
     assert!(accounted);
+    let context = owner.turn_context(session, turn).unwrap();
+    let [request] = context.requests.as_slice() else {
+        panic!("expected one generation")
+    };
+    assert_eq!(request.request_id, request_id);
+    assert_eq!(request.input_tokens_estimate, Some(8));
+    assert_eq!(request.output_tokens_estimate, Some(6));
+    assert_eq!(request.input_tokens, Some(11));
+    assert_eq!(request.output_tokens, Some(7));
+    assert_eq!(request.cached_input_tokens, Some(5));
+    assert_eq!(request.reasoning_output_tokens, Some(3));
+    assert_eq!(request.budget["limit"], 4096);
+    assert!(
+        !serde_json::to_string(&context)
+            .unwrap()
+            .contains("hello 🦀")
+    );
     assert!(owner.update_turn(session, turn, Cancel).is_err());
     owner.recover_turns().unwrap();
     assert_eq!(record(&db, turn), after);
@@ -581,13 +598,15 @@ fn invalid_transitions_and_stopped_streams_never_publish_a_final_message() {
     ] {
         let (other, active, _) = stream(&mut owner);
         assert!(owner.update_turn(session, active, Cancel).is_err());
+        // A private checkpoint can revise the estimate without a visible delta.
+        owner.update_turn(other, active, delta("", 4)).unwrap();
         owner.update_turn(other, active, update).unwrap();
         assert!(owner.update_turn(other, active, delta("late", 9)).is_err());
         let result = record(&db, active);
         assert_eq!(result["turn"], expected);
         assert_eq!(result["cause"], cause);
         assert_eq!(result["request"], request);
-        assert_eq!(result["estimate"], 5);
+        assert_eq!(result["estimate"], 4);
         assert!(result["actual"].is_null());
         assert!(result["active"].is_null());
         let events = result["events"].as_array().unwrap();
@@ -665,12 +684,16 @@ fn restart_reconciles_each_active_state_once_and_preserves_partial_output() {
 }
 
 fn catalogue(price: f64) -> ModelMetadataSnapshot {
-    let document = json!({"openai":{"id":"openai","models":{"model-1":{
-        "id":"model-1","type":"chat","api":{"chat-completions":{}},
-        "cost":{"text":{
+    catalogue_with_cost(json!({"text":{
             "input":{"price":price,"cache":{"read":1},"overrides":[{"when":{"context":{"gt":10}},"price":4,"cache":{"read":2}}]},
             "output":{"price":10,"reasoning":20}
-        }}
+    }}))
+}
+
+fn catalogue_with_cost(cost: serde_json::Value) -> ModelMetadataSnapshot {
+    let document = json!({"openai":{"id":"openai","models":{"model-1":{
+        "id":"model-1","type":"chat","api":{"chat-completions":{}},
+        "cost":cost
     }}}});
     ModelMetadataSnapshot {
         catalogue: Some(
@@ -819,12 +842,24 @@ fn ledger_commits_exact_snapshots_and_prices_each_attempt_from_its_own_revision(
     assert_ne!(attempt, summary);
     let stored: (String,String,String,String) = db.query_row(
         "SELECT r.state,c.outbound_request_json,c.sources_json,c.budget_json FROM model_requests r
-         JOIN context_snapshots c ON c.request_id=r.id WHERE r.id=?1", [&summary],
+         JOIN context_snapshots c ON c.request_id=r.id WHERE r.id=?1
+         AND r.provider_id='openai' AND r.api_surface='chat-completions'", [&summary],
         |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
     assert_eq!(stored.0, "prepared");
     assert_eq!(stored.1.as_bytes(), generation.body());
     assert_eq!(stored.2, json!(sources).to_string());
     assert_eq!(stored.3, budget.to_string());
+    let qualifiers: String = db
+        .query_row(
+            "SELECT pricing_qualifiers_json FROM model_requests WHERE id=?1",
+            [&summary],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&qualifiers).unwrap(),
+        json!({"service_tier":"default","region":"global","batch":false})
+    );
     let old_revision = metadata.catalogue.as_ref().unwrap().revision().to_string();
     metadata = catalogue(3.0);
     let result = RequestCompletion {
@@ -956,7 +991,10 @@ fn local_ollama_keeps_unpriced_usage_and_rejects_another_connection() {
     )
     .unwrap();
     assert!(db.query_row("SELECT input_tokens=10 AND output_tokens=3 AND input_tokens_estimate=12 AND price_json IS NULL
-        AND estimated_cost_usd IS NULL AND cost_basis='unknown' FROM model_requests WHERE purpose='summary'",[],|r| r.get::<_,bool>(0)).unwrap());
+        AND estimated_cost_usd IS NULL AND cost_basis='unknown'
+        AND provider_id='ollama' AND api_surface='ollama-chat'
+        AND json_type(pricing_qualifiers_json,'$.region')='null'
+        FROM model_requests WHERE purpose='summary'",[],|r| r.get::<_,bool>(0)).unwrap());
     drop(db);
     owner.close().unwrap();
     fs::remove_dir_all(root).unwrap();
@@ -1057,6 +1095,58 @@ fn summary_replacement_is_atomic_and_keeps_history_and_lineage_after_restart() {
     owner.close().unwrap();
     let mut owner = WorkspaceOwner::open(&root, id).unwrap();
     owner.recover_turns().unwrap();
+    assert!(
+        owner
+            .turn_context(session, first)
+            .unwrap()
+            .summaries
+            .is_empty()
+    );
+    let context = owner.turn_context(session, active).unwrap();
+    assert_eq!(context.requests.len(), 3);
+    assert_eq!(context.requests[2].state, "unknown");
+    assert_eq!(context.summaries.len(), 2);
+    assert_eq!(context.summaries[0].request_id, parent);
+    assert_eq!(context.summaries[1].request_id, child);
+    assert_eq!(context.summaries[1].parents, json!([parent]));
+
+    // A later request references only the replacement. Its ancestors must still
+    // be visible without including summary text or unrelated requests.
+    let agent = owner
+        .agent(owner.session(session).unwrap().agent_id)
+        .unwrap();
+    let TurnAdmission::Created(next) = owner
+        .admit_turn(session, "later", "later", &agent, &provider)
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    owner
+        .update_turn(session, next, TurnUpdate::Prepare("later"))
+        .unwrap();
+    owner
+        .prepare_request(
+            session,
+            next,
+            RequestSnapshot {
+                assembly: None,
+                purpose: Purpose::Generation,
+                generation: &generation(&provider),
+                metadata: &Default::default(),
+                sources: &[json!({"kind":"summary","id":child})],
+                budget: &json!({}),
+                input_tokens_estimate: 20,
+            },
+        )
+        .unwrap();
+    let later = owner.turn_context(session, next).unwrap();
+    assert_eq!(later.requests.len(), 1);
+    assert_eq!(later.summaries.len(), 2);
+    assert_eq!(later.summaries[0].request_id, parent);
+    assert_eq!(later.summaries[1].request_id, child);
+    owner
+        .update_turn(session, next, TurnUpdate::Cancel)
+        .unwrap();
     let stored = owner.summaries(session).unwrap();
     assert_eq!(stored.len(), 2);
     assert_eq!(stored[0].superseded_by.as_ref(), Some(&child));
@@ -1241,6 +1331,123 @@ fn history_reads_only_unsummarised_text_and_preserves_decoded_lengths_after_reop
         owner.turn_events(session, first, None).unwrap().events[1].payload["text"],
         input
     );
+    owner.close().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn global_openai_usage_excludes_the_regional_processing_surcharge() {
+    let root = root();
+    let mut owner = WorkspaceOwner::create(&root, "Pricing").unwrap();
+    let (session, turn) = admit(&mut owner);
+    owner
+        .update_turn(session, turn, TurnUpdate::Prepare("hello"))
+        .unwrap();
+    // GPT-5.4 mini rates and qualifiers from Models.dev revision 9ea74a9c.
+    let metadata = catalogue_with_cost(json!({
+        "text":{"input":{"price":0.75,"cache":{"read":0.075}},"output":{"price":4.5}},
+        "web_search":{"price":10},
+        "multipliers":[
+            {"when":{"service_tier":{"equals":"priority"}},"factor":{"text":2}},
+            {"when":{"service_tier":{"equals":"flex"}},"factor":{"text":0.5}},
+            {"when":{"not":{"region":{"equals":"global"}}},"factor":{"text":1.1}},
+            {"when":{"batch":{"equals":true}},"factor":{"text":0.5}}
+        ]
+    }));
+    let id = owner
+        .prepare_request(
+            session,
+            turn,
+            RequestSnapshot {
+                purpose: Purpose::Generation,
+                assembly: None,
+                generation: &generation(&Provider::OpenAi(Default::default())),
+                metadata: &metadata,
+                input_tokens_estimate: 111,
+                sources: &[],
+                budget: &json!({}),
+            },
+        )
+        .unwrap();
+    owner
+        .update_turn(
+            session,
+            turn,
+            TurnUpdate::StartStreaming { request_id: &id },
+        )
+        .unwrap();
+    owner.update_turn(session, turn, delta("OK", 2)).unwrap();
+    owner
+        .update_turn(
+            session,
+            turn,
+            TurnUpdate::Complete(RequestCompletion {
+                usage: Some(&Usage {
+                    input_tokens: 30,
+                    output_tokens: 4,
+                    cached_input_tokens: Some(0),
+                    reasoning_output_tokens: Some(0),
+                }),
+                output_tokens_estimate: Some(2),
+                ..completion(&id)
+            }),
+        )
+        .unwrap();
+    let rows = owner.usage_requests(&Default::default(), None, 1).unwrap();
+    assert_eq!(rows[0].cost_basis, "provider_usage");
+    assert_eq!(rows[0].estimated_cost_usd, Some(0.0000405));
+    let totals = owner.usage_totals(&Default::default()).unwrap();
+    assert_eq!(totals.missing_cost_requests, 0);
+    assert_eq!(totals.estimated_cost_usd, Some(0.0000405));
+    owner.close().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn opening_earlier_v2_requests_preserves_usage_and_cost_without_inventing_qualifiers() {
+    let root = root();
+    let owner = WorkspaceOwner::create(&root, "Earlier pricing").unwrap();
+    let workspace = owner.manifest().id;
+    owner.close().unwrap();
+    let path = root.join(workspace.to_string()).join("workspace.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "ALTER TABLE model_requests DROP COLUMN pricing_qualifiers_json;
+        INSERT INTO model_requests (id,project_id,purpose,provider_id,model_name,api_surface,state,
+            started_at,input_tokens,output_tokens,price_json,estimated_cost_usd,cost_basis)
+        VALUES ('legacy','default','generation','openai','model-1','chat-completions','completed',
+            '2026-12-19T01:13:27.308Z',30,4,'{}',0.0000405,'provider_usage')",
+    )
+    .unwrap();
+    drop(db);
+    let mut owner = WorkspaceOwner::open(&root, workspace).unwrap();
+    let totals = owner.usage_totals(&Default::default()).unwrap();
+    assert_eq!(totals.estimated_cost_usd, Some(0.0000405));
+    let (session, turn) = admit(&mut owner);
+    owner
+        .update_turn(session, turn, TurnUpdate::Prepare("hello"))
+        .unwrap();
+    let new = prepare_request(&mut owner, session, turn);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    assert!(
+        db.query_row(
+            "SELECT pricing_qualifiers_json IS NULL AND price_json='{}'
+        AND input_tokens=30 AND output_tokens=4 AND cost_basis='provider_usage'
+        FROM model_requests WHERE id='legacy'",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+    assert!(
+        db.query_row(
+            "SELECT pricing_qualifiers_json IS NOT NULL FROM model_requests WHERE id=?1",
+            [new],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+    drop(db);
     owner.close().unwrap();
     fs::remove_dir_all(root).unwrap();
 }

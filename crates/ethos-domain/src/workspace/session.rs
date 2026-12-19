@@ -53,3 +53,19 @@ pub struct SessionPage {
     pub items: Vec<Session>,
     pub next_cursor: Option<SessionId>,
 }
+
+/// A raw log entry, including events recorded outside a turn.
+#[derive(Debug, serde::Serialize)]
+pub struct SessionEvent {
+    pub sequence: u64,
+    pub turn_id: Option<String>,
+    pub kind: String,
+    pub payload: serde_json::Value,
+    pub created_at: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct SessionEventPage {
+    pub items: Vec<SessionEvent>,
+    pub next_cursor: Option<u64>,
+}

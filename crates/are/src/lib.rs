@@ -56,13 +56,8 @@ pub async fn prepare_agent(
     })
     .await
     .map_err(|_| Error::new(ErrorCode::Unavailable, "provider credential capture failed"))??;
-    let discovery_key = if id == model_provider::provider::ProviderId::Ollama {
-        credential.clone()
-    } else {
-        None
-    };
     let metadata = metadata
-        .resolve(provider.clone(), model_name.clone(), discovery_key)
+        .resolve(provider.clone(), model_name.clone(), credential.as_ref())
         .await?;
     let limits = limits::resolve(
         &provider,

@@ -19,7 +19,7 @@ use ethos_domain::workspace::{
     turn::{EventPage, TurnAdmission, TurnEvent, TurnId, TurnStatus, TurnUpdate},
     worker::WorkspaceCell,
 };
-use model_provider::{generation::ModelRequest, provider::ProviderId};
+use model_provider::generation::ModelRequest;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -355,14 +355,13 @@ impl Runtime {
     }
 
     async fn refresh_agent(&self, agent: &mut crate::PreparedAgent) -> Result<(), Error> {
-        let credential = if agent.provider.id() == ProviderId::Ollama {
-            agent.credential.clone()
-        } else {
-            None
-        };
         agent.metadata = self
             .metadata
-            .resolve(agent.provider.clone(), agent.model_name.clone(), credential)
+            .resolve(
+                agent.provider.clone(),
+                agent.model_name.clone(),
+                agent.credential.as_ref(),
+            )
             .await?;
         let config = self.config.borrow().clone();
         agent.limits = limits::resolve(

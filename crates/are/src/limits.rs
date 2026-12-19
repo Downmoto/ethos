@@ -94,7 +94,7 @@ pub fn resolve(
             let compatible = entry
                 .protocols
                 .iter()
-                .any(|protocol| protocol == provider.generation_protocol());
+                .any(|protocol| protocol == provider.generation_protocol().as_str());
             if !compatible {
                 diagnostics.push(Diagnostic::CatalogueEndpointMismatch);
             }

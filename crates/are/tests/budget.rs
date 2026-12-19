@@ -70,10 +70,10 @@ fn default_output_reserve_fits_small_loaded_contexts_and_known_output_ceilings()
     assert_eq!(budget.output_tokens, 1024);
     assert_eq!(budget.preferred_output_tokens, 1024);
     assert_eq!(budget.output_source, OutputSource::Default);
-    assert_eq!(budget.input_budget_tokens, 4096 - 1024 - 256);
-    assert_eq!(budget.safety_margin_tokens, 256);
+    assert_eq!(budget.input_budget_tokens, 4096 - 1024 - 410);
+    assert_eq!(budget.safety_margin_tokens, 410);
     assert_eq!(budget.estimator_name, "utf8_bytes");
-    assert_eq!(budget.estimator_version, 1);
+    assert_eq!(budget.estimator_version, 2);
     let small_output = limits(Some(32768), None, Some(512), None);
     assert_eq!(
         budget::resolve(&small_output, &Default::default(), ["hello"])
@@ -82,11 +82,11 @@ fn default_output_reserve_fits_small_loaded_contexts_and_known_output_ceilings()
         512
     );
     let tight = limits(None, Some(1536), None, None);
-    let required = "x".repeat(500);
+    let required = "x".repeat(1200);
     let capped = budget::resolve(&tight, &Default::default(), [required.as_str()]).unwrap();
-    assert_eq!(capped.required_input_estimate, 508);
-    assert_eq!(capped.output_tokens, 1536 - 256 - 508);
-    assert_eq!(capped.input_budget_tokens, 508);
+    assert_eq!(capped.required_input_estimate, 305);
+    assert_eq!(capped.output_tokens, 1536 - 256 - 305);
+    assert_eq!(capped.input_budget_tokens, 305);
 }
 
 #[test]
@@ -94,12 +94,15 @@ fn input_ceilings_reserve_an_output_margin_without_becoming_total_windows() {
     let selected = limits(Some(2048), None, None, None);
     let budget = budget::resolve(&selected, &Default::default(), ["é你好🦫"]).unwrap();
     assert!(budget.limits.context_window.is_none());
-    assert_eq!(budget.required_input_estimate, 20);
+    assert_eq!(budget.required_input_estimate, 8);
     assert_eq!(budget.input_budget_tokens, 768);
-    assert_eq!(budget.check_input(["x".repeat(760).as_str()]).unwrap(), 768);
+    assert_eq!(
+        budget.check_input(["x".repeat(3052).as_str()]).unwrap(),
+        768
+    );
     assert_eq!(
         budget
-            .check_input(["x".repeat(761).as_str()])
+            .check_input(["x".repeat(3053).as_str()])
             .unwrap_err()
             .code,
         ErrorCode::ContextOverflow
@@ -117,13 +120,13 @@ fn catalogue_window_and_input_ceiling_constrain_different_parts_of_the_request()
         tokens: 4096,
         source: are::limits::WindowSource::Catalogue,
     });
-    let text = "x".repeat(2040);
+    let text = "x".repeat(8172);
     let budget = budget::resolve(&selected, &Default::default(), [text.as_str()]).unwrap();
     assert_eq!(budget.input_budget_tokens, 2048);
     assert_eq!(budget.output_tokens, 1024);
     assert_eq!(budget.required_input_estimate, 2048);
 
-    let too_large = "x".repeat(2041);
+    let too_large = "x".repeat(8173);
     assert_eq!(
         budget::resolve(&selected, &Default::default(), [too_large.as_str()])
             .unwrap_err()
@@ -133,7 +136,7 @@ fn catalogue_window_and_input_ceiling_constrain_different_parts_of_the_request()
 
     selected.context_window.as_mut().unwrap().tokens = 2800;
     let budget = budget::resolve(&selected, &Default::default(), ["hello"]).unwrap();
-    assert_eq!(budget.input_budget_tokens, 1520);
+    assert_eq!(budget.input_budget_tokens, 1496);
 }
 
 #[test]
@@ -181,7 +184,7 @@ fn explicit_settings_are_validated_without_clipping_or_guessing_unknown_support(
         .is_ok()
     );
     let tight = limits(None, Some(1536), None, None);
-    let required = "x".repeat(500);
+    let required = "x".repeat(1200);
     assert_eq!(
         budget::resolve(
             &tight,
@@ -200,9 +203,9 @@ fn explicit_settings_are_validated_without_clipping_or_guessing_unknown_support(
 #[test]
 fn oversized_mandatory_text_and_context_downgrades_fail_without_changing_snapshots() {
     let selected = limits(None, Some(4096), None, None);
-    let required = "你".repeat(200);
+    let required = "你".repeat(800);
     let prepared = budget::resolve(&selected, &Default::default(), [required.as_str()]).unwrap();
-    assert_eq!(prepared.required_input_estimate, 608);
+    assert_eq!(prepared.required_input_estimate, 605);
     let downgraded = limits(None, Some(600), None, None);
     assert_eq!(
         budget::resolve(&downgraded, &Default::default(), [required.as_str()])
@@ -211,7 +214,7 @@ fn oversized_mandatory_text_and_context_downgrades_fail_without_changing_snapsho
         ErrorCode::ContextOverflow
     );
     assert_eq!(prepared.limits.context_window.unwrap().tokens, 4096);
-    assert_eq!(required, "你".repeat(200));
+    assert_eq!(required, "你".repeat(800));
     let tiny = limits(None, Some(255), None, None);
     assert_eq!(
         budget::resolve(&tiny, &Default::default(), ["hello"])
@@ -221,7 +224,10 @@ fn oversized_mandatory_text_and_context_downgrades_fail_without_changing_snapsho
     );
     let huge = limits(Some(u64::MAX), None, None, None);
     let budget = budget::resolve(&huge, &Default::default(), ["hello"]).unwrap();
-    assert_eq!(budget.input_budget_tokens, u64::MAX - 1280);
+    assert_eq!(
+        budget.input_budget_tokens,
+        u64::MAX - u64::MAX.div_ceil(10) - 1024
+    );
 }
 
 #[test]
@@ -260,5 +266,64 @@ fn summary_reserve_can_only_use_remaining_input_headroom() {
         let selected = limits(Some(ceiling), Some(2048), None, None);
         let budget = budget::resolve(&selected, &Default::default(), ["hello"]).unwrap();
         assert_eq!(budget.summary_input_slack(), slack);
+    }
+}
+
+#[test]
+fn long_mixed_history_uses_the_same_estimate_for_both_providers() {
+    // Recorded Ollama input usage for the 40-turn mixed-language conversation.
+    let observed = 767_u64;
+    let prompts = [
+        "What is 6 × 7?",
+        "こんにちは、世界！",
+        "fn add(x: u32) -> u32 { x + 1 }",
+        "Hello 🦫 café",
+        "Give a short recap.",
+    ];
+    let mut messages = vec!["Answer briefly."];
+    for prompt in prompts.into_iter().cycle().take(40) {
+        messages.extend([prompt, "OK"]);
+    }
+    messages.pop();
+    for provider in [
+        Provider::OpenAi(Default::default()),
+        Provider::Ollama(Default::default()),
+    ] {
+        let bounds = limits::resolve(
+            &provider,
+            "fixture",
+            &Default::default(),
+            4096,
+            ValueSource::Default,
+        )
+        .unwrap();
+        let budget = budget::resolve(
+            &bounds,
+            &AgentOptions::default(),
+            ["Answer briefly.", "Give a short recap."],
+        )
+        .unwrap();
+        let estimate = budget.check_input(messages.iter().copied()).unwrap();
+        assert_eq!(estimate, 667);
+        assert!(estimate.abs_diff(observed) <= observed / 5);
+    }
+}
+
+#[test]
+fn safety_margin_rounds_up_and_preserves_the_small_window_floor() {
+    for (window, expected) in [
+        (2048, 256),
+        (2560, 256),
+        (2561, 257),
+        (8192, 820),
+        (128000, 12800),
+    ] {
+        let selected = limits(None, Some(window), None, None);
+        let budget = budget::resolve(&selected, &AgentOptions::default(), ["hello"]).unwrap();
+        assert_eq!(budget.safety_margin_tokens, expected);
+        assert_eq!(
+            budget.input_budget_tokens + budget.output_tokens + expected,
+            window
+        );
     }
 }

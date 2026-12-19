@@ -8,7 +8,7 @@ use ethos_core::{
     metadata_cache::{self, provider as provider_cache},
     provider_credentials,
 };
-use model_provider::provider::{self, Provider, ProviderId};
+use model_provider::provider::{self, Provider};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -55,20 +55,20 @@ pub async fn running(
     reference: &str,
 ) -> Result<Value, Error> {
     let (provider, model) = select(config, reference)?;
-    // Inspection needs no OpenAI key. Ollama discovery uses its optional stored key.
-    let credential = if provider.id() == ProviderId::Ollama {
+    let credential = if provider.discovery().is_some() {
+        let selected = provider.clone();
         let home = Home {
             path: home.path.clone(),
             source: home.source,
         };
-        tokio::task::spawn_blocking(move || provider_credentials::read(&home, "ollama"))
+        tokio::task::spawn_blocking(move || provider_credentials::for_discovery(&home, &selected))
             .await
             .map_err(|_| Error::new(ErrorCode::Unavailable, "credential read failed"))??
     } else {
         None
     };
     let metadata = client
-        .resolve(provider.clone(), model.to_owned(), credential)
+        .resolve(provider.clone(), model.to_owned(), credential.as_ref())
         .await?;
     report(config, &provider, model, &metadata, true)
 }
@@ -101,12 +101,8 @@ fn report(
             Ok(budget) => (Some(budget), None),
             Err(error) => (None, Some(error)),
         };
-    let connection = match provider {
-        Provider::OpenAi(settings) => json!(settings),
-        Provider::Ollama(settings) => json!(settings),
-    };
     let result = json!({
-        "provider_id": provider.id(), "model": model, "connection": connection,
+        "provider_id": provider.id(), "model": model, "connection": provider,
         "state": if running { "running" } else { "stopped" },
         "refresh_observation": if running { "runtime_snapshot" } else { "not_checked_while_stopped" },
         "catalogue_source": model_provider::metadata::download::SOURCE,
@@ -150,7 +146,7 @@ mod tests {
             api_source: config::ValueSource::Default,
             are_fallback_source: config::ValueSource::Default,
         };
-        let provider = config.config.provider(ProviderId::OpenAi);
+        let provider = config.config.provider(provider::ProviderId::OpenAi);
         let error = report(
             &config,
             &provider,

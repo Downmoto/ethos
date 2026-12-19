@@ -1,19 +1,23 @@
 //! Models.dev text prices are USD per million tokens. An unrecognised qualifier
 //! must never silently turn into a base-rate quote.
 
-use model_provider::generation::Usage;
+use model_provider::{generation::Usage, provider::PricingQualifiers};
 use serde_json::Value;
 
 fn rate(value: &Value) -> Option<f64> {
     value.as_f64().filter(|v| v.is_finite() && *v >= 0.0)
 }
 
-fn applies(when: &Value, input: u64, tier: Option<&str>) -> Option<bool> {
+fn applies(when: &Value, input: u64, context: &PricingQualifiers) -> Option<bool> {
     if when.as_object()?.is_empty() {
         return None;
     }
     let mut matches = true;
     for (key, predicate) in when.as_object()? {
+        if key == "not" {
+            matches &= !applies(predicate, input, context)?;
+            continue;
+        }
         if predicate.as_object()?.is_empty() {
             return None;
         }
@@ -23,8 +27,9 @@ fn applies(when: &Value, input: u64, tier: Option<&str>) -> Option<bool> {
                 ("context", "gte") => input >= target.as_u64()?,
                 ("context", "lt") => input < target.as_u64()?,
                 ("context", "lte") => input <= target.as_u64()?,
-                ("service_tier", "equals") => tier.unwrap_or("default") == target.as_str()?,
-                ("batch", "equals") => !target.as_bool()?,
+                ("service_tier", "equals") => context.service_tier == target.as_str()?,
+                ("region", "equals") => context.region.as_deref()? == target.as_str()?,
+                ("batch", "equals") => context.batch == target.as_bool()?,
                 _ => return None,
             };
         }
@@ -32,11 +37,11 @@ fn applies(when: &Value, input: u64, tier: Option<&str>) -> Option<bool> {
     Some(matches)
 }
 
-fn multiplier(prices: &Value, input: u64, tier: Option<&str>) -> Option<f64> {
+fn multiplier(prices: &Value, input: u64, context: &PricingQualifiers) -> Option<f64> {
     let mut value = 1.0;
     if let Some(rules) = prices.get("multipliers") {
         for rule in rules.as_array()? {
-            if applies(&rule["when"], input, tier)? {
+            if applies(&rule["when"], input, context)? {
                 let factor = &rule["factor"];
                 value *= rate(factor.get("text").unwrap_or(factor))?;
             }
@@ -45,11 +50,11 @@ fn multiplier(prices: &Value, input: u64, tier: Option<&str>) -> Option<f64> {
     Some(value)
 }
 
-fn select<'a>(base: &'a Value, input: u64, tier: Option<&str>) -> Option<&'a Value> {
+fn select<'a>(base: &'a Value, input: u64, context: &PricingQualifiers) -> Option<&'a Value> {
     let mut selected = base;
     if let Some(rules) = base.get("overrides") {
         for rule in rules.as_array()? {
-            if applies(&rule["when"], input, tier)? {
+            if applies(&rule["when"], input, context)? {
                 selected = rule;
             }
         }
@@ -59,7 +64,7 @@ fn select<'a>(base: &'a Value, input: u64, tier: Option<&str>) -> Option<&'a Val
 
 pub(super) fn cost(
     prices: Option<&Value>,
-    tier: Option<&str>,
+    context: &PricingQualifiers,
     input_estimate: u64,
     output_estimate: Option<u64>,
     usage: Option<&Usage>,
@@ -68,12 +73,12 @@ pub(super) fn cost(
     let Some(prices) = prices else { return unknown };
     let input = usage.map_or(input_estimate, |u| u.input_tokens);
     let output = usage.map(|u| u.output_tokens).or(output_estimate);
-    let Some(factor) = multiplier(prices, input, tier) else {
+    let Some(factor) = multiplier(prices, input, context) else {
         return unknown;
     };
     let text = &prices["text"];
-    let input_rates = select(&text["input"], input, tier);
-    let output_rates = select(&text["output"], input, tier);
+    let input_rates = select(&text["input"], input, context);
+    let output_rates = select(&text["output"], input, context);
     let cached = usage.and_then(|u| u.cached_input_tokens).unwrap_or(0);
     let reasoning = usage.and_then(|u| u.reasoning_output_tokens).unwrap_or(0);
     let parts = [
@@ -120,6 +125,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn standard() -> PricingQualifiers {
+        PricingQualifiers {
+            service_tier: "default".into(),
+            region: None,
+            batch: false,
+        }
+    }
+
     #[test]
     fn tier_boundaries_and_service_multipliers_use_the_request_context() {
         let prices = json!({
@@ -127,16 +140,51 @@ mod tests {
             "multipliers":[{"when":{"service_tier":{"equals":"priority"}},"factor":{"text":3}}]
         });
         assert_eq!(
-            cost(Some(&prices), None, 10, Some(0), None),
+            cost(Some(&prices), &standard(), 10, Some(0), None),
             (Some(10e-6), "estimated_usage")
         );
         assert_eq!(
-            cost(Some(&prices), Some("priority"), 11, Some(0), None),
+            cost(
+                Some(&prices),
+                &PricingQualifiers {
+                    service_tier: "priority".into(),
+                    ..standard()
+                },
+                11,
+                Some(0),
+                None
+            ),
             (Some(66e-6), "estimated_usage")
         );
         assert_eq!(
-            cost(Some(&prices), None, 0, Some(0), None),
+            cost(Some(&prices), &standard(), 0, Some(0), None),
             (Some(0.0), "estimated_usage")
+        );
+    }
+
+    #[test]
+    fn negation_preserves_unknown_regions_and_unsupported_predicates() {
+        let rule = json!({"not":{"region":{"equals":"global"}}});
+        assert_eq!(applies(&rule, 30, &standard()), None);
+        let global = PricingQualifiers {
+            region: Some("global".into()),
+            ..standard()
+        };
+        assert_eq!(applies(&rule, 30, &global), Some(false));
+        assert_eq!(
+            applies(
+                &rule,
+                30,
+                &PricingQualifiers {
+                    region: Some("eu".into()),
+                    ..standard()
+                }
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            applies(&json!({"not":{"unsupported":{"equals":true}}}), 30, &global),
+            None
         );
     }
 
@@ -150,16 +198,16 @@ mod tests {
         };
         let mut prices = json!({"text":{"input":{"price":1},"output":{"price":2}}});
         assert_eq!(
-            cost(Some(&prices), None, 1, None, Some(&usage)),
+            cost(Some(&prices), &standard(), 1, None, Some(&usage)),
             (Some(12e-6), "partial")
         );
         assert_eq!(
-            cost(Some(&prices), None, 8, None, None),
+            cost(Some(&prices), &standard(), 8, None, None),
             (Some(8e-6), "partial")
         );
         prices["multipliers"] = json!([{"when":{"region":{"equals":"local"}},"factor":2}]);
         assert_eq!(
-            cost(Some(&prices), None, 8, Some(1), None),
+            cost(Some(&prices), &standard(), 8, Some(1), None),
             (None, "unknown")
         );
     }

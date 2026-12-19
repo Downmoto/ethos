@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 static METADATA_DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
 
-pub async fn ollama_discovery(
-    provider: &model_provider::provider::OllamaProvider,
+pub async fn provider_discovery(
+    provider: model_provider::provider::ModelDiscovery<'_>,
     model: &str,
     credential: Option<&[u8]>,
     deadline: Instant,
@@ -205,7 +205,10 @@ pub fn with_faults(mut services: Vec<Box<dyn Service>>) -> Result<Vec<Box<dyn Se
         Ok(value)
             if matches!(
                 value.as_str(),
-                "delay_session_create" | "block_session_create" | "api_exit"
+                "delay_session_create"
+                    | "block_session_create"
+                    | "api_exit"
+                    | "exit_before_provider"
             ) => {}
         Ok(value) if value == "before_clean_commit" => {}
         Ok(value) => {
@@ -218,6 +221,24 @@ pub fn with_faults(mut services: Vec<Box<dyn Service>>) -> Result<Vec<Box<dyn Se
         Err(error) => return Err(Error::new(ErrorCode::InvalidConfig, error.to_string())),
     }
     Ok(services)
+}
+
+// Crash after the effective input commits, before preparing or sending a request.
+pub fn turn_stages(mut stages: are::pipeline::MiddlewareChain) -> are::pipeline::MiddlewareChain {
+    struct ExitBeforeProvider;
+    impl are::pipeline::Middleware for ExitBeforeProvider {
+        fn pre_provider(
+            &self,
+            _: ethos_domain::workspace::request::Purpose,
+            _: &mut [model_provider::generation::Message],
+        ) -> Result<(), Error> {
+            std::process::exit(86)
+        }
+    }
+    if std::env::var("ETHOS_TEST_FAULT").as_deref() == Ok("exit_before_provider") {
+        stages.push(ExitBeforeProvider);
+    }
+    stages
 }
 
 pub fn before_session_create() {

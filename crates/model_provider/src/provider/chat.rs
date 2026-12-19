@@ -6,52 +6,66 @@ mod stream;
 
 pub use stream::Generation;
 
-use super::{Provider, ProviderId, valid_bearer_token};
+use super::{
+    GenerationProtocol,
+    GenerationProtocol::{ChatCompletions, OllamaChat},
+    Provider,
+};
 use crate::{
     Error, ErrorCode,
     generation::{Message, ModelRequest},
 };
 use reqwest::{
     Response, StatusCode,
-    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue},
+    header::{ACCEPT, CONTENT_TYPE},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
 const MAX_ERROR_BYTES: usize = 16 * 1024;
 
+/// Request-time facts used to evaluate catalogue prices against eventual usage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PricingQualifiers {
+    pub service_tier: String,
+    pub region: Option<String>,
+    pub batch: bool,
+}
+
 /// A request encoded without network access. Its exact body can be stored
 /// before dispatch, and the credential is supplied separately.
 pub struct PreparedGeneration {
     provider: Provider,
+    protocol: GenerationProtocol,
+    model: String,
+    pricing: PricingQualifiers,
     endpoint: Url,
     body: Vec<u8>,
 }
 
 impl Provider {
-    pub fn prepare_generation(&self, request: &ModelRequest) -> Result<PreparedGeneration, Error> {
-        self.validate()?;
-        let mut endpoint = self.url()?;
-        match self.id() {
-            ProviderId::OpenAi => {
-                endpoint
-                    .path_segments_mut()
-                    .map_err(|_| {
-                        Error::new(ErrorCode::InvalidConfig, "invalid provider endpoint path")
-                    })?
-                    .pop_if_empty()
-                    .extend(["chat", "completions"]);
+    fn pricing_qualifiers(&self) -> PricingQualifiers {
+        // Both streaming adapters use the default tier and send individual requests.
+        // A proxy connection cannot establish the upstream processing region.
+        let region = match self {
+            Self::OpenAi(settings)
+                if settings.base_url.trim_end_matches('/')
+                    == super::OpenAiProvider::DEFAULT_BASE_URL =>
+            {
+                Some("global".into())
             }
-            ProviderId::Ollama => endpoint = super::ollama::api_endpoint(&endpoint, "chat"),
+            Self::OpenAi(_) | Self::Ollama(_) => None,
+        };
+        PricingQualifiers {
+            service_tier: "default".into(),
+            region,
+            batch: false,
         }
-        self.validate_origin(&endpoint)?;
+    }
 
-        Ok(PreparedGeneration {
-            provider: self.clone(),
-            endpoint,
-            body: encode(request, self.id())?,
-        })
+    pub fn prepare_generation(&self, request: &ModelRequest) -> Result<PreparedGeneration, Error> {
+        self.generation_protocol().prepare(self, request)
     }
 
     /// Convenience for callers that do not need to store the body before sending.
@@ -64,10 +78,55 @@ impl Provider {
     }
 }
 
+impl GenerationProtocol {
+    fn prepare(
+        self,
+        provider: &Provider,
+        request: &ModelRequest,
+    ) -> Result<PreparedGeneration, Error> {
+        provider.validate()?;
+        let mut endpoint = provider.url()?;
+        match self {
+            ChatCompletions => {
+                endpoint
+                    .path_segments_mut()
+                    .map_err(|_| {
+                        Error::new(ErrorCode::InvalidConfig, "invalid provider endpoint path")
+                    })?
+                    .pop_if_empty()
+                    .extend(["chat", "completions"]);
+            }
+            OllamaChat => endpoint = super::ollama::api_endpoint(&endpoint, "chat"),
+        }
+        provider.validate_origin(&endpoint)?;
+
+        Ok(PreparedGeneration {
+            provider: provider.clone(),
+            protocol: self,
+            model: request.model.clone(),
+            pricing: provider.pricing_qualifiers(),
+            endpoint,
+            body: encode(request, self)?,
+        })
+    }
+}
+
 impl PreparedGeneration {
     /// Connection captured when encoding this request, without credentials.
     pub fn provider(&self) -> &Provider {
         &self.provider
+    }
+
+    pub fn protocol(&self) -> GenerationProtocol {
+        self.protocol
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub fn pricing_qualifiers(&self) -> &PricingQualifiers {
+        &self.pricing
     }
 
     pub fn body(&self) -> &[u8] {
@@ -78,35 +137,21 @@ impl PreparedGeneration {
     pub async fn send(self, credential: Option<&[u8]>) -> Result<Generation, Error> {
         let client = self.provider.http_client()?;
         self.provider.validate_origin(&self.endpoint)?;
-        let provider = self.provider.id();
-        let media_type = match provider {
-            ProviderId::OpenAi => "text/event-stream",
-            ProviderId::Ollama => "application/x-ndjson",
+        let media_type = match self.protocol {
+            ChatCompletions => "text/event-stream",
+            OllamaChat => "application/x-ndjson",
         };
         let mut request = client
             .post(self.endpoint)
             .header(ACCEPT, media_type)
             .header(CONTENT_TYPE, "application/json")
             .body(self.body);
-        if let Some(token) = credential {
-            if !valid_bearer_token(token) {
-                return Err(Error::new(
-                    ErrorCode::Authentication,
-                    "invalid provider credential",
-                ));
-            }
-            let mut value = b"Bearer ".to_vec();
-            value.extend_from_slice(token);
-            let mut header = HeaderValue::from_bytes(&value).map_err(|_| {
-                Error::new(ErrorCode::Authentication, "invalid provider credential")
-            })?;
-            header.set_sensitive(true);
-            request = request.header(AUTHORIZATION, header);
-        } else if self.provider.id() == ProviderId::OpenAi {
-            return Err(Error::new(
-                ErrorCode::Authentication,
-                "OpenAI credential is required",
-            ));
+        if let Some(token) = self
+            .provider
+            .generation_credential()
+            .bearer(credential, ErrorCode::Authentication)?
+        {
+            request = request.bearer_auth(token);
         }
 
         let response = request.send().await.map_err(|error| {
@@ -117,7 +162,7 @@ impl PreparedGeneration {
             }
         })?;
         if response.status() != StatusCode::OK {
-            return Err(response_error(response, provider).await);
+            return Err(response_error(response, self.protocol).await);
         }
         let event_stream = response
             .headers()
@@ -128,7 +173,7 @@ impl PreparedGeneration {
         if !event_stream {
             return Err(malformed());
         }
-        Ok(Generation::new(response, provider))
+        Ok(Generation::new(response, self.protocol))
     }
 }
 
@@ -136,29 +181,30 @@ fn invalid(message: &'static str) -> Error {
     Error::new(ErrorCode::InvalidRequest, message)
 }
 
-fn encode(request: &ModelRequest, provider: ProviderId) -> Result<Vec<u8>, Error> {
+fn encode(request: &ModelRequest, protocol: GenerationProtocol) -> Result<Vec<u8>, Error> {
     if request.model.trim().is_empty() || request.messages.is_empty() {
         return Err(invalid("model generation requires a model and messages"));
     }
     if request.temperature.is_some_and(|value| {
-        !value.is_finite() || value < 0.0 || (provider == ProviderId::OpenAi && value > 2.0)
-    }) || request.max_output_tokens.is_some_and(|tokens| {
-        tokens == 0 || provider == ProviderId::Ollama && tokens > i32::MAX as u64
-    }) {
+        !value.is_finite() || value < 0.0 || (protocol == ChatCompletions && value > 2.0)
+    }) || request
+        .max_output_tokens
+        .is_some_and(|tokens| tokens == 0 || protocol == OllamaChat && tokens > i32::MAX as u64)
+    {
         return Err(invalid("invalid model generation options"));
     }
     let messages = request
         .messages
         .iter()
-        .map(|message| encode_message(message, provider))
+        .map(|message| encode_message(message, protocol))
         .collect::<Result<Vec<_>, _>>()?;
     let mut body = json!({
         "model": request.model,
         "messages": messages,
         "stream": true
     });
-    match provider {
-        ProviderId::OpenAi => {
+    match protocol {
+        ChatCompletions => {
             body["stream_options"] = json!({"include_usage": true});
             if let Some(temperature) = request.temperature {
                 body["temperature"] = json!(temperature);
@@ -167,7 +213,7 @@ fn encode(request: &ModelRequest, provider: ProviderId) -> Result<Vec<u8>, Error
                 body["max_completion_tokens"] = json!(tokens);
             }
         }
-        ProviderId::Ollama => {
+        OllamaChat => {
             body["truncate"] = json!(false);
             body["shift"] = json!(false);
             if let Some(temperature) = request.temperature {
@@ -195,7 +241,7 @@ fn encode(request: &ModelRequest, provider: ProviderId) -> Result<Vec<u8>, Error
     serde_json::to_vec(&body).map_err(|_| invalid("could not encode model generation request"))
 }
 
-fn encode_message(message: &Message, provider: ProviderId) -> Result<Value, Error> {
+fn encode_message(message: &Message, protocol: GenerationProtocol) -> Result<Value, Error> {
     Ok(match message {
         Message::System(content) => json!({"role": "system", "content": content}),
         Message::User(content) => json!({"role": "user", "content": content}),
@@ -206,9 +252,11 @@ fn encode_message(message: &Message, provider: ProviderId) -> Result<Value, Erro
             if content.is_none() && tool_calls.is_empty() {
                 return Err(invalid("assistant message requires text or function calls"));
             }
-            let mut message = match provider {
-                ProviderId::OpenAi => json!({"role": "assistant", "content": content}),
-                ProviderId::Ollama => json!({
+            let mut message = match protocol {
+                ChatCompletions => {
+                    json!({"role": "assistant", "content": content})
+                }
+                OllamaChat => json!({
                     "role": "assistant",
                     "content": content.as_deref().unwrap_or_default()
                 }),
@@ -219,24 +267,24 @@ fn encode_message(message: &Message, provider: ProviderId) -> Result<Value, Erro
                     if call.id.trim().is_empty() || call.name.trim().is_empty() {
                         return Err(invalid("function call requires an ID and name"));
                     }
-                    let arguments = match provider {
-                        ProviderId::OpenAi => json!(call.arguments),
-                        ProviderId::Ollama => serde_json::from_str::<Value>(&call.arguments)
-                            .ok()
-                            .filter(Value::is_object)
-                            .ok_or_else(|| {
-                                invalid("Ollama function arguments must be a JSON object")
-                            })?,
+                    let encoded = match protocol {
+                        ChatCompletions => json!({
+                            "id": call.id, "type": "function",
+                            "function": {"name": call.name, "arguments": call.arguments}
+                        }),
+                        OllamaChat => {
+                            let arguments = serde_json::from_str::<Value>(&call.arguments)
+                                .ok()
+                                .filter(Value::is_object)
+                                .ok_or_else(|| {
+                                    invalid("Ollama function arguments must be a JSON object")
+                                })?;
+                            json!({
+                                "id": call.id,
+                                "function": {"index": calls.len(), "name": call.name, "arguments": arguments}
+                            })
+                        }
                     };
-                    let mut encoded = json!({
-                        "id": call.id,
-                        "function": {"name": call.name, "arguments": arguments}
-                    });
-                    if provider == ProviderId::OpenAi {
-                        encoded["type"] = json!("function");
-                    } else {
-                        encoded["function"]["index"] = json!(calls.len());
-                    }
                     calls.push(encoded);
                 }
                 message["tool_calls"] = json!(calls);
@@ -283,13 +331,13 @@ impl WireError {
     }
 }
 
-async fn response_error(mut response: Response, provider: ProviderId) -> Error {
+async fn response_error(mut response: Response, protocol: GenerationProtocol) -> Error {
     let status = response.status();
     let code = match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ErrorCode::Authentication,
         StatusCode::TOO_MANY_REQUESTS => ErrorCode::RateLimit,
         StatusCode::REQUEST_TIMEOUT => ErrorCode::Timeout,
-        status if status.is_client_error() || provider == ProviderId::Ollama => {
+        status if status.is_client_error() || protocol == OllamaChat => {
             let fallback = if status.is_client_error() {
                 ErrorCode::InvalidRequest
             } else {
@@ -306,12 +354,12 @@ async fn response_error(mut response: Response, provider: ProviderId) -> Error {
                     _ => return failure(fallback),
                 }
             }
-            match provider {
-                ProviderId::OpenAi => serde_json::from_slice::<ErrorEnvelope>(&body)
+            match protocol {
+                ChatCompletions => serde_json::from_slice::<ErrorEnvelope>(&body)
                     .ok()
                     .and_then(|error| error.error.code())
                     .unwrap_or(fallback),
-                ProviderId::Ollama => ollama::http_error(&body, status).unwrap_or(fallback),
+                OllamaChat => ollama::http_error(&body, status).unwrap_or(fallback),
             }
         }
         _ => ErrorCode::Unavailable,
@@ -336,4 +384,67 @@ fn failure(code: ErrorCode) -> Error {
         _ => "provider generation is unavailable",
     };
     Error::new(code, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::ProviderId;
+
+    #[test]
+    fn only_the_default_openai_connection_assumes_global_processing() {
+        for (url, region) in [
+            ("https://api.openai.com/v1/", Some("global")),
+            ("https://api.openai.com/v1/proxy", None),
+            ("https://proxy.example.org/v1", None),
+        ] {
+            let provider = Provider::OpenAi(crate::provider::OpenAiProvider {
+                base_url: url.into(),
+                ..Default::default()
+            });
+            let pricing = provider.pricing_qualifiers();
+            assert_eq!(pricing.region.as_deref(), region);
+            assert_eq!(pricing.service_tier, "default");
+            assert!(!pricing.batch);
+        }
+    }
+
+    #[test]
+    fn shared_protocol_preserves_provider_identity_and_connection() {
+        let request = ModelRequest {
+            model: "namespace/model:tag".into(),
+            messages: vec![Message::User("Hello".into())],
+            tools: Vec::new(),
+            temperature: None,
+            max_output_tokens: Some(32),
+        };
+        let openai = Provider::OpenAi(Default::default());
+        let ollama = Provider::Ollama(Default::default());
+        let remote = openai.prepare_generation(&request).unwrap();
+        // Exercise the same protocol against a second connection without
+        // changing the built-in Ollama mapping or sending either request.
+        let local = ChatCompletions.prepare(&ollama, &request).unwrap();
+        assert_eq!(remote.model(), request.model);
+        assert_eq!(
+            remote.pricing_qualifiers().region.as_deref(),
+            Some("global")
+        );
+        assert_eq!(local.pricing_qualifiers().region, None);
+        assert_eq!(remote.protocol(), local.protocol());
+        assert_eq!(remote.body(), local.body());
+        assert_eq!(remote.provider().id(), ProviderId::OpenAi);
+        assert_eq!(local.provider().id(), ProviderId::Ollama);
+        assert_eq!(
+            remote.provider().generation_credential(),
+            crate::provider::CredentialRequirement::Required
+        );
+        assert_eq!(
+            local.provider().generation_credential(),
+            crate::provider::CredentialRequirement::Optional
+        );
+        assert_eq!(remote.endpoint.origin(), openai.url().unwrap().origin());
+        assert_eq!(local.endpoint.origin(), ollama.url().unwrap().origin());
+        assert_eq!(local.endpoint.path(), "/v1/chat/completions");
+        assert_eq!(ollama.generation_protocol(), OllamaChat);
+    }
 }

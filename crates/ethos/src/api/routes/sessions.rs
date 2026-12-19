@@ -131,3 +131,36 @@ fn session_json(session: &Session) -> serde_json::Value {
         "revision": session.revision,
     })
 }
+
+pub(super) async fn session_events_route(
+    State(state): State<ApiState>,
+    Path((workspace, session)): Path<(String, String)>,
+    query: Result<Query<PageQuery>, QueryRejection>,
+) -> Result<Response, ApiFailure> {
+    let (Ok(workspace), Ok(session)) = (
+        workspace.parse::<WorkspaceId>(),
+        session.parse::<SessionId>(),
+    ) else {
+        return Err(ApiFailure::new(StatusCode::NOT_FOUND, "not_found"));
+    };
+    let Query(query) =
+        query.map_err(|_| ApiFailure::new(StatusCode::BAD_REQUEST, "invalid_query"))?;
+    let after = query
+        .cursor
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .ok()
+                .filter(|n| (1..=i64::MAX as u64).contains(n) && n.to_string() == value)
+                .ok_or(ApiFailure::new(StatusCode::BAD_REQUEST, "invalid_cursor"))
+        })
+        .transpose()?;
+    let page = state
+        .workspaces
+        .get(workspace)
+        .map_err(workspace_error)?
+        .run(move |owner| owner.session_events(session, after))
+        .await
+        .map_err(session_error)?;
+    Ok(Json(page).into_response())
+}

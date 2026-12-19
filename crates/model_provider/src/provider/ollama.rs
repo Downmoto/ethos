@@ -140,10 +140,10 @@ pub(super) fn api_endpoint(base: &url::Url, endpoint: &str) -> url::Url {
 impl OllamaProvider {
     /// Reads metadata without loading a model or submitting generation work.
     /// The optional /api/ps observation uses the time left after /api/show.
-    pub async fn discover_until(
+    pub(super) async fn discover_until(
         &self,
         model: &str,
-        credential: Option<&[u8]>,
+        credential: Option<&str>,
         deadline: std::time::Instant,
     ) -> Result<ProviderMetadata, Error> {
         if model.trim().is_empty() {
@@ -152,18 +152,6 @@ impl OllamaProvider {
         let provider = Provider::Ollama(self.clone());
         let client = provider.http_client()?;
         let base = provider.url()?;
-        let credential = credential
-            .map(|bytes| {
-                if super::valid_bearer_token(bytes) {
-                    Ok(std::str::from_utf8(bytes).expect("validated ASCII"))
-                } else {
-                    Err(Error::new(
-                        ErrorCode::InvalidConfig,
-                        "invalid Ollama credential",
-                    ))
-                }
-            })
-            .transpose()?;
         let request = |endpoint: &str, show: bool| -> Result<reqwest::RequestBuilder, Error> {
             let url = api_endpoint(&base, endpoint);
             provider.validate_origin(&url)?;

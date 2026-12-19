@@ -107,7 +107,7 @@ impl PreparingTurn {
             })?
             .ok_or_else(failed)?;
 
-        let observed = pending.as_ref().ok_or_else(failed)?.bytes;
+        let observed = pending.as_ref().ok_or_else(failed)?.output_tokens;
         let session = self.turn.session;
         let turn = self.id();
         self.turn
@@ -125,9 +125,9 @@ impl PreparingTurn {
 
     /// A cancelled future cannot flush its local counters. Save the estimate
     /// before processing each private fragment, without publishing a turn event.
-    async fn checkpoint(&self, bytes: u64) -> Result<(), PlanError> {
+    async fn checkpoint(&self, tokens: u64) -> Result<(), PlanError> {
         self.turn
-            .persist(String::new(), true, bytes)
+            .persist(String::new(), true, tokens)
             .await
             .map_err(|_| PlanError::SummaryFailed)
     }
@@ -157,6 +157,7 @@ impl PreparedCall<'_> {
         let mut finish = None;
         // Stop collecting rejected content but read through Done for the usage trailer.
         let mut rejected = false;
+        let mut observed = context::OutputEstimate::default();
         let mut summary_bytes = 0u64;
         use GenerationEvent::*;
         while let Some(event) = stream
@@ -166,8 +167,9 @@ impl PreparedCall<'_> {
         {
             match event {
                 Text(delta) => {
-                    attempt.bytes += delta.len() as u64;
-                    self.turn.checkpoint(attempt.bytes).await?;
+                    observed.push_text(&delta);
+                    attempt.output_tokens = observed.tokens();
+                    self.turn.checkpoint(attempt.output_tokens).await?;
                     if !rejected && ByteEstimate::message_bytes(summary_bytes) < input_tokens {
                         match self.stages.output(delta) {
                             Ok(delta) => {
@@ -205,16 +207,18 @@ impl PreparedCall<'_> {
                     });
                 }
                 Reasoning(text) => {
-                    attempt.bytes += text.len() as u64;
+                    observed.push_reasoning(&text);
+                    attempt.output_tokens = observed.tokens();
                     self.turn
                         .turn
-                        .persist(text, true, attempt.bytes)
+                        .persist(text, true, attempt.output_tokens)
                         .await
                         .map_err(|_| PlanError::SummaryFailed)?;
                 }
                 Refusal(text) => {
-                    attempt.bytes += text.len() as u64;
-                    self.turn.checkpoint(attempt.bytes).await?;
+                    observed.push_text(&text);
+                    attempt.output_tokens = observed.tokens();
+                    self.turn.checkpoint(attempt.output_tokens).await?;
                     rejected = true;
                 }
                 ToolCall(_) => rejected = true,
