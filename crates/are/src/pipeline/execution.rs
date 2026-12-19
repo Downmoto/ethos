@@ -107,7 +107,7 @@ impl ActiveTurn {
         let mut deadline = Instant::now();
         let mut finish = None;
         let mut usage = None;
-        let mut output_bytes = 0u64;
+        let mut observed = model_provider::tokens::OutputEstimate::new(self.agent.limits.tokenizer);
         let mut unsupported = false;
         loop {
             let read = stream.next_event();
@@ -119,7 +119,7 @@ impl ActiveTurn {
                 match timeout_at(deadline, &mut read).await {
                     Ok(event) => event,
                     Err(_) => {
-                        self.persist(std::mem::take(&mut output), false, output_bytes)
+                        self.persist(std::mem::take(&mut output), false, observed.tokens())
                             .await?;
                         read.await
                     }
@@ -130,7 +130,7 @@ impl ActiveTurn {
             if !output.is_empty()
                 && (Instant::now() >= deadline || !matches!(event, Ok(Some(Text(_) | Refusal(_)))))
             {
-                self.persist(std::mem::take(&mut output), false, output_bytes)
+                self.persist(std::mem::take(&mut output), false, observed.tokens())
                     .await?;
             }
             // Drain rejected tool responses through the provider deadline for accounting.
@@ -138,16 +138,22 @@ impl ActiveTurn {
             if unsupported && !matches!(event, Ok(Some(_))) {
                 return Err(ExecutionError::UnsupportedToolCall);
             }
-            match event?.ok_or(ExecutionError::MissingTerminal)? {
-                Text(text) | Refusal(text) | Reasoning(text) if unsupported => {
-                    output_bytes = output_bytes.saturating_add(text.len() as u64);
+            let event = event?.ok_or(ExecutionError::MissingTerminal)?;
+            match &event {
+                Text(text) | Refusal(text) => observed.push_text(text),
+                Reasoning(text) => observed.push_reasoning(text),
+                _ => {}
+            }
+            match event {
+                Text(_) | Refusal(_) | Reasoning(_) if unsupported => {
+                    self.persist(String::new(), false, observed.tokens())
+                        .await?;
                 }
                 Text(text) | Refusal(text) => {
-                    output_bytes = output_bytes.saturating_add(text.len() as u64);
                     let text = match stages.output(text) {
                         Ok(text) => text,
                         Err(error) => {
-                            self.persist(output, false, output_bytes).await?;
+                            self.persist(output, false, observed.tokens()).await?;
                             return Err(error.into());
                         }
                     };
@@ -156,13 +162,12 @@ impl ActiveTurn {
                     }
                     output.push_str(&text);
                     if output.is_empty() || output.len() >= MAX_DELTA_BYTES {
-                        self.persist(std::mem::take(&mut output), false, output_bytes)
+                        self.persist(std::mem::take(&mut output), false, observed.tokens())
                             .await?;
                     }
                 }
                 Reasoning(text) => {
-                    output_bytes = output_bytes.saturating_add(text.len() as u64);
-                    self.persist(text, true, output_bytes).await?;
+                    self.persist(text, true, observed.tokens()).await?;
                 }
                 ToolCall(_) => unsupported = true,
                 Finish(reason) => {
@@ -175,11 +180,12 @@ impl ActiveTurn {
         }
         let reason = finish.ok_or(ExecutionError::MissingTerminal)?;
         if unsupported {
-            attempt.bytes = output_bytes;
+            attempt.output_tokens = observed.tokens();
             attempt.usage = usage.filter(valid_usage);
             attempt.finish = Some(reason.as_str().to_owned());
             return Err(ExecutionError::UnsupportedToolCall);
         }
+        let output_tokens = observed.tokens();
         let request_id = attempt.id.clone();
         let session = self.session;
         let turn = self.id;
@@ -192,7 +198,7 @@ impl ActiveTurn {
                         request_id: &request_id,
                         finish_reason: reason.as_str(),
                         usage: usage.as_ref(),
-                        output_tokens_estimate: Some(output_bytes),
+                        output_tokens_estimate: Some(output_tokens),
                     }),
                 )
             })
@@ -204,7 +210,7 @@ impl ActiveTurn {
         &self,
         text: String,
         reasoning: bool,
-        observed_bytes: u64,
+        output_tokens_estimate: u64,
     ) -> Result<(), Error> {
         let session = self.session;
         let turn = self.id;
@@ -217,7 +223,7 @@ impl ActiveTurn {
                     let update = TurnUpdate::Output {
                         text: &batch,
                         reasoning,
-                        observed_bytes,
+                        output_tokens_estimate,
                     };
                     owner.update_turn(session, turn, update)
                 })

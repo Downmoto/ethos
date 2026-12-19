@@ -123,18 +123,19 @@ fn apply(
             Output {
                 text,
                 reasoning,
-                observed_bytes,
+                output_tokens_estimate,
             },
         ) if text.len() <= MAX_DELTA_BYTES && (state == "streaming" || reasoning) => {
+            // A later fragment can merge earlier tokens and reduce the estimate.
             let summary = state == "preparing";
             let request: String = tx
                 .query_row(
                     "UPDATE model_requests SET output_tokens_estimate = ?2
                  WHERE turn_id=?1 AND purpose=?3 AND state=?4
-                   AND coalesce(output_tokens_estimate,0) <= ?2 RETURNING id",
+                 RETURNING id",
                     params![
                         turn,
-                        observed_bytes,
+                        output_tokens_estimate,
                         if summary { "summary" } else { "generation" },
                         if summary { "prepared" } else { "streaming" }
                     ],

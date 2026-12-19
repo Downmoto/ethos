@@ -304,7 +304,7 @@ async fn assembly_uses_complete_history_and_requests_compaction_before_dropping_
             TurnUpdate::Output {
                 text: "reply",
                 reasoning: false,
-                observed_bytes: 5,
+                output_tokens_estimate: 5,
             },
         )?;
         owner.update_turn(
@@ -622,7 +622,7 @@ async fn recorded_openai_conversation_fits_and_matches_each_saved_input_count() 
                 TurnUpdate::Output {
                     text: "OK",
                     reasoning: false,
-                    observed_bytes: 2,
+                    output_tokens_estimate: 1,
                 },
             )?;
             owner.update_turn(
@@ -632,7 +632,7 @@ async fn recorded_openai_conversation_fits_and_matches_each_saved_input_count() 
                     request_id: &id,
                     finish_reason: "stop",
                     usage: None,
-                    output_tokens_estimate: Some(2),
+                    output_tokens_estimate: Some(1),
                 }),
             )
         })

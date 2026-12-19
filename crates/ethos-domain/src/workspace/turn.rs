@@ -56,11 +56,11 @@ pub enum TurnUpdate<'a> {
     StartStreaming {
         request_id: &'a str,
     },
-    /// Cumulative provider bytes before middleware, including reasoning.
+    /// Estimated tokens in provider output before middleware, including reasoning.
     Output {
         text: &'a str,
         reasoning: bool,
-        observed_bytes: u64,
+        output_tokens_estimate: u64,
     },
     /// Submit only after the adapter reports Done. Flush all text batches first.
     Complete(super::request::RequestCompletion<'a>),

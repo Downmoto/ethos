@@ -91,6 +91,78 @@ impl ChatTokenizer {
     }
 }
 
+/// Cumulative provider output before middleware. Reasoning and visible text
+/// are separate streams, so a token cannot span the two channels.
+pub struct OutputEstimate {
+    tokenizer: Option<ChatTokenizer>,
+    text: Channel,
+    reasoning: Channel,
+}
+
+impl OutputEstimate {
+    pub fn new(tokenizer: Option<ChatTokenizer>) -> Self {
+        Self {
+            tokenizer,
+            text: Channel::default(),
+            reasoning: Channel::default(),
+        }
+    }
+
+    pub fn push_text(&mut self, delta: &str) {
+        self.text.push(self.tokenizer, delta);
+    }
+
+    pub fn push_reasoning(&mut self, delta: &str) {
+        self.reasoning.push(self.tokenizer, delta);
+    }
+
+    /// Recount the unfinished pieces only when a durable checkpoint is needed.
+    pub fn tokens(&self) -> u64 {
+        self.text
+            .tokens(self.tokenizer)
+            .saturating_add(self.reasoning.tokens(self.tokenizer))
+    }
+}
+
+#[derive(Default)]
+struct Channel {
+    settled: u64,
+    pending: String,
+}
+
+impl Channel {
+    fn push(&mut self, tokenizer: Option<ChatTokenizer>, delta: &str) {
+        let Some(tokenizer) = tokenizer else {
+            self.settled = self.settled.saturating_add(delta.len() as u64);
+            return;
+        };
+        let start = self.pending.len().saturating_sub(2);
+        self.pending.push_str(delta);
+        // In o200k_base a single space between ASCII letters starts the
+        // next regex piece. Later deltas cannot affect the preceding word.
+        // Check only newly completed triples, including across fragments.
+        let boundary = match tokenizer {
+            ChatTokenizer::Gpt54Mini => {
+                self.pending.as_bytes()[start..].windows(3).rposition(|w| {
+                    w[0].is_ascii_alphabetic() && w[1] == b' ' && w[2].is_ascii_alphabetic()
+                })
+            }
+        };
+        if let Some(index) = boundary {
+            let end = start + index + 1;
+            self.settled = self
+                .settled
+                .saturating_add(tokenizer.count_text(&self.pending[..end]));
+            self.pending.drain(..end);
+        }
+    }
+
+    fn tokens(&self, tokenizer: Option<ChatTokenizer>) -> u64 {
+        self.settled
+            .saturating_add(tokenizer.map_or(0, |t| t.count_text(&self.pending)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +218,43 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(proxy.chat_tokenizer("gpt-5.4-mini"), None);
+    }
+
+    #[test]
+    fn stream_checkpoints_match_whole_channels_across_fragment_boundaries() {
+        let tokenizer = ChatTokenizer::Gpt54Mini;
+        let mut estimate = OutputEstimate::new(Some(tokenizer));
+        let mut fallback = OutputEstimate::new(None);
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        for ch in "Hello world! I'm testing 123456. 🦫 café 你好 a b c
+fn main() {}"
+            .chars()
+        {
+            let delta = ch.to_string();
+            text.push(ch);
+            estimate.push_text(&delta);
+            fallback.push_text(&delta);
+            if ch.is_ascii_alphabetic() {
+                reasoning.push(ch);
+                estimate.push_reasoning(&delta);
+                fallback.push_reasoning(&delta);
+            }
+            assert_eq!(
+                estimate.tokens(),
+                tokenizer.count_text(&text) + tokenizer.count_text(&reasoning)
+            );
+            assert_eq!(fallback.tokens(), (text.len() + reasoning.len()) as u64);
+        }
+    }
+
+    #[test]
+    fn a_later_fragment_can_reduce_the_estimate() {
+        let mut estimate = OutputEstimate::new(Some(ChatTokenizer::Gpt54Mini));
+        estimate.push_text("aaaaaaa");
+        let before = estimate.tokens();
+        estimate.push_text("a");
+        assert_eq!(estimate.tokens(), 1);
+        assert!(estimate.tokens() < before);
     }
 }

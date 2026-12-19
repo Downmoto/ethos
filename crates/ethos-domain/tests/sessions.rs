@@ -415,11 +415,11 @@ fn prepare_request(owner: &mut WorkspaceOwner, session: SessionId, turn: TurnId)
         .unwrap()
 }
 
-fn delta(text: &str, observed_bytes: u64) -> TurnUpdate<'_> {
+fn delta(text: &str, output_tokens_estimate: u64) -> TurnUpdate<'_> {
     TurnUpdate::Output {
         text,
         reasoning: false,
-        observed_bytes,
+        output_tokens_estimate,
     }
 }
 
@@ -598,13 +598,15 @@ fn invalid_transitions_and_stopped_streams_never_publish_a_final_message() {
     ] {
         let (other, active, _) = stream(&mut owner);
         assert!(owner.update_turn(session, active, Cancel).is_err());
+        // A suppressed fragment can complete a token across a batch boundary.
+        owner.update_turn(other, active, delta("", 4)).unwrap();
         owner.update_turn(other, active, update).unwrap();
         assert!(owner.update_turn(other, active, delta("late", 9)).is_err());
         let result = record(&db, active);
         assert_eq!(result["turn"], expected);
         assert_eq!(result["cause"], cause);
         assert_eq!(result["request"], request);
-        assert_eq!(result["estimate"], 5);
+        assert_eq!(result["estimate"], 4);
         assert!(result["actual"].is_null());
         assert!(result["active"].is_null());
         let events = result["events"].as_array().unwrap();

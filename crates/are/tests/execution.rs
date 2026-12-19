@@ -51,6 +51,15 @@ async fn exercise(
     expected_error: Option<&str>,
     inspect_live: bool,
 ) -> (Vec<Value>, Vec<Value>) {
+    exercise_with_estimate(frames, expected_error, inspect_live, None).await
+}
+
+async fn exercise_with_estimate(
+    frames: &[Value],
+    expected_error: Option<&str>,
+    inspect_live: bool,
+    expected_mini_tokens: Option<u64>,
+) -> (Vec<Value>, Vec<Value>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let root = std::env::temp_dir().join(format!("are-{}", WorkspaceId::generate()));
     fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
@@ -74,11 +83,18 @@ async fn exercise(
         ..Default::default()
     });
     let metadata = Default::default();
+    // Exercise the captured OpenAI estimator over the local fixture transport.
+    let openai = Provider::OpenAi(Default::default());
+    let (limits_provider, limits_model) = if expected_mini_tokens.is_some() {
+        (&openai, "gpt-5.4-mini")
+    } else {
+        (&provider, "fixture")
+    };
     let agent = PreparedAgent {
         definition,
         limits: limits::resolve(
-            &provider,
-            "fixture",
+            limits_provider,
+            limits_model,
             &metadata,
             128000,
             ValueSource::Default,
@@ -174,6 +190,16 @@ async fn exercise(
     assert_eq!(request, state);
     assert_eq!(cause.as_deref(), expected_error);
     assert!(active.is_none());
+    if let Some(expected) = expected_mini_tokens {
+        let estimate: u64 = db
+            .query_row(
+                "SELECT output_tokens_estimate FROM model_requests",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(estimate, expected);
+    }
     let deltas = events(&db, "assistant_delta");
     let finals = events(&db, "assistant_final");
     if expected_error.is_some() {
@@ -189,7 +215,10 @@ async fn exercise(
             .filter_map(|f| f["message"]["content"].as_str())
             .map(|s| s.len() as u64)
             .sum::<u64>();
-        assert_eq!(observed, ((bytes > 0).then_some(bytes), None));
+        assert_eq!(
+            observed,
+            (expected_mini_tokens.or((bytes > 0).then_some(bytes)), None)
+        );
         assert!(finals.is_empty());
         assert_eq!(events(&db, "failure"), [json!({"code":expected_error})]);
     } else {
@@ -210,6 +239,30 @@ async fn exercise(
     registry.close().unwrap();
     fs::remove_dir_all(root).unwrap();
     (deltas, finals)
+}
+
+#[tokio::test]
+async fn counts_raw_text_and_reasoning_across_durable_batches() {
+    // "secret" and "private" each count once, even though the redacted
+    // output has different tokens. Reported usage remains seven.
+    let (_, finals) = exercise_with_estimate(&[
+        json!({"message":{"thinking":"private","content":"secret"},"done":false}),
+        json!({"message":{"content":""},"done":true,"done_reason":"length","prompt_eval_count":15,"eval_count":7})
+    ], None, true, Some(2)).await;
+    assert_eq!(finals[0]["text"], "[redacted]");
+
+    // Force a flush after seven letters, then complete an eight-letter
+    // token before EOF. The lower checkpoint survives stream failure.
+    exercise_with_estimate(
+        &[
+            json!({"message":{"content":"aaaaaaa"},"done":false}),
+            json!({"message":{"content":"a"},"done":false}),
+        ],
+        Some("interrupted"),
+        true,
+        Some(1),
+    )
+    .await;
 }
 
 #[tokio::test]
