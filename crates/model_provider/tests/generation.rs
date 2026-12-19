@@ -3,7 +3,11 @@ use model_provider::{
     generation::{
         FinishReason, FunctionCall, FunctionTool, GenerationEvent, Message, ModelRequest, Usage,
     },
-    provider::{Generation, OllamaProvider, OpenAiProvider, Provider},
+    provider::{
+        CredentialRequirement::{self, Optional, Required},
+        Generation, OllamaProvider, OpenAiProvider, Provider, ProviderId,
+        ProviderId::{Ollama, OpenAi},
+    },
 };
 use serde_json::{Value, json};
 use std::{net::SocketAddr, time::Duration};
@@ -24,20 +28,75 @@ fn request() -> ModelRequest {
     }
 }
 
-fn provider(address: SocketAddr, openai: bool, timeout_seconds: u32) -> Provider {
+// Expected wire data and policy are independent of the adapter under test.
+struct Contract {
+    id: ProviderId,
+    generation_key: CredentialRequirement,
+    discovery_key: Option<CredentialRequirement>,
+    api_surface: &'static str,
+    path: &'static str,
+    content_type: &'static str,
+    text: &'static str,
+    stop: &'static str,
+    stop_with_usage: &'static str,
+    missing_model: &'static str,
+    overflow: &'static str,
+}
+
+const BUILT_INS: [Contract; 2] = [
+    Contract {
+        id: OpenAi,
+        generation_key: Required,
+        discovery_key: None,
+        api_surface: "chat-completions",
+        path: "/proxy%20prefix/v1/chat/completions",
+        content_type: "text/event-stream; charset=utf-8",
+        text: "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+        stop: "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        stop_with_usage: concat!(
+            r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            "\n\n",
+            r#"data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3}}"#,
+            "\n\n",
+            "data: [DONE]\n\n",
+        ),
+        overflow: r#"{"error":{"code":"context_length_exceeded","message":"secret"}}"#,
+        missing_model: r#"{"error":{"type":"not_found_error","message":"secret"}}"#,
+    },
+    Contract {
+        id: Ollama,
+        generation_key: Optional,
+        discovery_key: Some(Optional),
+        api_surface: "ollama-chat",
+        path: "/proxy%20prefix/api/chat",
+        content_type: "application/x-ndjson",
+        text: concat!(r#"{"message":{"content":"Hello"},"done":false}"#, "\n"),
+        stop: concat!(
+            r#"{"message":{"content":""},"done":true,"done_reason":"stop"}"#,
+            "\n"
+        ),
+        stop_with_usage: concat!(
+            r#"{"message":{"content":""},"done":true,"done_reason":"stop","prompt_eval_count":12,"eval_count":3}"#,
+            "\n"
+        ),
+        overflow: r#"{"error":"input length exceeds maximum context length: secret"}"#,
+        missing_model: r#"{"error":"secret"}"#,
+    },
+];
+
+fn provider(address: SocketAddr, id: ProviderId, timeout_seconds: u32) -> Provider {
     let base_url = format!("http://{address}/proxy%20prefix/v1/");
-    if openai {
-        Provider::OpenAi(OpenAiProvider {
+    match id {
+        OpenAi => Provider::OpenAi(OpenAiProvider {
             base_url,
             timeout_seconds,
             ..Default::default()
-        })
-    } else {
-        Provider::Ollama(OllamaProvider {
+        }),
+        Ollama => Provider::Ollama(OllamaProvider {
             base_url,
             timeout_seconds,
             ..Default::default()
-        })
+        }),
     }
 }
 
@@ -96,28 +155,16 @@ async fn events(stream: &mut Generation) -> Vec<GenerationEvent> {
     received
 }
 
-const STOP: &[u8] = b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-
 #[tokio::test]
 async fn sends_the_exact_prepared_body_for_each_provider_and_preserves_function_shapes() {
-    for (openai, api_surface, content_type, frame, path) in [
-        (
-            true,
-            "chat-completions",
-            "text/event-stream; charset=utf-8",
-            STOP,
-            "/proxy%20prefix/v1/chat/completions",
-        ),
-        (
-            false,
-            "ollama-chat",
-            "application/x-ndjson",
-            b"{\"message\":{\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\"}\n".as_slice(),
-            "/proxy%20prefix/api/chat",
-        ),
-    ] {
-        let (address, server) = serve("200 OK", content_type, vec![frame.to_vec()]).await;
-        let provider = provider(address, openai, 5);
+    for case in BUILT_INS {
+        let (address, server) = serve(
+            "200 OK",
+            case.content_type,
+            vec![case.stop.as_bytes().to_vec()],
+        )
+        .await;
+        let provider = provider(address, case.id, 5);
         let mut request = request();
         request.temperature = Some(0.25);
         request
@@ -142,11 +189,13 @@ async fn sends_the_exact_prepared_body_for_each_provider_and_preserves_function_
         });
 
         let prepared = provider.prepare_generation(&request).unwrap();
-        assert_eq!(prepared.protocol().as_str(), api_surface);
+        assert_eq!(prepared.protocol().as_str(), case.api_surface);
         assert_eq!(prepared.provider(), &provider);
+        assert_eq!(prepared.model(), request.model);
         let exact_body = prepared.body().to_vec();
+        let key_required = case.generation_key == Required;
         let mut stream = prepared
-            .send(openai.then_some(b"fixture-key"))
+            .send(key_required.then_some(b"fixture-key"))
             .await
             .unwrap();
         assert_eq!(
@@ -158,31 +207,85 @@ async fn sends_the_exact_prepared_body_for_each_provider_and_preserves_function_
         );
 
         let (headers, body) = server.await.unwrap();
-        assert!(headers.starts_with(&format!("POST {path} HTTP/1.1")));
-        assert_eq!(
-            headers.contains("authorization: Bearer fixture-key"),
-            openai
-        );
+        assert!(headers.starts_with(&format!("POST {} HTTP/1.1", case.path)));
+        assert_eq!(headers.contains("authorization:"), key_required);
         assert_eq!(body, exact_body);
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["model"], request.model);
         assert_eq!(body["stream"], true);
         let arguments = &body["messages"][2]["tool_calls"][0]["function"]["arguments"];
-        if openai {
-            assert_eq!(body["stream_options"]["include_usage"], true);
-            assert_eq!(body["max_completion_tokens"], 32);
-            assert_eq!(body["temperature"], 0.25);
-            assert_eq!(arguments, "{ \"q\": 1 }");
-        } else {
-            assert_eq!(body["truncate"], false);
-            assert_eq!(body["shift"], false);
-            assert_eq!(body["options"]["num_predict"], 32);
-            assert_eq!(body["options"]["temperature"], 0.25);
-            assert_eq!(arguments, &json!({"q": 1}));
+        match case.id {
+            OpenAi => {
+                assert_eq!(body["stream_options"]["include_usage"], true);
+                assert_eq!(body["max_completion_tokens"], 32);
+                assert_eq!(body["temperature"], 0.25);
+                assert_eq!(arguments, "{ \"q\": 1 }");
+            }
+            Ollama => {
+                assert_eq!(body["truncate"], false);
+                assert_eq!(body["shift"], false);
+                assert_eq!(body["options"]["num_predict"], 32);
+                assert_eq!(body["options"]["temperature"], 0.25);
+                assert_eq!(arguments, &json!({"q": 1}));
+            }
         }
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(body["messages"][3]["tool_call_id"], "call-1");
         assert_eq!(body["tools"][0]["function"]["parameters"]["type"], "object");
+    }
+}
+
+#[tokio::test]
+async fn authenticated_streams_report_usage_once_and_require_a_terminal_frame() {
+    for case in BUILT_INS {
+        for complete in [true, false] {
+            let mut chunks = vec![case.text.as_bytes().to_vec()];
+            if complete {
+                chunks.push(case.stop_with_usage.as_bytes().to_vec());
+            }
+            let (address, server) = serve("200 OK", case.content_type, chunks).await;
+            let provider = provider(address, case.id, 5);
+            let mut stream = provider
+                .generate(&request(), Some(b"fixture-key"))
+                .await
+                .unwrap();
+            let (headers, body) = server.await.unwrap();
+            assert_eq!(
+                headers
+                    .lines()
+                    .filter(|line| *line == "authorization: Bearer fixture-key")
+                    .count(),
+                1
+            );
+            assert!(!std::str::from_utf8(&body).unwrap().contains("fixture-key"));
+            assert_eq!(
+                stream.next_event().await.unwrap(),
+                Some(GenerationEvent::Text("Hello".into()))
+            );
+            if complete {
+                assert_eq!(
+                    events(&mut stream).await,
+                    [
+                        GenerationEvent::Finish(FinishReason::Stop),
+                        GenerationEvent::Usage(Usage {
+                            input_tokens: 12,
+                            output_tokens: 3,
+                            cached_input_tokens: None,
+                            reasoning_output_tokens: None,
+                        }),
+                        GenerationEvent::Done,
+                    ],
+                    "{:?}",
+                    case.id
+                );
+            } else {
+                assert_eq!(
+                    stream.next_event().await.unwrap_err().code,
+                    ErrorCode::Interrupted
+                );
+            }
+            assert!(stream.next_event().await.unwrap().is_none());
+        }
     }
 }
 
@@ -205,7 +308,7 @@ async fn reads_split_utf8_interleaved_functions_and_the_usage_trailer() {
         vec![body[..split].to_vec(), body[split..].to_vec()],
     )
     .await;
-    let mut stream = provider(address, true, 5)
+    let mut stream = provider(address, OpenAi, 5)
         .generate(&request(), Some(b"fixture-key"))
         .await
         .unwrap();
@@ -254,8 +357,7 @@ async fn reads_split_utf8_interleaved_functions_and_the_usage_trailer() {
 async fn incomplete_or_invalid_streams_preserve_partial_output_without_completing() {
     let partial = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n";
     for (suffix, expected, finish) in [
-        (b"".as_slice(), ErrorCode::Interrupted, None),
-        (b"data: [DONE]\n", ErrorCode::Interrupted, None),
+        (b"data: [DONE]\n".as_slice(), ErrorCode::Interrupted, None),
         (b"data: [DONE]\n\n", ErrorCode::MalformedStream, None),
         (b"data: {secret}\n\n", ErrorCode::MalformedStream, None),
         (b"data: {\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"secret\"}}\n\ndata: [DONE]\n\n", ErrorCode::ContextOverflow, None),
@@ -264,7 +366,7 @@ async fn incomplete_or_invalid_streams_preserve_partial_output_without_completin
     ] {
         let body = [partial.as_slice(), suffix].concat();
         let (address, server) = serve("200 OK", "text/event-stream", vec![body]).await;
-        let mut stream = provider(address, true, 5).generate(&request(), Some(b"fixture-key")).await.unwrap();
+        let mut stream = provider(address, OpenAi, 5).generate(&request(), Some(b"fixture-key")).await.unwrap();
         assert_eq!(stream.next_event().await.unwrap(), Some(GenerationEvent::Text("partial".into())));
         if let Some(reason) = finish {
             assert_eq!(stream.next_event().await.unwrap(), Some(GenerationEvent::Finish(reason)));
@@ -280,34 +382,32 @@ async fn incomplete_or_invalid_streams_preserve_partial_output_without_completin
 
 #[tokio::test]
 async fn classifies_http_errors_without_echoing_provider_bodies() {
-    for (status, body, expected) in [
-        ("401 Unauthorized", "secret", ErrorCode::Authentication),
-        ("429 Too Many Requests", "secret", ErrorCode::RateLimit),
-        ("503 Unavailable", "secret", ErrorCode::Unavailable),
-        (
-            "404 Not Found",
-            r#"{"error":{"type":"not_found_error","message":"secret"}}"#,
-            ErrorCode::ModelNotFound,
-        ),
-        (
-            "400 Bad Request",
-            r#"{"error":{"code":"context_length_exceeded","message":"secret"}}"#,
-            ErrorCode::ContextOverflow,
-        ),
-        ("400 Bad Request", "secret", ErrorCode::InvalidRequest),
-        ("200 OK", "secret", ErrorCode::MalformedStream),
-    ] {
-        let (address, server) =
-            serve(status, "application/json", vec![body.as_bytes().to_vec()]).await;
-        let Err(error) = provider(address, true, 5)
-            .generate(&request(), Some(b"fixture-key"))
-            .await
-        else {
-            panic!("expected provider failure");
-        };
-        assert_eq!(error.code, expected);
-        assert!(!error.message.contains("secret"));
-        server.await.unwrap();
+    for case in BUILT_INS {
+        for (status, body, expected) in [
+            ("401 Unauthorized", "secret", ErrorCode::Authentication),
+            ("429 Too Many Requests", "secret", ErrorCode::RateLimit),
+            ("503 Unavailable", "secret", ErrorCode::Unavailable),
+            (
+                "404 Not Found",
+                case.missing_model,
+                ErrorCode::ModelNotFound,
+            ),
+            ("400 Bad Request", case.overflow, ErrorCode::ContextOverflow),
+            ("400 Bad Request", "secret", ErrorCode::InvalidRequest),
+            ("200 OK", "secret", ErrorCode::MalformedStream),
+        ] {
+            let (address, server) =
+                serve(status, "application/json", vec![body.as_bytes().to_vec()]).await;
+            let Err(error) = provider(address, case.id, 5)
+                .generate(&request(), Some(b"fixture-key"))
+                .await
+            else {
+                panic!("expected provider failure");
+            };
+            assert_eq!(error.code, expected, "{:?} {status}", case.id);
+            assert!(!error.message.contains("secret"));
+            server.await.unwrap();
+        }
     }
 }
 
@@ -325,7 +425,7 @@ async fn a_stalled_stream_times_out_and_dropping_a_stream_disconnects() {
             let mut byte = [0];
             assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
         });
-        let mut stream = provider(address, true, 1)
+        let mut stream = provider(address, OpenAi, 1)
             .generate(&request(), Some(b"fixture-key"))
             .await
             .unwrap();
@@ -344,21 +444,44 @@ async fn a_stalled_stream_times_out_and_dropping_a_stream_disconnects() {
 }
 
 #[tokio::test]
-async fn rejects_invalid_input_and_credentials_before_connecting() {
-    let provider = provider("127.0.0.1:1".parse().unwrap(), true, 1);
-    for credential in [None, Some(b"secret\n".as_slice())] {
-        let Err(error) = provider.generate(&request(), credential).await else {
-            panic!("expected credential validation failure");
+async fn discovery_and_generation_follow_their_credential_contracts() {
+    for case in BUILT_INS {
+        let provider = provider("127.0.0.1:1".parse().unwrap(), case.id, 1);
+        assert_eq!(provider.id(), case.id);
+        assert_eq!(provider.generation_credential(), case.generation_key);
+        assert_eq!(
+            provider.discovery().map(|d| d.credential_requirement()),
+            case.discovery_key
+        );
+        if let Some(discovery) = provider.discovery() {
+            let error = discovery
+                .discover_until(
+                    &request().model,
+                    Some(b"secret\n"),
+                    std::time::Instant::now() + Duration::from_secs(1),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidConfig);
+            assert!(!error.message.contains("secret"));
+        }
+        for credential in [None, Some(b"secret\n".as_slice())] {
+            if credential.is_none() && case.generation_key == Optional {
+                continue;
+            }
+            let Err(error) = provider.generate(&request(), credential).await else {
+                panic!("expected credential validation failure");
+            };
+            assert_eq!(error.code, ErrorCode::Authentication);
+            assert!(!error.message.contains("secret"));
+        }
+        let mut request = request();
+        request.temperature = Some(f64::NAN);
+        let Err(error) = provider.prepare_generation(&request) else {
+            panic!("expected option validation failure");
         };
-        assert_eq!(error.code, ErrorCode::Authentication);
-        assert!(!error.message.contains("secret"));
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
     }
-    let mut request = request();
-    request.temperature = Some(f64::NAN);
-    let Err(error) = provider.prepare_generation(&request) else {
-        panic!("expected option validation failure");
-    };
-    assert_eq!(error.code, ErrorCode::InvalidRequest);
 }
 
 #[tokio::test]
@@ -375,7 +498,7 @@ async fn decodes_ollama_reasoning_text_tools_and_terminal_usage() {
         vec![body[..split].to_vec(), body[split..].to_vec()],
     )
     .await;
-    let mut stream = provider(address, false, 5)
+    let mut stream = provider(address, Ollama, 5)
         .generate(&request(), None)
         .await
         .unwrap();
@@ -416,7 +539,7 @@ async fn ollama_reports_overflow_and_requires_a_complete_terminal_frame() {
     ]);
     let (address, server) =
         serve("400 Bad Request", "application/json", vec![ERROR.to_vec()]).await;
-    let Err(error) = provider(address, false, 5).generate(&request, None).await else {
+    let Err(error) = provider(address, Ollama, 5).generate(&request, None).await else {
         panic!("expected overflow");
     };
     assert_eq!(error.code, ErrorCode::ContextOverflow);
@@ -428,7 +551,6 @@ async fn ollama_reports_overflow_and_requires_a_complete_terminal_frame() {
 
     for (suffix, expected) in [
         (ERROR, ErrorCode::ContextOverflow),
-        (b"".as_slice(), ErrorCode::Interrupted),
         (b"{invalid}\n".as_slice(), ErrorCode::MalformedStream),
     ] {
         let body = [
@@ -437,7 +559,7 @@ async fn ollama_reports_overflow_and_requires_a_complete_terminal_frame() {
         ]
         .concat();
         let (address, server) = serve("200 OK", "application/x-ndjson", vec![body]).await;
-        let mut stream = provider(address, false, 5)
+        let mut stream = provider(address, Ollama, 5)
             .generate(&request, None)
             .await
             .unwrap();
