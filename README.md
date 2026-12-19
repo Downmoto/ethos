@@ -1,6 +1,6 @@
 # Ethos
 
-Ethos 0.3.0 runs persistent text conversations with local Ollama models or OpenAI Chat Completions. A foreground daemon owns private workspaces, projects, agents and sessions. Use the host CLI to manage the instance and the authenticated HTTP API or the [Vox prototype](#vox-prototype) to chat. Agents have no tools in this release.
+Ethos 0.3.1 runs persistent text conversations with local Ollama models or OpenAI Chat Completions. A foreground daemon owns private workspaces, projects, agents and sessions. Use the host CLI to manage the instance and the authenticated HTTP API or the [Vox prototype](#vox-prototype) to chat. Agents have no tools in this release.
 
 ## Start an instance
 
@@ -19,7 +19,7 @@ Save the token printed by `api token create`. Ethos stores only its hash and pri
 target/release/ethos status --json
 ```
 
-The home path comes from `--home PATH`, then `ETHOS_HOME`, then `~/.ethos`. All host commands accept `--home` before the subcommand. A new home's parent directory must already exist. A second `init` validates an existing complete home without resetting it. An existing 0.1.0 database has schema version 1 and is rejected by `init` and `run` without modification; use a fresh home for 0.3.0. An existing version-2 instance can start, but **version-1 workspace databases are isolated**. Keep a clean backup of older workspaces. There is no automatic conversion of their history.
+The home path comes from `--home PATH`, then `ETHOS_HOME`, then `~/.ethos`. All host commands accept `--home` before the subcommand. A new home's parent directory must already exist. A second `init` validates an existing complete home without resetting it. An existing 0.1.0 database has schema version 1 and is rejected by `init` and `run` without modification; use a fresh home for 0.3.1. An existing version-2 instance can start, but **version-1 workspace databases are isolated**. Keep a clean backup of older workspaces. There is no automatic conversion of their history.
 
 | Host command | Purpose |
 |---|---|
@@ -200,7 +200,7 @@ The context response traces the sources and budget for each call, including summ
 
 - Current system and security instructions, the admitted agent instructions, latest effective input and any unresolved tool exchange take priority. Next come recent complete turns, relevant summaries, then optional older material, project sources and memory candidates. Agent edits apply on the next turn.
 - Ethos removes redundant deltas, obsolete revisions and superseded summaries before asking a model to summarise the oldest eligible complete turns. Provider reasoning stays available for inspection when returned and is excluded from future prompts. Cancelled and overflow-rejected inputs stay in history but are omitted from later prompts.
-- Tests simulate tool exchanges, project material and memory candidates in 0.3.0. A tool result stays complete through the successful call that consumes it and the next two completed turns. A compact receipt can replace it afterwards, or earlier under pressure once consumed. This release does not execute tools.
+- Tests simulate tool exchanges, project material and memory candidates in 0.3.1. A tool result stays complete through the successful call that consumes it and the next two completed turns. A compact receipt can replace it afterwards, or earlier under pressure once consumed. This release does not execute tools.
 
 Preflight assumes roughly four UTF-8 bytes per token plus message framing. It reserves 10% of the budget with a 256-token minimum for safety and up to 1,024 output tokens by default. An explicit output limit is never silently reduced. If mandatory input cannot fit or the provider rejects the context, check `context_overflow`, shorten the input or adjust the reserve and start a new turn. The session remains usable.
 
@@ -293,7 +293,7 @@ Legacy agent files with a `{ provider, name }` model table can still be read. Us
 
 To move a workspace, stop both source and destination instances cleanly. Copy the entire `workspaces/<workspace-id>/` directory into the destination `workspaces/` directory while both instances are stopped. Never overwrite an existing directory with that ID. Copy as the destination owner or restore its ownership and private file modes afterwards. On the next start, the destination discovers the workspace with its original ID, project, agent, session, and history. It keeps its own API credential.
 
-Live or uncleanly stopped workspaces are unsupported copy sources. Version 0.3.0 has no consistent live backup or export; stop cleanly before taking a copy. If shutdown was interrupted, inspect `status --json` and the daemon logs before restarting.
+Live or uncleanly stopped workspaces are unsupported copy sources. Version 0.3.1 has no consistent live backup or export; stop cleanly before taking a copy. If shutdown was interrupted, inspect `status --json` and the daemon logs before restarting.
 
 ## Lifecycle and deployment
 
@@ -323,12 +323,12 @@ Initialise `/var/lib/ethos` as that user before starting the service. Keep `Time
 For a Linux Docker host, the repository Dockerfile builds the binary. Host networking lets a proxy on that host reach the container's loopback listener:
 
 ```sh
-docker build -t ethos:0.3.0 .
+docker build -t ethos:0.3.1 .
 mkdir -p -m 700 ethos-home
 docker run --rm --network host --user "$(id -u):$(id -g)" \
-  --mount "type=bind,src=$PWD/ethos-home,dst=/data" ethos:0.3.0 init
+  --mount "type=bind,src=$PWD/ethos-home,dst=/data" ethos:0.3.1 init
 docker run --rm --init --network host --name ethos --user "$(id -u):$(id -g)" \
-  --mount "type=bind,src=$PWD/ethos-home,dst=/data" ethos:0.3.0 run
+  --mount "type=bind,src=$PWD/ethos-home,dst=/data" ethos:0.3.1 run
 ```
 
 The bind mount preserves the home. Run host CLI commands as its owner, for example `docker exec --user "$(id -u):$(id -g)" ethos /usr/local/bin/ethos status` and the same prefix with `api token create`. Stop with `docker stop --timeout 35 ethos`. On a host where the API port is already in use, configure another loopback port before starting. Docker's default network mode would give the container a separate loopback address from the host proxy.
