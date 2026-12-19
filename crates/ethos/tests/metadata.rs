@@ -104,6 +104,13 @@ fn stopped_inspection_uses_only_caches_and_identifies_assumptions_and_prices() {
     assert_eq!(empty["limits"]["fallback"]["source"], "default");
     assert_eq!(empty["budget"]["output_tokens"], 1024);
     assert_eq!(empty["budget"]["input_budget_tokens"], 126720);
+    assert_eq!(empty["budget"]["estimator_name"], "utf8_bytes");
+    let mini = inspect(&path, "openai/gpt-5.4-mini");
+    assert_eq!(
+        mini["budget"]["estimator_name"],
+        "o200k_base_gpt_5_4_mini_chat"
+    );
+    assert_eq!(mini["budget"]["estimator_version"], 1);
     assert_eq!(empty["pricing_selection"], "unknown");
     assert!(empty["pricing_tier"].is_null());
     assert!(!path.join("cache").exists());

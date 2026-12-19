@@ -1,0 +1,2 @@
+# Preserve OpenAI's published checksum across checkout platforms.
+crates/model_provider/data/o200k_base.tiktoken binary

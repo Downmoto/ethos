@@ -44,6 +44,8 @@ pub enum Diagnostic {
 /// Selected metadata remains immutable when configuration or discovery changes.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ModelLimits {
+    #[serde(skip)]
+    pub(crate) tokenizer: Option<model_provider::tokens::ChatTokenizer>,
     pub context_window: Option<ContextWindow>,
     pub input_ceiling_tokens: Option<u64>,
     pub output_ceiling_tokens: Option<u64>,
@@ -184,6 +186,7 @@ pub fn resolve(
         }
     }
     Ok(ModelLimits {
+        tokenizer: provider.chat_tokenizer(model),
         context_window: window,
         input_ceiling_tokens,
         output_ceiling_tokens,

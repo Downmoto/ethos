@@ -1,9 +1,10 @@
 //! Request budgeting and model-specific option validation owned by the ARE.
 
 use crate::limits::ModelLimits;
-use context::{ByteEstimate, TokenEstimate};
+use context::{ByteEstimate, Exchange, TokenEstimate, ToolReceipt};
 use ethos_core::{Error, ErrorCode};
 use ethos_domain::workspace::agent::AgentOptions;
+use model_provider::tokens::ChatTokenizer;
 use serde::Serialize;
 
 pub const DEFAULT_OUTPUT_TOKENS: u64 = 1024;
@@ -17,9 +18,52 @@ pub enum OutputSource {
     Default,
 }
 
+/// The zero-capability pipeline only dispatches text messages. Tool records
+/// retain the conservative estimator until their wire format is supported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Estimator(Option<ChatTokenizer>);
+
+impl ModelLimits {
+    pub(crate) fn estimator(&self) -> Estimator {
+        Estimator(self.tokenizer)
+    }
+}
+
+impl Estimator {
+    pub(crate) fn max_text_bytes(self, tokens: u64) -> u64 {
+        tokens.saturating_mul(self.0.map_or(1, ChatTokenizer::max_bytes_per_token))
+    }
+}
+
+impl TokenEstimate for Estimator {
+    fn estimate_message(&self, text: &str) -> u64 {
+        match self.0 {
+            Some(tokenizer) => tokenizer.estimate_message(text),
+            None => ByteEstimate.estimate_message(text),
+        }
+    }
+
+    fn estimate_exchange(&self, exchange: &Exchange<'_>) -> u64 {
+        ByteEstimate.estimate_exchange(exchange)
+    }
+
+    fn estimate_receipt(&self, receipt: &ToolReceipt<'_>) -> u64 {
+        ByteEstimate.estimate_receipt(receipt)
+    }
+
+    fn name(&self) -> &'static str {
+        self.0.map_or(ByteEstimate.name(), ChatTokenizer::name)
+    }
+
+    fn version(&self) -> u32 {
+        self.0
+            .map_or(ByteEstimate.version(), ChatTokenizer::version)
+    }
+}
+
 /// Request-time bounds and reserves, separate from provider-reported usage.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct RequestBudget<E = ByteEstimate> {
+pub struct RequestBudget<E = Estimator> {
     #[serde(skip)]
     estimator: E,
     pub limits: ModelLimits,
@@ -59,7 +103,7 @@ pub fn resolve<'a>(
     options: &AgentOptions,
     required_messages: impl IntoIterator<Item = &'a str>,
 ) -> Result<RequestBudget, Error> {
-    resolve_with(ByteEstimate, limits, options, required_messages)
+    resolve_with(limits.estimator(), limits, options, required_messages)
 }
 
 /// Retain the estimator for the final check and context selection.

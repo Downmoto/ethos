@@ -530,3 +530,115 @@ async fn outbound_checks_precede_the_atomic_snapshot_and_use_the_final_text() {
     registry.close().unwrap();
     fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn recorded_openai_conversation_fits_and_matches_each_saved_input_count() {
+    use are::{Policy, TextPolicy, TurnKey};
+    use ethos_domain::workspace::{
+        agent::AgentOptions, request::RequestCompletion, turn::TurnUpdate,
+    };
+    let root = std::env::temp_dir().join(format!("are-{}", WorkspaceId::generate()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let mut owner = WorkspaceOwner::create(&root, "Token counts").unwrap();
+    let workspace = owner.manifest().id;
+    let model = "gpt-5.4-mini";
+    let definition = owner
+        .create_agent(AgentSpec {
+            name: "Usage".into(),
+            model: format!("openai/{model}"),
+            options: AgentOptions {
+                max_output_tokens: Some(32),
+                ..Default::default()
+            },
+            capabilities: vec![],
+        })
+        .unwrap();
+    let session = owner.create_session(None, definition.id).unwrap().id;
+    owner.close().unwrap();
+    let registry = WorkspaceRegistry::discover(&root).unwrap();
+    let cell = registry.get(workspace).unwrap();
+    let stages = MiddlewareChain::default();
+
+    // The ten-turn usage run on 2026-12-19. Give the last request exactly
+    // enough room for its input, the 32-token output cap and 256-token margin.
+    for observed in [30, 48, 66, 84, 102, 120, 138, 156, 174, 192] {
+        let provider = Provider::OpenAi(Default::default());
+        let metadata = Default::default();
+        let agent = PreparedAgent {
+            definition: definition.clone(),
+            limits: limits::resolve(&provider, model, &metadata, 480, ValueSource::Default)
+                .unwrap(),
+            model_name: model.into(),
+            provider,
+            metadata,
+            credential: None,
+        };
+        let TurnAdmission::Created(queued) = agent
+            .admit(
+                cell.clone(),
+                session,
+                format!("turn-{observed}"),
+                "Reply with only the word OK.".into(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected replay")
+        };
+        let turn = queued.id();
+        let (system, security) = TextPolicy.instructions(TurnKey {
+            workspace,
+            session,
+            turn,
+        });
+        let preparing = queued.prepare(&stages).await.unwrap();
+        let call = preparing
+            .prepare_generation(system, security, &stages, |_| Ok(()))
+            .await
+            .unwrap();
+        let id = call.request_id().to_owned();
+        cell.run(move |owner| {
+            let snapshot = owner.turn_context(session, turn)?;
+            let [request] = snapshot.requests.as_slice() else {
+                panic!("expected one generation")
+            };
+            assert_eq!(request.input_tokens_estimate, Some(observed));
+            assert_eq!(
+                request.budget["estimator_name"],
+                "o200k_base_gpt_5_4_mini_chat"
+            );
+            assert_eq!(request.budget["estimator_version"], 1);
+            assert_eq!(request.budget["required_input_estimate"], 30);
+            assert_eq!(request.budget["input_budget_tokens"], 192);
+            // Replay the recorded reply locally, without sending a provider request.
+            owner.update_turn(
+                session,
+                turn,
+                TurnUpdate::StartStreaming { request_id: &id },
+            )?;
+            owner.update_turn(
+                session,
+                turn,
+                TurnUpdate::Output {
+                    text: "OK",
+                    reasoning: false,
+                    observed_bytes: 2,
+                },
+            )?;
+            owner.update_turn(
+                session,
+                turn,
+                TurnUpdate::Complete(RequestCompletion {
+                    request_id: &id,
+                    finish_reason: "stop",
+                    usage: None,
+                    output_tokens_estimate: Some(2),
+                }),
+            )
+        })
+        .await
+        .unwrap();
+    }
+    registry.close().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
