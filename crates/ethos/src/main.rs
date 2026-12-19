@@ -39,6 +39,7 @@ async fn main() -> std::process::ExitCode {
                 | ErrorCode::SessionBusy
                 | ErrorCode::Unavailable
                 | ErrorCode::SummaryFailed
+                | ErrorCode::ProviderCredentialInvalid
                 | ErrorCode::ProviderCredentialMissing
                 | ErrorCode::WorkspaceOverloaded => 3,
                 ErrorCode::CriticalFailure

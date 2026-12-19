@@ -1986,6 +1986,45 @@ fn turn_fixture() -> TurnFixture {
 }
 
 #[test]
+fn malformed_stored_credential_rejects_admission_without_blaming_the_message() {
+    let f = turn_fixture();
+    assert!(
+        invoke(
+            &f.path,
+            &["provider", "credential", "set", "ollama", "fixture"]
+        )
+        .status
+        .success()
+    );
+    fs::write(
+        f.path.join("secrets/providers/ollama"),
+        b"private-fixture\n",
+    )
+    .unwrap();
+    let mut owner = start_turn_daemon(&f.path);
+    let auth = Some(f.authorization.as_str());
+    let (status, body, _) = response_with_headers(
+        f.port,
+        "POST",
+        &f.route,
+        auth,
+        Some(r#"{"content":"hello"}"#),
+        &[("Idempotency-Key", "first")],
+    );
+    assert_eq!(status, 503);
+    assert_eq!(body["error"]["code"], "provider_credential_invalid");
+    assert!(!body.to_string().contains("private-fixture"));
+    let history = format!("{}/events", f.route.strip_suffix("/turns").unwrap());
+    assert_eq!(
+        get(f.port, &history, auth).1["items"],
+        serde_json::json!([])
+    );
+    assert!(invoke(&f.path, &["stop"]).status.success());
+    assert!(owner.0.wait().unwrap().success());
+    fs::remove_dir_all(f.path).unwrap();
+}
+
+#[test]
 fn turn_routes_require_auth_and_preserve_session_scoped_replay_and_cancellation() {
     let TurnFixture {
         path,

@@ -30,7 +30,7 @@ fn turn_key((workspace, session, turn): (String, String, String)) -> Result<Turn
 
 fn turn_error(error: Error) -> ApiFailure {
     match error.code {
-        ErrorCode::ProviderCredentialMissing => {
+        ErrorCode::ProviderCredentialInvalid | ErrorCode::ProviderCredentialMissing => {
             ApiFailure::new(StatusCode::SERVICE_UNAVAILABLE, error.code.as_str())
         }
         _ => domain_error(error, "turn_unavailable"),

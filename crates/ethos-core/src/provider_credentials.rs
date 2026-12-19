@@ -164,7 +164,8 @@ pub fn read(home: &Home, id: &str) -> Result<Option<Credential>, Error> {
     file.take((MAX_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(storage_error)?;
-    validate_bytes(&bytes)?;
+    validate_bytes(&bytes)
+        .map_err(|error| Error::new(ErrorCode::ProviderCredentialInvalid, error.message))?;
     Ok(Some(Credential(bytes)))
 }
 
