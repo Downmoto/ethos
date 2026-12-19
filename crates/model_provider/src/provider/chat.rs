@@ -19,22 +19,51 @@ use reqwest::{
     Response, StatusCode,
     header::{ACCEPT, CONTENT_TYPE},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
 const MAX_ERROR_BYTES: usize = 16 * 1024;
+
+/// Request-time facts used to evaluate catalogue prices against eventual usage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PricingQualifiers {
+    pub service_tier: String,
+    pub region: Option<String>,
+    pub batch: bool,
+}
 
 /// A request encoded without network access. Its exact body can be stored
 /// before dispatch, and the credential is supplied separately.
 pub struct PreparedGeneration {
     provider: Provider,
     protocol: GenerationProtocol,
+    model: String,
+    pricing: PricingQualifiers,
     endpoint: Url,
     body: Vec<u8>,
 }
 
 impl Provider {
+    fn pricing_qualifiers(&self) -> PricingQualifiers {
+        // Both streaming adapters use the default tier and send individual requests.
+        // A proxy connection cannot establish the upstream processing region.
+        let region = match self {
+            Self::OpenAi(settings)
+                if settings.base_url.trim_end_matches('/')
+                    == super::OpenAiProvider::DEFAULT_BASE_URL =>
+            {
+                Some("global".into())
+            }
+            Self::OpenAi(_) | Self::Ollama(_) => None,
+        };
+        PricingQualifiers {
+            service_tier: "default".into(),
+            region,
+            batch: false,
+        }
+    }
+
     pub fn prepare_generation(&self, request: &ModelRequest) -> Result<PreparedGeneration, Error> {
         self.generation_protocol().prepare(self, request)
     }
@@ -74,6 +103,8 @@ impl GenerationProtocol {
         Ok(PreparedGeneration {
             provider: provider.clone(),
             protocol: self,
+            model: request.model.clone(),
+            pricing: provider.pricing_qualifiers(),
             endpoint,
             body: encode(request, self)?,
         })
@@ -88,6 +119,14 @@ impl PreparedGeneration {
 
     pub fn protocol(&self) -> GenerationProtocol {
         self.protocol
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub fn pricing_qualifiers(&self) -> &PricingQualifiers {
+        &self.pricing
     }
 
     pub fn body(&self) -> &[u8] {
@@ -353,6 +392,24 @@ mod tests {
     use crate::provider::ProviderId;
 
     #[test]
+    fn only_the_default_openai_connection_assumes_global_processing() {
+        for (url, region) in [
+            ("https://api.openai.com/v1/", Some("global")),
+            ("https://api.openai.com/v1/proxy", None),
+            ("https://proxy.example.org/v1", None),
+        ] {
+            let provider = Provider::OpenAi(crate::provider::OpenAiProvider {
+                base_url: url.into(),
+                ..Default::default()
+            });
+            let pricing = provider.pricing_qualifiers();
+            assert_eq!(pricing.region.as_deref(), region);
+            assert_eq!(pricing.service_tier, "default");
+            assert!(!pricing.batch);
+        }
+    }
+
+    #[test]
     fn shared_protocol_preserves_provider_identity_and_connection() {
         let request = ModelRequest {
             model: "namespace/model:tag".into(),
@@ -367,6 +424,12 @@ mod tests {
         // Exercise the same protocol against a second connection without
         // changing the built-in Ollama mapping or sending either request.
         let local = ChatCompletions.prepare(&ollama, &request).unwrap();
+        assert_eq!(remote.model(), request.model);
+        assert_eq!(
+            remote.pricing_qualifiers().region.as_deref(),
+            Some("global")
+        );
+        assert_eq!(local.pricing_qualifiers().region, None);
         assert_eq!(remote.protocol(), local.protocol());
         assert_eq!(remote.body(), local.body());
         assert_eq!(remote.provider().id(), ProviderId::OpenAi);

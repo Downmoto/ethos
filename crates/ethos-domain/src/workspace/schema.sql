@@ -77,6 +77,7 @@ CREATE TABLE model_requests (
     cost_basis TEXT NOT NULL DEFAULT 'unknown' CHECK (cost_basis IN (
         'provider_usage', 'estimated_usage', 'partial', 'unknown'
     )),
+    pricing_qualifiers_json TEXT CHECK (json_valid(pricing_qualifiers_json)),
     UNIQUE (id, turn_id),
     CHECK (turn_id IS NULL OR session_id IS NOT NULL),
     FOREIGN KEY (session_id, turn_id) REFERENCES turns(session_id, id)

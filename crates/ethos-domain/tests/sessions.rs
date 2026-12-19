@@ -849,6 +849,17 @@ fn ledger_commits_exact_snapshots_and_prices_each_attempt_from_its_own_revision(
     assert_eq!(stored.1.as_bytes(), generation.body());
     assert_eq!(stored.2, json!(sources).to_string());
     assert_eq!(stored.3, budget.to_string());
+    let qualifiers: String = db
+        .query_row(
+            "SELECT pricing_qualifiers_json FROM model_requests WHERE id=?1",
+            [&summary],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&qualifiers).unwrap(),
+        json!({"service_tier":"default","region":"global","batch":false})
+    );
     let old_revision = metadata.catalogue.as_ref().unwrap().revision().to_string();
     metadata = catalogue(3.0);
     let result = RequestCompletion {
@@ -982,6 +993,7 @@ fn local_ollama_keeps_unpriced_usage_and_rejects_another_connection() {
     assert!(db.query_row("SELECT input_tokens=10 AND output_tokens=3 AND input_tokens_estimate=12 AND price_json IS NULL
         AND estimated_cost_usd IS NULL AND cost_basis='unknown'
         AND provider_id='ollama' AND api_surface='ollama-chat'
+        AND json_type(pricing_qualifiers_json,'$.region')='null'
         FROM model_requests WHERE purpose='summary'",[],|r| r.get::<_,bool>(0)).unwrap());
     drop(db);
     owner.close().unwrap();
@@ -1387,6 +1399,55 @@ fn global_openai_usage_excludes_the_regional_processing_surcharge() {
     let totals = owner.usage_totals(&Default::default()).unwrap();
     assert_eq!(totals.missing_cost_requests, 0);
     assert_eq!(totals.estimated_cost_usd, Some(0.0000405));
+    owner.close().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn opening_earlier_v2_requests_preserves_usage_and_cost_without_inventing_qualifiers() {
+    let root = root();
+    let owner = WorkspaceOwner::create(&root, "Earlier pricing").unwrap();
+    let workspace = owner.manifest().id;
+    owner.close().unwrap();
+    let path = root.join(workspace.to_string()).join("workspace.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "ALTER TABLE model_requests DROP COLUMN pricing_qualifiers_json;
+        INSERT INTO model_requests (id,project_id,purpose,provider_id,model_name,api_surface,state,
+            started_at,input_tokens,output_tokens,price_json,estimated_cost_usd,cost_basis)
+        VALUES ('legacy','default','generation','openai','model-1','chat-completions','completed',
+            '2026-12-19T01:13:27.308Z',30,4,'{}',0.0000405,'provider_usage')",
+    )
+    .unwrap();
+    drop(db);
+    let mut owner = WorkspaceOwner::open(&root, workspace).unwrap();
+    let totals = owner.usage_totals(&Default::default()).unwrap();
+    assert_eq!(totals.estimated_cost_usd, Some(0.0000405));
+    let (session, turn) = admit(&mut owner);
+    owner
+        .update_turn(session, turn, TurnUpdate::Prepare("hello"))
+        .unwrap();
+    let new = prepare_request(&mut owner, session, turn);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    assert!(
+        db.query_row(
+            "SELECT pricing_qualifiers_json IS NULL AND price_json='{}'
+        AND input_tokens=30 AND output_tokens=4 AND cost_basis='provider_usage'
+        FROM model_requests WHERE id='legacy'",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+    assert!(
+        db.query_row(
+            "SELECT pricing_qualifiers_json IS NOT NULL FROM model_requests WHERE id=?1",
+            [new],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+    drop(db);
     owner.close().unwrap();
     fs::remove_dir_all(root).unwrap();
 }

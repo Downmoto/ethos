@@ -13,7 +13,7 @@ pub fn valid_bearer_token(token: &[u8]) -> bool {
     !token.is_empty() && token.iter().all(|byte| byte.is_ascii_graphic())
 }
 
-pub use chat::{Generation, PreparedGeneration};
+pub use chat::{Generation, PreparedGeneration, PricingQualifiers};
 
 /// Wire format for a generation request and its streamed response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,10 +85,14 @@ pub struct OpenAiProvider {
     pub trusted_local_transport: bool,
 }
 
+impl OpenAiProvider {
+    const DEFAULT_BASE_URL: &'static str = "https://api.openai.com/v1";
+}
+
 impl Default for OpenAiProvider {
     fn default() -> Self {
         Self {
-            base_url: "https://api.openai.com/v1".into(),
+            base_url: Self::DEFAULT_BASE_URL.into(),
             timeout_seconds: 120,
             trusted_local_transport: false,
         }
