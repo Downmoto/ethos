@@ -40,6 +40,7 @@ async fn discovery_uses_the_preparations_credential_and_metadata_snapshot() {
                 native_context_tokens: Some(131072),
                 configured_context_tokens: Some(8192),
                 observed_context_tokens: Some(4096),
+                tokenizer: None,
                 capabilities: None,
             },
             100,

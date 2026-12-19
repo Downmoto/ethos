@@ -186,7 +186,12 @@ pub fn resolve(
         }
     }
     Ok(ModelLimits {
-        tokenizer: provider.chat_tokenizer(model),
+        tokenizer: provider.chat_tokenizer(
+            model,
+            provider_hints
+                .as_ref()
+                .filter(|_| metadata.discovery_error.is_none()),
+        ),
         context_window: window,
         input_ceiling_tokens,
         output_ceiling_tokens,

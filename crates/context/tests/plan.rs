@@ -523,6 +523,9 @@ fn invalid_exchanges_and_chains_are_rejected_at_construction() {
 fn injected_estimator_controls_history_receipts_and_zero_cost_mandatory_sources() {
     struct Fixed;
     impl TokenEstimate for Fixed {
+        fn request_overhead(&self) -> u64 {
+            5
+        }
         fn estimate_message(&self, text: &str) -> u64 {
             if text == "latest" { 0 } else { 1 }
         }
@@ -554,9 +557,9 @@ fn injected_estimator_controls_history_receipts_and_zero_cost_mandatory_sources(
         active(&now),
     ];
     let mut req = request(&turns);
-    req.input_budget_tokens = 6;
+    req.input_budget_tokens = 11;
     let plan = req.build(&Fixed).unwrap();
-    assert_eq!(plan.input_tokens(), 6);
+    assert_eq!(plan.input_tokens(), 11);
     let trace = plan.trace().find(|t| t.id == "tool").unwrap();
     assert_eq!((trace.tokens, trace.selected_tokens), (10, 2));
     assert_eq!(trace.decision, Decision::BudgetReceipt);

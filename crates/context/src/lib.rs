@@ -14,6 +14,10 @@ pub use source::*;
 /// Text estimation contract used by context budgeting. Implementations include
 /// their per-message protocol allowance and identify the algorithm in snapshots.
 pub trait TokenEstimate {
+    /// Fixed protocol tokens charged once per request, outside message costs.
+    fn request_overhead(&self) -> u64 {
+        0
+    }
     fn estimate_message(&self, text: &str) -> u64;
     fn estimate_exchange(&self, exchange: &Exchange<'_>) -> u64;
     fn estimate_receipt(&self, receipt: &ToolReceipt<'_>) -> u64;

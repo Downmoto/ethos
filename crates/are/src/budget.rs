@@ -36,6 +36,10 @@ impl Estimator {
 }
 
 impl TokenEstimate for Estimator {
+    fn request_overhead(&self) -> u64 {
+        self.0.map_or(0, ChatTokenizer::request_overhead)
+    }
+
     fn estimate_message(&self, text: &str) -> u64 {
         match self.0 {
             Some(tokenizer) => tokenizer.estimate_message(text),
@@ -88,11 +92,13 @@ fn estimate<'a>(
     estimator: &dyn TokenEstimate,
     messages: impl IntoIterator<Item = &'a str>,
 ) -> Result<u64, Error> {
-    messages.into_iter().try_fold(0_u64, |total, message| {
-        total
-            .checked_add(estimator.estimate_message(message))
-            .ok_or_else(overflow)
-    })
+    messages
+        .into_iter()
+        .try_fold(estimator.request_overhead(), |total, message| {
+            total
+                .checked_add(estimator.estimate_message(message))
+                .ok_or_else(overflow)
+        })
 }
 
 /// All mandatory messages must be supplied, including current system/security

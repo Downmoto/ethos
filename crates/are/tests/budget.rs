@@ -39,6 +39,7 @@ fn limits(
                         native_context_tokens: Some(131072),
                         configured_context_tokens: None,
                         observed_context_tokens: Some(tokens),
+                        tokenizer: None,
                         capabilities: None,
                     },
                     100,
@@ -261,4 +262,47 @@ fn summary_reserve_can_only_use_remaining_input_headroom() {
         let budget = budget::resolve(&selected, &Default::default(), ["hello"]).unwrap();
         assert_eq!(budget.summary_input_slack(), slack);
     }
+}
+
+#[test]
+fn qwen_template_prefix_is_charged_once_and_discovery_failure_restores_fallback() {
+    let provider = Provider::Ollama(Default::default());
+    let model = "qwen3:4b";
+    let record = CachedProviderMetadata::new(
+        &provider,
+        ProviderMetadata {
+            model: model.into(),
+            native_context_tokens: Some(308),
+            configured_context_tokens: None,
+            observed_context_tokens: None,
+            tokenizer: Some(model_provider::tokens::ChatTokenizer::Qwen3Ollama),
+            capabilities: None,
+        },
+        100,
+    )
+    .unwrap();
+    let mut snapshot = ModelMetadataSnapshot {
+        provider: Some(Arc::new(record)),
+        ..Default::default()
+    };
+    let resolve = |snapshot: &ModelMetadataSnapshot| {
+        limits::resolve(&provider, model, snapshot, 128000, ValueSource::Default).unwrap()
+    };
+    let messages = ["You are helpful.", "Hello"];
+    let budget = budget::resolve(&resolve(&snapshot), &AgentOptions::default(), messages).unwrap();
+    assert_eq!(budget.estimator_name, "qwen3_ollama_chat");
+    assert_eq!(budget.required_input_estimate, 20);
+    assert_eq!(budget.output_tokens, 32);
+    assert_eq!(budget.check_input(messages).unwrap(), 20);
+    assert!(
+        budget
+            .check_input(["You are helpful.", "Hello world"])
+            .is_err()
+    );
+
+    snapshot.discovery_error = Some(ErrorCode::Unavailable);
+    let fallback =
+        budget::resolve(&resolve(&snapshot), &AgentOptions::default(), messages).unwrap();
+    assert_eq!(fallback.estimator_name, "utf8_bytes");
+    assert_eq!(budget.check_input(messages).unwrap(), 20);
 }

@@ -518,3 +518,61 @@ async fn verify_live(provider: Provider, model: String, credential: Option<&[u8]
             .any(|event| matches!(event, GenerationEvent::Finish(_)))
     );
 }
+
+#[tokio::test]
+#[ignore = "requires the verified qwen3:4b model on local Ollama"]
+async fn live_ollama_qwen3_estimates() {
+    let port = std::env::var("ETHOS_TEST_OLLAMA_PORT")
+        .map(|p| p.parse::<u16>().unwrap())
+        .unwrap_or(11434);
+    let ollama = OllamaProvider {
+        base_url: format!("http://127.0.0.1:{port}/v1"),
+        ..Default::default()
+    };
+    let model = "qwen3:4b";
+    let metadata = ollama
+        .discover_until(
+            model,
+            None,
+            std::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let provider = Provider::Ollama(ollama);
+    let tokenizer = provider
+        .chat_tokenizer(model, Some(&metadata))
+        .expect("unknown GGUF or chat template");
+    let mut request = ModelRequest {
+        model: model.into(),
+        messages: vec![Message::System("Answer briefly.".into())],
+        max_output_tokens: Some(1),
+        ..request()
+    };
+    let mut estimate = tokenizer.request_overhead() + tokenizer.estimate_message("Answer briefly.");
+    for text in [
+        "What is 6 × 7?",
+        "こんにちは、世界！",
+        "fn add(x: u32) -> u32 { x + 1 }",
+        "Hello 🦫 café",
+        "Give a short recap.",
+    ] {
+        request.messages.push(Message::User(text.into()));
+        estimate += tokenizer.estimate_message(text);
+        let mut stream = provider.generate(&request, None).await.unwrap();
+        let actual = events(&mut stream)
+            .await
+            .into_iter()
+            .find_map(|event| match event {
+                GenerationEvent::Usage(usage) => Some(usage.input_tokens),
+                _ => None,
+            })
+            .expect("missing prompt usage");
+        eprintln!("estimated {estimate}, observed {actual}");
+        assert!(estimate.abs_diff(actual) <= 5.max(actual / 20));
+        request.messages.push(Message::Assistant {
+            content: Some("OK".into()),
+            tool_calls: vec![],
+        });
+        estimate += tokenizer.estimate_message("OK");
+    }
+}
