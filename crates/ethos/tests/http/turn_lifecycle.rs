@@ -164,6 +164,7 @@ fn crash_before_submission_recovers_without_sending() {
     let mut client = TcpStream::connect(("127.0.0.1", f.port)).unwrap();
     write!(client,"POST {} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {}\r\nIdempotency-Key: first\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{INPUT}",f.route,f.authorization,INPUT.len()).unwrap();
     assert_eq!(wait_exit(&mut daemon).code(), Some(86));
+    drop(client);
     let restarted = start_turn_daemon(&f.path);
     let location = f.accepted("first");
     let status = f.read(&location);
@@ -188,6 +189,7 @@ fn crash_after_submission_preserves_partial_output_and_unknown_usage() {
     );
     daemon.0.kill().unwrap();
     wait_exit(&mut daemon);
+    drop(reader);
     drop(provider);
     let restarted = start_turn_daemon(&f.path);
     assert_eq!(f.accepted("first"), location);
@@ -246,6 +248,7 @@ fn shutdown_closes_subscribers_then_drains_the_admitted_request() {
     while let Some((_, _, payload)) = read_frame(&mut reader) {
         assert_ne!(payload["state"], "interrupted");
     }
+    drop(reader);
     finish(provider);
     assert!(wait_exit(&mut daemon).success());
     assert!(
@@ -286,6 +289,8 @@ fn stalled_shutdown(block_commit: bool) {
     }
     terminate(&daemon);
     let exit = wait_exit(&mut daemon);
+    drop(reader);
+    drop(provider);
     drop(db);
     assert_eq!(exit.code(), Some(if block_commit { 4 } else { 0 }));
     assert_eq!(
