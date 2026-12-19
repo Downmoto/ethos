@@ -3,42 +3,77 @@
 use super::{MAX_REQUEST, Operation, Request, Response};
 use ethos_core::{Error, ErrorCode};
 use std::path::Path;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn exchange_timeout(operation: &Operation) -> Duration {
+    // Metadata can have one active job and one queued ahead of our own.
+    // The serial control listener may already be serving one such exchange.
+    let metadata = crate::metadata_service::REQUEST_BUDGET * 3;
+    let queue_and_io = metadata + Duration::from_secs(5);
+    queue_and_io
+        + match operation {
+            Operation::Reload | Operation::ModelInspect { .. } => metadata,
+            // Disk edits may differ from the daemon's active shutdown grace.
+            Operation::Stop => Duration::from_secs(ethos_core::config::MAX_GRACE_SECONDS.into()),
+            _ => Duration::ZERO,
+        }
+}
 
 /// None means no connection was established and no mutation was submitted.
 pub async fn request(
     path: &Path,
     operation: Operation,
 ) -> Result<Option<serde_json::Value>, Error> {
-    let stream = match UnixStream::connect(path).await {
-        Ok(stream) => stream,
-        Err(_) => return Ok(None),
+    let stream = match tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(path)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(_)) => return Ok(None),
+        Err(_) => {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "control connection timed out",
+            ));
+        }
     };
+    exchange(stream, operation).await.map(Some)
+}
+
+async fn exchange(stream: UnixStream, operation: Operation) -> Result<serde_json::Value, Error> {
     let request = Request {
         v: 1,
         op: operation,
     };
-    let response = request_connected(stream, &request).await.map_err(|error| {
-        match (error.code, &request.op) {
-            (ErrorCode::Unavailable, Operation::ApiTokenCreate | Operation::ApiTokenRotate) => {
-                Error::new(
-                    ErrorCode::Unavailable,
-                    "credential outcome is uncertain; rotate explicitly to recover",
-                )
-            }
-            (
+    let response = tokio::time::timeout(
+        exchange_timeout(&request.op),
+        request_connected(stream, &request),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(Error::new(
+            ErrorCode::Unavailable,
+            "control request timed out, outcome unknown",
+        ))
+    })
+    .map_err(|error| match (error.code, &request.op) {
+        (ErrorCode::Unavailable, Operation::ApiTokenCreate | Operation::ApiTokenRotate) => {
+            Error::new(
                 ErrorCode::Unavailable,
-                Operation::ProviderCredentialSet { .. }
-                | Operation::ProviderCredentialRemove { .. },
-            ) => Error::new(
-                ErrorCode::Unavailable,
-                "provider credential outcome is uncertain; set or remove it explicitly to recover",
-            ),
-            _ => error,
+                "credential outcome is uncertain; rotate explicitly to recover",
+            )
         }
+        (
+            ErrorCode::Unavailable,
+            Operation::ProviderCredentialSet { .. } | Operation::ProviderCredentialRemove { .. },
+        ) => Error::new(
+            ErrorCode::Unavailable,
+            "provider credential outcome is uncertain; set or remove it explicitly to recover",
+        ),
+        _ => error,
     })?;
-    response.result.map(Some)
+    response.result
 }
 
 async fn request_connected(mut stream: UnixStream, request: &Request) -> Result<Response, Error> {
@@ -138,6 +173,43 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::RestartRequired);
         assert_eq!(error.message, "restart required");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_peer_times_out_without_permitting_fallback() {
+        for (operation, seconds, message) in [
+            (Operation::Status, 50, "control request timed out"),
+            (Operation::Reload, 95, "control request timed out"),
+            (
+                Operation::ModelInspect {
+                    model: "test".into(),
+                },
+                95,
+                "control request timed out",
+            ),
+            (Operation::Stop, 650, "control request timed out"),
+            (
+                Operation::ApiTokenRotate,
+                50,
+                "credential outcome is uncertain",
+            ),
+            (
+                Operation::ProviderCredentialSet {
+                    id: "openai".into(),
+                    credential: "secret".into(),
+                },
+                50,
+                "provider credential outcome is uncertain",
+            ),
+        ] {
+            let (client, _silent_peer) = UnixStream::pair().unwrap();
+            let start = tokio::time::Instant::now();
+            let error = exchange(client, operation).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unavailable);
+            assert!(error.message.starts_with(message));
+            assert!(!error.message.contains("secret"));
+            assert_eq!(start.elapsed(), Duration::from_secs(seconds));
+        }
     }
 
     #[tokio::test]

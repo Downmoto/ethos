@@ -22,6 +22,7 @@ use tokio::sync::watch;
 
 mod providers;
 
+pub(crate) const REQUEST_BUDGET: Duration = Duration::from_secs(15);
 pub const NAME: &str = "model_metadata";
 
 #[derive(Default)]
@@ -239,7 +240,7 @@ impl Service for MetadataService {
                         }
                     } => {
                         let Some(request) = request else { break; };
-                        let deadline = Instant::now() + Duration::from_secs(15);
+                        let deadline = Instant::now() + REQUEST_BUDGET;
                         match request {
                         MetadataRequest::Resolve { provider, model, credential, reply } => {
                             let result = discovery.resolve(&snapshot, provider, model, credential, cancel.clone(), deadline).await;
