@@ -100,15 +100,17 @@ const STOP: &[u8] = b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_rea
 
 #[tokio::test]
 async fn sends_the_exact_prepared_body_for_each_provider_and_preserves_function_shapes() {
-    for (openai, content_type, frame, path) in [
+    for (openai, api_surface, content_type, frame, path) in [
         (
             true,
+            "chat-completions",
             "text/event-stream; charset=utf-8",
             STOP,
             "/proxy%20prefix/v1/chat/completions",
         ),
         (
             false,
+            "ollama-chat",
             "application/x-ndjson",
             b"{\"message\":{\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\"}\n".as_slice(),
             "/proxy%20prefix/api/chat",
@@ -140,6 +142,8 @@ async fn sends_the_exact_prepared_body_for_each_provider_and_preserves_function_
         });
 
         let prepared = provider.prepare_generation(&request).unwrap();
+        assert_eq!(prepared.protocol().as_str(), api_surface);
+        assert_eq!(prepared.provider(), &provider);
         let exact_body = prepared.body().to_vec();
         let mut stream = prepared
             .send(openai.then_some(b"fixture-key"))

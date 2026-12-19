@@ -62,7 +62,7 @@ impl WorkspaceDatabase {
                 ));
             }
         }
-        let protocol = provider.generation_protocol();
+        let protocol = snapshot.generation.protocol().as_str();
         let cache = snapshot.metadata.catalogue.as_ref();
         let prices = cache
             .and_then(|c| c.metadata().find(provider.id().as_str(), &model))
@@ -83,7 +83,9 @@ impl WorkspaceDatabase {
             params![id, turn, encode_json(&snapshot.sources)?, body, encode_json(snapshot.budget)?],
         ).map_err(db_error)?;
         if let Some(original) = snapshot.assembly {
-            if original.provider() != provider {
+            if original.provider() != provider
+                || original.protocol() != snapshot.generation.protocol()
+            {
                 return Err(invalid());
             }
             if original.body() != snapshot.generation.body() {

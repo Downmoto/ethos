@@ -842,7 +842,8 @@ fn ledger_commits_exact_snapshots_and_prices_each_attempt_from_its_own_revision(
     assert_ne!(attempt, summary);
     let stored: (String,String,String,String) = db.query_row(
         "SELECT r.state,c.outbound_request_json,c.sources_json,c.budget_json FROM model_requests r
-         JOIN context_snapshots c ON c.request_id=r.id WHERE r.id=?1", [&summary],
+         JOIN context_snapshots c ON c.request_id=r.id WHERE r.id=?1
+         AND r.provider_id='openai' AND r.api_surface='chat-completions'", [&summary],
         |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
     assert_eq!(stored.0, "prepared");
     assert_eq!(stored.1.as_bytes(), generation.body());
@@ -979,7 +980,9 @@ fn local_ollama_keeps_unpriced_usage_and_rejects_another_connection() {
     )
     .unwrap();
     assert!(db.query_row("SELECT input_tokens=10 AND output_tokens=3 AND input_tokens_estimate=12 AND price_json IS NULL
-        AND estimated_cost_usd IS NULL AND cost_basis='unknown' FROM model_requests WHERE purpose='summary'",[],|r| r.get::<_,bool>(0)).unwrap());
+        AND estimated_cost_usd IS NULL AND cost_basis='unknown'
+        AND provider_id='ollama' AND api_surface='ollama-chat'
+        FROM model_requests WHERE purpose='summary'",[],|r| r.get::<_,bool>(0)).unwrap());
     drop(db);
     owner.close().unwrap();
     fs::remove_dir_all(root).unwrap();

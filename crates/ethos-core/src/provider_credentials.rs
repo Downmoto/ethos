@@ -34,10 +34,13 @@ pub fn for_provider(
         .validate()
         .map_err(|error| Error::new(ErrorCode::InvalidConfig, error.message))?;
     let key = read(home, provider.id().as_str())?;
-    if key.is_none() && provider.id() == crate::config::ProviderId::OpenAi {
+    if key.is_none() && provider.requires_generation_credential() {
         return Err(Error::new(
             ErrorCode::ProviderCredentialMissing,
-            "provider credential missing; set it with ethos provider credential set openai <token>",
+            format!(
+                "provider credential missing; set it with ethos provider credential set {} <token>",
+                provider.id().as_str()
+            ),
         ));
     }
     Ok(key)

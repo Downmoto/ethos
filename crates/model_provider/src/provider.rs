@@ -15,6 +15,23 @@ pub fn valid_bearer_token(token: &[u8]) -> bool {
 
 pub use chat::{Generation, PreparedGeneration};
 
+/// Wire format for a generation request and its streamed response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenerationProtocol {
+    ChatCompletions,
+    OllamaChat,
+}
+
+impl GenerationProtocol {
+    /// Stable API surface used by the catalogue and persisted request ledger.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ChatCompletions => "chat-completions",
+            Self::OllamaChat => "ollama-chat",
+        }
+    }
+}
+
 /// The provider implementations available in this build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -106,10 +123,17 @@ pub enum Provider {
 }
 
 impl Provider {
-    pub fn generation_protocol(&self) -> &'static str {
+    pub fn generation_protocol(&self) -> GenerationProtocol {
         match self {
-            Self::OpenAi(_) => "chat-completions",
-            Self::Ollama(_) => "ollama-chat",
+            Self::OpenAi(_) => GenerationProtocol::ChatCompletions,
+            Self::Ollama(_) => GenerationProtocol::OllamaChat,
+        }
+    }
+
+    pub fn requires_generation_credential(&self) -> bool {
+        match self {
+            Self::OpenAi(_) => true,
+            Self::Ollama(_) => false,
         }
     }
 
