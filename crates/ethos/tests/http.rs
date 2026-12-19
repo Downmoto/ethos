@@ -2,8 +2,9 @@ use ethos_domain::workspace::{
     WorkspaceId, agent::AgentSpec, owner::WorkspaceOwner, session::SessionId,
 };
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -52,6 +53,30 @@ impl Drop for Running {
     }
 }
 
+// A crash leaves the socket path behind. The status CLI falls back to
+// locking the home when no listener answers, racing the new daemon.
+fn live_ready(home: &Path, deadline: Instant) -> bool {
+    let mut stream = match UnixStream::connect(home.join("run/control.sock")) {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return false;
+        }
+        Err(error) => panic!("control socket connection failed: {error}"),
+    };
+    stream
+        .set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))
+        .unwrap();
+    stream.write_all(br#"{"v":1,"op":"status"}"#).unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
+    let response: serde_json::Value = serde_json::from_reader(stream).unwrap();
+    response["result"]["Ok"]["ready"] == true
+}
+
 fn wait_ready(home: &Path, owner: &mut Running) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -66,17 +91,8 @@ fn wait_ready(home: &Path, owner: &mut Running) {
                 .unwrap();
             panic!("owner exited early: {status}: {stderr}");
         }
-        if !home.join("run/control.sock").exists() {
-            assert!(Instant::now() < deadline, "owner did not become ready");
-            std::thread::sleep(Duration::from_millis(20));
-            continue;
-        }
-        let status = invoke(home, &["status", "--json"]);
-        if status.status.success() {
-            let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-            if status["ready"] == true {
-                return;
-            }
+        if live_ready(home, deadline) {
+            return;
         }
         assert!(Instant::now() < deadline, "owner did not become ready");
         std::thread::sleep(Duration::from_millis(20));
@@ -2208,6 +2224,11 @@ fn turn_events_follow_resume_and_replay_after_restart() {
     let (start, _, _) = read_frame(&mut active).unwrap();
     owner.0.kill().unwrap();
     owner.0.wait().unwrap();
+    drop((active, resumed, replay));
+    assert!(!live_ready(
+        &f.path,
+        Instant::now() + Duration::from_secs(1)
+    ));
     let mut restarted = start_turn_daemon(&f.path);
     let mut recovered = open_events(&f, &events, Some(start));
     let (_, kind, terminal) = std::iter::from_fn(|| read_frame(&mut recovered))

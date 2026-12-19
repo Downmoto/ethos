@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::Path;
 
+/// Maximum shutdown grace, including for an active snapshot that differs from disk.
+pub const MAX_GRACE_SECONDS: u16 = 600;
+
 /// Configuration written when an instance home is first initialised.
 pub const INITIAL: &str = "schema_version = 1\n\n[logging]\nlevel = \"info\"\n\n[shutdown]\ngrace_seconds = 30\n\n[api]\nlisten = \"127.0.0.1:8765\"\n";
 
@@ -244,10 +247,10 @@ fn parse_with_sources(text: &str) -> Result<ResolvedConfig, Error> {
             "schema_version must be 1",
         ));
     }
-    if !(1..=600).contains(&config.shutdown.grace_seconds) {
+    if !(1..=MAX_GRACE_SECONDS).contains(&config.shutdown.grace_seconds) {
         return Err(Error::new(
             ErrorCode::InvalidConfig,
-            "shutdown.grace_seconds must be 1 through 600",
+            format!("shutdown.grace_seconds must be 1 through {MAX_GRACE_SECONDS}"),
         ));
     }
     if config.are.fallback_context_tokens == 0 {

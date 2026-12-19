@@ -25,6 +25,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json"] }
 
 [dev-dependencies]
+tokio = { version = "1.47", default-features = false, features = ["test-util"] }
 rusqlite = { version = "0.37", default-features = false, features = ["bundled"] }
 
 # Daemon process tests use deterministic metadata without public network access.

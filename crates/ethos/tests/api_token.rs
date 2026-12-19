@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[path = "support/control.rs"]
+mod control;
 #[path = "support/network.rs"]
 mod network;
 
@@ -179,7 +181,6 @@ fn failed_output_can_be_recovered_by_rotation() {
 
 #[test]
 fn lost_rotation_response_does_not_retry_locally() {
-    use std::io::Read;
     use std::os::unix::net::UnixListener;
     let path = home("lost-response");
     assert!(invoke(&path, &["init"]).status.success());
@@ -189,10 +190,10 @@ fn lost_rotation_response_does_not_retry_locally() {
     let listener = UnixListener::bind(path.join("run/control.sock")).unwrap();
     let server_path = path.clone();
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut request = Vec::new();
-        stream.read_to_end(&mut request).unwrap();
-        state::rotate_api_credential(&server_path.join("state.sqlite"), &expected_hash).unwrap();
+        control::lose_reply(&listener, "api_token_rotate", || {
+            state::rotate_api_credential(&server_path.join("state.sqlite"), &expected_hash)
+                .unwrap();
+        });
         // Lose the reply after committing, with no instance lock preventing fallback.
     });
     let output = invoke(&path, &["api", "token", "rotate"]);
@@ -379,17 +380,16 @@ fn provider_commands_use_instance_ownership_and_do_not_echo_keys() {
 
 #[test]
 fn lost_provider_reply_never_retries_through_stopped_storage() {
-    use std::io::Read;
     use std::os::unix::net::UnixListener;
     let path = home("provider-lost");
     assert!(invoke(&path, &["init"]).status.success());
     let listener = UnixListener::bind(path.join("run/control.sock")).unwrap();
     let server_path = path.clone();
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream.read_to_end(&mut Vec::new()).unwrap();
-        let home = ethos_core::home::Home::resolve(Some(&server_path)).unwrap();
-        ethos_core::provider_credentials::set(&home, "openai", b"committed-by-daemon").unwrap();
+        control::lose_reply(&listener, "provider_credential_set", || {
+            let home = ethos_core::home::Home::resolve(Some(&server_path)).unwrap();
+            ethos_core::provider_credentials::set(&home, "openai", b"committed-by-daemon").unwrap();
+        });
         // Drop the reply with a free lock, so an incorrect fallback could overwrite it.
     });
     let output = set_provider(&path, "openai", b"submitted-key");

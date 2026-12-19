@@ -3,6 +3,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "support/control.rs"]
+mod control;
 #[path = "support/network.rs"]
 mod network;
 
@@ -105,18 +107,17 @@ fn configured_log_level_filters_daemon_events() {
 
 #[test]
 fn connected_read_failure_never_falls_back_to_stopped_state() {
-    use std::io::Read;
     use std::os::unix::net::UnixListener;
     let home = std::env::temp_dir().join(format!("ec-fail-{}", std::process::id()));
     assert!(invoke(&home, &["init"]).status.success());
     let listener = UnixListener::bind(home.join("run/control.sock")).unwrap();
-    for args in [vec!["config", "show"], vec!["status", "--json"]] {
+    for (args, op) in [
+        (vec!["config", "show"], "config_show"),
+        (vec!["status", "--json"], "status"),
+    ] {
         std::thread::scope(|scope| {
-            let server = scope.spawn(|| {
-                let (mut stream, _) = listener.accept().unwrap();
-                stream.read_to_end(&mut Vec::new()).unwrap();
-                // Lose the reply with a free instance lock, so disk fallback would succeed.
-            });
+            // Lose the reply with a free instance lock, so disk fallback would succeed.
+            let server = scope.spawn(|| control::lose_reply(&listener, op, || {}));
             let output = invoke(&home, &args);
             server.join().unwrap();
             assert_eq!(output.status.code(), Some(3));
