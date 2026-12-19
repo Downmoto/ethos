@@ -32,12 +32,14 @@ mod agents;
 mod projects;
 mod sessions;
 mod turns;
+mod usage;
 mod workspaces;
 
 use agents::*;
 use projects::*;
 use sessions::*;
 use turns::*;
+use usage::*;
 use workspaces::*;
 
 #[derive(Clone)]
@@ -97,6 +99,8 @@ pub(super) fn router(
     let state = ApiState { health, workspaces };
     Router::new()
         .route("/v1/health", get(health_route))
+        .route("/v1/usage", get(usage_route))
+        .route("/v1/usage/requests", get(usage_requests_route))
         .route(
             "/v1/workspaces",
             get(workspaces_route).post(create_workspace_route),

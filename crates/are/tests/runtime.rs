@@ -1013,3 +1013,32 @@ async fn summary_middleware_can_edit_history_but_cannot_replace_the_task() {
     f.drain().await;
     assert_eq!(f.handle.get(turn).await.unwrap().state, "completed");
 }
+
+#[tokio::test]
+async fn commits_while_replaying_reach_the_follower_once_in_order() {
+    let f = Fixture::new().await;
+    let key = f.submit("handoff", "hello").await.unwrap();
+    let (socket, _) = f.request().await;
+    let mut follower = f.handle.subscribe(key, None).await.unwrap();
+    let first = follower.next().await.unwrap().unwrap();
+    assert_eq!(first.kind, "user_input_original");
+    // Leave the rest of the original page unread while all remaining writes
+    // commit and the terminal transition closes the notification sender.
+    finish(socket, "answer").await;
+    wait_terminal(&f.handle, key).await;
+    let mut replay = f.handle.subscribe(key, Some(first.sequence)).await.unwrap();
+    timeout(WAIT, async {
+        loop {
+            let live = follower.next().await.unwrap();
+            let durable = replay.next().await.unwrap();
+            assert_eq!(json!(live), json!(durable));
+            if live.is_none() {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(f.handle.get(key).await.unwrap().state, "completed");
+    f.drain().await;
+}

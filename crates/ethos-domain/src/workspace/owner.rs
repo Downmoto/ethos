@@ -10,6 +10,7 @@ use super::{
     revision::{self, FileRevision},
     session::{Session, SessionId, SessionPage},
     turn::{TurnAdmission, TurnId, TurnUpdate},
+    usage::{UsageFilter, UsageRequest, UsageTotals},
 };
 use ethos_core::{Error, ErrorCode, config::Provider, home::validate_private_path};
 use std::collections::HashMap;
@@ -384,6 +385,20 @@ impl WorkspaceOwner {
             .complete_summary(session, turn, result, summary)?;
         self.notify_turn(turn, false);
         Ok(())
+    }
+
+    pub fn usage_totals(&self, filter: &UsageFilter) -> Result<UsageTotals, Error> {
+        self.database.usage_totals(filter)
+    }
+
+    pub fn usage_requests(
+        &self,
+        filter: &UsageFilter,
+        after: Option<uuid::Uuid>,
+        limit: usize,
+    ) -> Result<Vec<UsageRequest>, Error> {
+        self.database
+            .usage_requests(self.manifest.id, filter, after, limit)
     }
 
     /// Return raw session events in ascending durable sequence order.

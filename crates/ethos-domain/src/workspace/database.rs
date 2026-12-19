@@ -22,6 +22,7 @@ mod ledger;
 mod lifecycle;
 mod summaries;
 mod turns;
+mod usage;
 
 const CONTEXT_SCHEMA: &str = concat!(
     include_str!("database/summaries.sql"),

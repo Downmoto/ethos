@@ -10,6 +10,7 @@ pub mod request;
 pub mod revision;
 pub mod session;
 pub mod turn;
+pub mod usage;
 pub mod worker;
 
 use ethos_core::{Error, ErrorCode};

@@ -102,13 +102,16 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
     );
     let (config_updates, active_config) = tokio::sync::watch::channel(owner.config.clone());
     let registry = workspace_handle.clone();
+    let stages = are::pipeline::MiddlewareChain::default();
+    #[cfg(feature = "test-fixtures")]
+    let stages = crate::fixtures::turn_stages(stages);
     let are = are::AreHandle::new(
         &owner.home,
         active_config,
         metadata_handle.client.clone(),
         health.clone(),
         move |id| registry.get(id),
-        are::pipeline::MiddlewareChain::default(),
+        stages,
         are::TextPolicy,
     );
     let mut control = Control::new(

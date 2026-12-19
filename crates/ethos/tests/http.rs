@@ -12,6 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[path = "support/network.rs"]
 mod network;
 
+#[path = "http/turn_lifecycle.rs"]
+mod turn_lifecycle;
+
 fn home() -> std::path::PathBuf {
     static NEXT_HOME: AtomicUsize = AtomicUsize::new(0);
     let nonce = SystemTime::now()
@@ -218,6 +221,20 @@ fn workspace_get_checks_identity_and_isolation() {
     );
     wait_ready(&path, &mut owner);
 
+    for route in ["/v1/usage", "/v1/usage/requests"] {
+        let (status, error) = get(port, route, Some(&authorization));
+        assert_eq!(status, 503);
+        assert_eq!(error["error"]["code"], "workspace_isolated");
+        assert_eq!(
+            get(
+                port,
+                &format!("{route}?workspace_id={good_id}"),
+                Some(&authorization)
+            )
+            .0,
+            200
+        );
+    }
     let (status, body, headers) = response(
         port,
         "GET",
@@ -1895,8 +1912,12 @@ fn unexpected_api_exit_fails_the_owner_closed() {
 }
 
 fn start_turn_daemon(path: &Path) -> Running {
+    start_turn_daemon_with(path, &mut Command::new(env!("CARGO_BIN_EXE_ethos")))
+}
+
+fn start_turn_daemon_with(path: &Path, command: &mut Command) -> Running {
     let mut owner = Running(
-        Command::new(env!("CARGO_BIN_EXE_ethos"))
+        command
             .arg("--home")
             .arg(path)
             .arg("run")
@@ -1906,7 +1927,6 @@ fn start_turn_daemon(path: &Path) -> Running {
             .unwrap(),
     );
     wait_ready(path, &mut owner);
-
     owner
 }
 
@@ -1918,7 +1938,7 @@ struct TurnFixture {
     session: SessionId,
     other: SessionId,
     route: String,
-    _provider: TcpListener,
+    provider: TcpListener,
 }
 
 fn turn_fixture() -> TurnFixture {
@@ -1961,7 +1981,7 @@ fn turn_fixture() -> TurnFixture {
         session,
         other,
         route: format!("/v1/workspaces/{workspace_id}/sessions/{session}/turns"),
-        _provider: provider,
+        provider,
     }
 }
 
@@ -1974,7 +1994,7 @@ fn turn_routes_require_auth_and_preserve_session_scoped_replay_and_cancellation(
         session,
         other,
         route,
-        _provider,
+        provider: _provider,
         ..
     } = turn_fixture();
     let mut owner = start_turn_daemon(&path);
@@ -2262,4 +2282,164 @@ fn session_history_pages_raw_events_and_context_tracks_the_admitted_revision() {
     assert!(invoke(&f.path, &["stop"]).status.success());
     assert!(daemon.0.wait().unwrap().success());
     fs::remove_dir_all(f.path).unwrap();
+}
+
+// Seed historical prices and missing observations without contacting a provider.
+fn usage_workspace(root: &Path, name: &str) -> (WorkspaceId, String, SessionId) {
+    let mut workspace = WorkspaceOwner::create(root, name).unwrap();
+    let id = workspace.manifest().id;
+    let agent = workspace
+        .create_agent(AgentSpec {
+            name: "Assistant".into(),
+            model: "ollama/fixture".into(),
+            options: Default::default(),
+            capabilities: vec![],
+        })
+        .unwrap();
+    let project = workspace.create_project("Notes").unwrap().id;
+    let session = workspace
+        .create_session(Some(project), agent.id)
+        .unwrap()
+        .id;
+    workspace.close().unwrap();
+    let mut db =
+        rusqlite::Connection::open(root.join(id.to_string()).join("workspace.sqlite")).unwrap();
+    let tx = db.transaction().unwrap();
+    // Identical request IDs in separate workspaces exercise the compound cursor.
+    for n in 0..50 {
+        tx.execute("INSERT INTO model_requests
+            (id,project_id,session_id,purpose,provider_id,model_name,api_surface,state,started_at,
+             input_tokens,output_tokens,cached_input_tokens,reasoning_output_tokens,
+             input_tokens_estimate,output_tokens_estimate,estimated_cost_usd,cost_basis,metadata_source,metadata_revision)
+            VALUES (?1,?2,?3,'generation','openai','team/model','chat','completed','2026-01-01T00:00:00.000Z',
+                    10,4,2,1,12,6,0.125,'provider_usage','models.dev','rev-1')",
+            rusqlite::params![format!("00000000-0000-4000-8000-{n:012}"),project.to_string(),session.to_string()]).unwrap();
+    }
+    tx.execute("INSERT INTO model_requests
+        (id,project_id,session_id,purpose,provider_id,model_name,api_surface,state,started_at,
+         input_tokens_estimate,output_tokens_estimate,estimated_cost_usd,cost_basis)
+        VALUES ('00000000-0000-4000-8000-000000000050',?1,?2,'summary','openai','team/model','chat','completed',
+                '2026-01-02T00:00:00.000Z',20,5,0.25,'estimated_usage')",
+        rusqlite::params![project.to_string(),session.to_string()]).unwrap();
+    tx.execute_batch("INSERT INTO model_requests
+        (id,project_id,purpose,provider_id,model_name,api_surface,state,started_at,input_tokens_estimate,estimated_cost_usd,cost_basis)
+        VALUES ('00000000-0000-4000-8000-000000000051','default','generation','ollama','team/model','chat','unknown','2026-01-03T00:00:00.000Z',7,NULL,'unknown'),
+               ('00000000-0000-4000-8000-000000000052','default','generation','openai','other','chat','completed','2026-01-04T00:00:00.000Z',8,0.5,'partial')").unwrap();
+    tx.commit().unwrap();
+    (id, project.to_string(), session)
+}
+
+#[test]
+fn usage_filters_and_pages_reconcile_across_workspace_ledgers() {
+    let path = home();
+    init(&path);
+    let port = network::assign_api_port(&path);
+    let token = invoke(&path, &["api", "token", "create"]);
+    assert!(token.status.success());
+    let authorization = format!("Bearer {}", String::from_utf8(token.stdout).unwrap().trim());
+    let auth = Some(authorization.as_str());
+    let root = path.join("workspaces");
+    let (one, project, session) = usage_workspace(&root, "One");
+    let (two, _, _) = usage_workspace(&root, "Two");
+    let mut daemon = start_turn_daemon(&path);
+    let read = |url: &str| {
+        let (code, value) = get(port, url, auth);
+        assert_eq!(code, 200, "{url} {value}");
+        value
+    };
+    for route in ["/v1/usage", "/v1/usage/requests"] {
+        assert_eq!(get(port, route, None).0, 401);
+        for invalid in [
+            "workspace_id=bad",
+            "session_id=bad",
+            "project_id=bad",
+            "model=bad",
+            "until=2026-02-30T00:00:00Z",
+            "from=2026-01-02T00:00:00Z&until=2026-01-01T00:00:00Z",
+            "from=2026-01-01T00:00:00.0001Z",
+            "cursor=bad",
+            "unexpected=yes",
+        ] {
+            assert_eq!(
+                get(port, &format!("{route}?{invalid}"), auth).0,
+                400,
+                "{invalid}"
+            );
+        }
+    }
+    let totals = read("/v1/usage");
+    assert_eq!(totals["requests"], 106);
+    assert_eq!(totals["summary_requests"], 2);
+    assert_eq!(totals["missing_usage_requests"], 6);
+    assert_eq!(totals["missing_cost_requests"], 2);
+    assert_eq!(totals["estimated_usage_cost_requests"], 2);
+    assert_eq!(totals["partial_cost_requests"], 2);
+    assert_eq!(totals["input_tokens"], 1000);
+    assert_eq!(totals["estimated_cost_usd"], 14.0);
+    let first = read("/v1/usage/requests");
+    let mut rows = first["items"].as_array().unwrap().clone();
+    assert_eq!(rows.len(), 100);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let second = read(&format!("/v1/usage/requests?cursor={cursor}"));
+    assert!(second["next_cursor"].is_null());
+    rows.extend_from_slice(second["items"].as_array().unwrap());
+    assert_eq!(rows.len(), 106);
+    let key = |r: &serde_json::Value| (r["workspace_id"].to_string(), r["request_id"].to_string());
+    assert!(rows.windows(2).all(|pair| key(&pair[0]) < key(&pair[1])));
+    assert_eq!(rows[0]["metadata_revision"], "rev-1");
+    assert_eq!(rows[0]["metadata_source"], "models.dev");
+    assert_eq!(rows[50]["purpose"], "summary");
+    assert_eq!(rows[50]["missing_usage"], true);
+    assert_eq!(rows[51]["missing_cost"], true);
+    assert_eq!(rows[52]["partial_cost"], true);
+    for field in [
+        "input_tokens",
+        "output_tokens",
+        "cached_input_tokens",
+        "reasoning_output_tokens",
+        "input_tokens_estimate",
+        "output_tokens_estimate",
+    ] {
+        assert_eq!(
+            totals[field],
+            rows.iter().filter_map(|r| r[field].as_u64()).sum::<u64>()
+        );
+    }
+    assert_eq!(
+        totals["estimated_cost_usd"],
+        rows.iter()
+            .filter_map(|r| r["estimated_cost_usd"].as_f64())
+            .sum::<f64>()
+    );
+    for (filter, count) in [
+        (format!("workspace_id={one}"), 53),
+        (format!("project_id={project}"), 51),
+        (format!("session_id={session}"), 51),
+        (format!("workspace_id={two}&session_id={session}"), 0),
+        ("project_id=default".into(), 4),
+        ("model=ollama/team/model".into(), 2),
+        (
+            format!(
+                "workspace_id={one}&project_id={project}&session_id={session}&model=openai/team/model&from=2026-01-01T19:00:00-05:00&until=2026-01-03T00:00:00Z"
+            ),
+            1,
+        ),
+        ("until=2026-01-02T00:00:00Z".into(), 100),
+    ] {
+        assert_eq!(
+            read(&format!("/v1/usage?{filter}"))["requests"],
+            count,
+            "{filter}"
+        );
+        let page = read(&format!("/v1/usage/requests?{filter}"));
+        assert_eq!(page["items"].as_array().unwrap().len(), count);
+        assert!(page["next_cursor"].is_null());
+    }
+    let local = read("/v1/usage?model=ollama/team/model");
+    assert!(local["estimated_cost_usd"].is_null());
+    assert!(local["input_tokens"].is_null());
+    assert_eq!(local["input_tokens_estimate"], 14);
+    assert!(invoke(&path, &["stop"]).status.success());
+    assert!(daemon.0.wait().unwrap().success());
+    fs::remove_dir_all(path).unwrap();
 }
