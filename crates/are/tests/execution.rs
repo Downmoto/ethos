@@ -345,6 +345,11 @@ async fn summary_and_generation_have_distinct_snapshots_and_usage() {
 }
 
 #[tokio::test]
+async fn qwen_estimates_match_recorded_usage_through_compaction() {
+    compact_conversation(SummaryCase::Qwen).await;
+}
+
+#[tokio::test]
 async fn failed_summary_preserves_history_and_never_sends_generation() {
     compact_conversation(SummaryCase::Interrupted).await;
 }
@@ -357,13 +362,15 @@ async fn rejected_summary_keeps_reported_usage_and_cost_without_replacing_histor
 #[derive(Clone, Copy, PartialEq)]
 enum SummaryCase {
     Valid,
+    Qwen,
     Interrupted,
     Blank,
 }
 
 async fn compact_conversation(case: SummaryCase) {
     use ethos_core::metadata::ModelMetadataSnapshot;
-    use ethos_core::metadata_cache::CachedMetadata;
+    use ethos_core::metadata_cache::{CachedMetadata, provider::CachedProviderMetadata};
+    use model_provider::{metadata::ProviderMetadata, tokens::ChatTokenizer};
     use std::sync::Arc;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let root = std::env::temp_dir().join(format!("are-{}", WorkspaceId::generate()));
@@ -391,7 +398,33 @@ async fn compact_conversation(case: SummaryCase) {
         "ollama":{"id":"ollama","models":{"fixture":{"id":"fixture","type":"chat","api":{"ollama-chat":{}},
             "cost":{"text":{"input":{"price":1},"output":{"price":2}}}}}}
     })).unwrap(),None,100).unwrap());
+    let valid = matches!(case, SummaryCase::Valid | SummaryCase::Qwen);
+    // Prompt counts recorded with local qwen3:4b for generation, the summary
+    // (two system instructions), and generation using the compacted history.
+    let qwen = case == SummaryCase::Qwen;
+    let (first, second, inputs) = if qwen {
+        (" a".repeat(450), " b".repeat(400), [468_u64, 515, 424])
+    } else {
+        ("a".repeat(450), "b".repeat(400), [10, 11, 12])
+    };
     let metadata = ModelMetadataSnapshot {
+        provider: qwen.then(|| {
+            Arc::new(
+                CachedProviderMetadata::new(
+                    &provider,
+                    ProviderMetadata {
+                        model: "fixture".into(),
+                        tokenizer: Some(ChatTokenizer::Qwen3Ollama),
+                        native_context_tokens: None,
+                        configured_context_tokens: None,
+                        observed_context_tokens: None,
+                        capabilities: None,
+                    },
+                    100,
+                )
+                .unwrap(),
+            )
+        }),
         catalogue: Some(catalogue.clone()),
         ..Default::default()
     };
@@ -426,9 +459,9 @@ async fn compact_conversation(case: SummaryCase) {
         Ok::<(), Error>(())
     };
     let client = async {
-        run("one", "a".repeat(450)).await.unwrap();
-        let result = run("two", "b".repeat(400)).await;
-        if case == SummaryCase::Valid {
+        run("one", first.clone()).await.unwrap();
+        let result = run("two", second.clone()).await;
+        if valid {
             assert!(result.is_ok(), "{result:?}");
         }
         result
@@ -442,6 +475,16 @@ async fn compact_conversation(case: SummaryCase) {
                  FROM model_requests r JOIN context_snapshots c ON r.id=c.request_id WHERE r.state IN ('prepared','streaming')",
                 [],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap();
             assert_eq!(stored.as_bytes(), body);
+            if qwen {
+                let estimate: u64 = db.query_row(
+                    "SELECT input_tokens_estimate FROM model_requests WHERE state IN ('prepared','streaming')",
+                    [], |row| row.get(0)).unwrap();
+                let actual = inputs[index];
+                assert!(
+                    estimate.abs_diff(actual) <= 5.max(actual / 10),
+                    "{purpose} estimated {estimate}, observed {actual}"
+                );
+            }
             assert_eq!(revision, catalogue.revision());
             assert_eq!((fallback, price), (2048, 1));
             assert_eq!(purpose, if index == 1 { "summary" } else { "generation" });
@@ -451,18 +494,18 @@ async fn compact_conversation(case: SummaryCase) {
                 assert_eq!(messages[1]["content"], context::SUMMARY_PROMPT);
                 assert_eq!(messages[messages.len() - 2]["content"], "previous");
                 assert_eq!(messages.last().unwrap()["role"], "user");
-                assert!(!stored.contains(&"b".repeat(400)));
+                assert!(!stored.contains(&second));
             } else if index == 2 {
                 assert_eq!(events(&db, "summary_created").len(), 1);
                 assert!(!stored.contains("private summary reasoning"));
                 assert_eq!(messages[1]["content"], "compact");
-                assert_eq!(messages[2]["content"], "b".repeat(400));
-                assert!(!stored.contains(&"a".repeat(450)));
+                assert_eq!(messages[2]["content"], second);
+                assert!(!stored.contains(&first));
             }
             let mut frame = if case == SummaryCase::Interrupted && index == 1 {
                 json!({"message":{"content":"incomplete"},"done":false})
             } else {
-                json!({"message":{"content":reply},"done":true,"done_reason":"stop","prompt_eval_count":10+index,"eval_count":5+index})
+                json!({"message":{"content":reply},"done":true,"done_reason":"stop","prompt_eval_count":inputs[index],"eval_count":5+index})
             };
             if index == 1 {
                 if case == SummaryCase::Blank {
@@ -471,7 +514,7 @@ async fn compact_conversation(case: SummaryCase) {
                 frame["message"]["thinking"] = json!("private summary reasoning");
             }
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n{frame}\n").as_bytes()).await.unwrap();
-            if case != SummaryCase::Valid && index == 1 {
+            if !valid && index == 1 {
                 break;
             }
         }
@@ -493,11 +536,11 @@ async fn compact_conversation(case: SummaryCase) {
         .unwrap();
     assert_eq!(reasoning[0]["request_id"], summary_id);
     let original = events(&db, "user_input_original");
-    assert_eq!(original[0]["text"], "a".repeat(450));
-    assert_eq!(original[1]["text"], "b".repeat(400));
+    assert_eq!(original[0]["text"], first);
+    assert_eq!(original[1]["text"], second);
     let replies = events(&db, "assistant_final");
     assert_eq!(replies[0]["text"], "previous");
-    if case != SummaryCase::Valid {
+    if !valid {
         assert_eq!(result.unwrap_err().code, ErrorCode::SummaryFailed);
         assert_eq!(replies.len(), 1);
         assert!(events(&db, "summary_created").is_empty());
@@ -542,9 +585,9 @@ async fn compact_conversation(case: SummaryCase) {
         assert_eq!(
             rows,
             [
-                ("generation".into(), 10, 5),
-                ("summary".into(), 11, 6),
-                ("generation".into(), 12, 7)
+                ("generation".into(), inputs[0], 5),
+                ("summary".into(), inputs[1], 6),
+                ("generation".into(), inputs[2], 7)
             ]
         );
     }

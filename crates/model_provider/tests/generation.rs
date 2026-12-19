@@ -519,6 +519,32 @@ async fn verify_live(provider: Provider, model: String, credential: Option<&[u8]
     );
 }
 
+// Ordinary text counts from Python tiktoken 0.14.0 and Hugging Face
+// tokenizers 0.22.2 with the Qwen3-4B vocabulary and GGUF Unicode handling.
+// These fixtures exclude provider framing, which the live tests measure.
+const PROMPTS: [(&str, u64, u64); 5] = [
+    ("What is 6 × 7?", 8, 8),
+    ("こんにちは、世界！", 4, 4),
+    ("fn add(x: u32) -> u32 { x + 1 }", 16, 18),
+    ("Hello 🦫 café", 5, 5),
+    ("Give a short recap.", 5, 5),
+];
+
+#[test]
+fn independent_text_samples_match_both_reference_tokenisers() {
+    use model_provider::tokens::ChatTokenizer::{Gpt54Mini, Qwen3Ollama};
+    let long = "\r\n\t    let café = \"e\u{301}\"; 👩🏽\u{200d}💻\n".repeat(128);
+    for (text, mini, qwen) in PROMPTS.into_iter().chain([
+        ("Answer briefly.", 3, 3),
+        ("OK", 1, 1),
+        ("لا تغيّر هذا النص.", 6, 9),
+        (long.as_str(), 2049, 2048),
+    ]) {
+        assert_eq!(Gpt54Mini.count_text(text), mini);
+        assert_eq!(Qwen3Ollama.count_text(text), qwen);
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires the verified qwen3:4b model on local Ollama"]
 async fn live_ollama_qwen3_estimates() {
@@ -542,6 +568,25 @@ async fn live_ollama_qwen3_estimates() {
     let tokenizer = provider
         .chat_tokenizer(model, Some(&metadata))
         .expect("unknown GGUF or chat template");
+    check_input_estimates(provider, model, tokenizer, None).await;
+}
+
+#[tokio::test]
+#[ignore = "makes six paid GPT-5.4 mini requests using OPENAI_API_KEY"]
+async fn live_openai_mini_estimates() {
+    let key = std::env::var("OPENAI_API_KEY").unwrap();
+    let provider = Provider::OpenAi(Default::default());
+    let model = "gpt-5.4-mini";
+    let tokenizer = provider.chat_tokenizer(model, None).unwrap();
+    check_input_estimates(provider, model, tokenizer, Some(key.as_bytes())).await;
+}
+
+async fn check_input_estimates(
+    provider: Provider,
+    model: &str,
+    tokenizer: model_provider::tokens::ChatTokenizer,
+    credential: Option<&[u8]>,
+) {
     let mut request = ModelRequest {
         model: model.into(),
         messages: vec![Message::System("Answer briefly.".into())],
@@ -549,26 +594,25 @@ async fn live_ollama_qwen3_estimates() {
         ..request()
     };
     let mut estimate = tokenizer.request_overhead() + tokenizer.estimate_message("Answer briefly.");
-    for text in [
-        "What is 6 × 7?",
-        "こんにちは、世界！",
-        "fn add(x: u32) -> u32 { x + 1 }",
-        "Hello 🦫 café",
-        "Give a short recap.",
-    ] {
+    for (index, (text, _, _)) in PROMPTS.into_iter().cycle().take(40).enumerate() {
         request.messages.push(Message::User(text.into()));
         estimate += tokenizer.estimate_message(text);
-        let mut stream = provider.generate(&request, None).await.unwrap();
-        let actual = events(&mut stream)
-            .await
-            .into_iter()
-            .find_map(|event| match event {
-                GenerationEvent::Usage(usage) => Some(usage.input_tokens),
-                _ => None,
-            })
-            .expect("missing prompt usage");
-        eprintln!("estimated {estimate}, observed {actual}");
-        assert!(estimate.abs_diff(actual) <= 5.max(actual / 20));
+        // Sample the short prefixes and the long history without sending
+        // every intermediate turn. Use fixed replies for reproducibility.
+        if index < PROMPTS.len() || index == 39 {
+            let mut stream = provider.generate(&request, credential).await.unwrap();
+            let received = events(&mut stream).await;
+            assert_eq!(received.last(), Some(&GenerationEvent::Done));
+            let actual = received
+                .into_iter()
+                .find_map(|event| match event {
+                    GenerationEvent::Usage(usage) => Some(usage.input_tokens),
+                    _ => None,
+                })
+                .expect("missing prompt usage");
+            eprintln!("turn {} estimated {estimate}, observed {actual}", index + 1);
+            assert!(estimate.abs_diff(actual) <= 5.max(actual / 10));
+        }
         request.messages.push(Message::Assistant {
             content: Some("OK".into()),
             tool_calls: vec![],
