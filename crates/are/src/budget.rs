@@ -1,15 +1,16 @@
 //! Request budgeting and model-specific option validation owned by the ARE.
 
 use crate::limits::ModelLimits;
-use context::{ByteEstimate, Exchange, TokenEstimate, ToolReceipt};
+use context::{ByteEstimate, TokenEstimate};
 use ethos_core::{Error, ErrorCode};
 use ethos_domain::workspace::agent::AgentOptions;
-use model_provider::tokens::ChatTokenizer;
 use serde::Serialize;
 
 pub const DEFAULT_OUTPUT_TOKENS: u64 = 1024;
 /// Space for protocol details and estimation differences beyond message framing.
-pub const SAFETY_MARGIN_TOKENS: u64 = 256;
+pub fn safety_margin_tokens(ceiling: u64) -> u64 {
+    ceiling.div_ceil(10).max(256)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -18,56 +19,9 @@ pub enum OutputSource {
     Default,
 }
 
-/// The zero-capability pipeline only dispatches text messages. Tool records
-/// retain the conservative estimator until their wire format is supported.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Estimator(Option<ChatTokenizer>);
-
-impl ModelLimits {
-    pub(crate) fn estimator(&self) -> Estimator {
-        Estimator(self.tokenizer)
-    }
-}
-
-impl Estimator {
-    pub(crate) fn max_text_bytes(self, tokens: u64) -> u64 {
-        tokens.saturating_mul(self.0.map_or(1, ChatTokenizer::max_bytes_per_token))
-    }
-}
-
-impl TokenEstimate for Estimator {
-    fn request_overhead(&self) -> u64 {
-        self.0.map_or(0, ChatTokenizer::request_overhead)
-    }
-
-    fn estimate_message(&self, text: &str) -> u64 {
-        match self.0 {
-            Some(tokenizer) => tokenizer.estimate_message(text),
-            None => ByteEstimate.estimate_message(text),
-        }
-    }
-
-    fn estimate_exchange(&self, exchange: &Exchange<'_>) -> u64 {
-        ByteEstimate.estimate_exchange(exchange)
-    }
-
-    fn estimate_receipt(&self, receipt: &ToolReceipt<'_>) -> u64 {
-        ByteEstimate.estimate_receipt(receipt)
-    }
-
-    fn name(&self) -> &'static str {
-        self.0.map_or(ByteEstimate.name(), ChatTokenizer::name)
-    }
-
-    fn version(&self) -> u32 {
-        self.0
-            .map_or(ByteEstimate.version(), ChatTokenizer::version)
-    }
-}
-
 /// Request-time bounds and reserves, separate from provider-reported usage.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct RequestBudget<E = Estimator> {
+pub struct RequestBudget<E = ByteEstimate> {
     #[serde(skip)]
     estimator: E,
     pub limits: ModelLimits,
@@ -92,13 +46,11 @@ fn estimate<'a>(
     estimator: &dyn TokenEstimate,
     messages: impl IntoIterator<Item = &'a str>,
 ) -> Result<u64, Error> {
-    messages
-        .into_iter()
-        .try_fold(estimator.request_overhead(), |total, message| {
-            total
-                .checked_add(estimator.estimate_message(message))
-                .ok_or_else(overflow)
-        })
+    messages.into_iter().try_fold(0_u64, |total, message| {
+        total
+            .checked_add(estimator.estimate_message(message))
+            .ok_or_else(overflow)
+    })
 }
 
 /// All mandatory messages must be supplied, including current system/security
@@ -109,7 +61,7 @@ pub fn resolve<'a>(
     options: &AgentOptions,
     required_messages: impl IntoIterator<Item = &'a str>,
 ) -> Result<RequestBudget, Error> {
-    resolve_with(limits.estimator(), limits, options, required_messages)
+    resolve_with(ByteEstimate, limits, options, required_messages)
 }
 
 /// Retain the estimator for the final check and context selection.
@@ -138,8 +90,9 @@ pub fn resolve_with<'a, E: TokenEstimate>(
     {
         return Err(overflow());
     }
+    let safety_margin_tokens = safety_margin_tokens(ceiling);
     let usable = ceiling
-        .checked_sub(SAFETY_MARGIN_TOKENS)
+        .checked_sub(safety_margin_tokens)
         .ok_or_else(overflow)?;
     let available_output = usable
         .checked_sub(required_input_estimate)
@@ -169,7 +122,7 @@ pub fn resolve_with<'a, E: TokenEstimate>(
         preferred_output_tokens,
         output_tokens,
         output_source,
-        safety_margin_tokens: SAFETY_MARGIN_TOKENS,
+        safety_margin_tokens,
         required_input_estimate,
         input_budget_tokens: (usable - output_tokens)
             .min(limits.input_ceiling_tokens.unwrap_or(u64::MAX)),

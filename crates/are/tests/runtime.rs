@@ -224,8 +224,8 @@ impl Fixture {
     }
 
     async fn start_summary(&self) -> (TurnKey, BufReader<TcpStream>, Value) {
-        self.complete_first(450, "previous").await;
-        let turn = self.submit("second", &"b".repeat(400)).await.unwrap();
+        self.complete_first(1800, "previous").await;
+        let turn = self.submit("second", &"b".repeat(1600)).await.unwrap();
         let (socket, body) = self.request().await;
         assert!(body.to_string().contains(context::SUMMARY_PROMPT));
         (turn, socket, body)
@@ -379,7 +379,7 @@ async fn shutdown_interrupts_a_stalled_provider_and_marks_the_attempt_unknown() 
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
-    assert_eq!(row, ("unknown".into(), 5, None));
+    assert_eq!(row, ("unknown".into(), 2, None));
 }
 
 async fn wait_terminal(handle: &AreHandle, key: TurnKey) {
@@ -400,12 +400,12 @@ async fn rejected_input_stays_private_and_rebuild_refreshes_policy_and_bounds() 
         raw.next().await.unwrap().unwrap().payload["text"],
         "private"
     );
-    let first = f.submit("first", &"a".repeat(450)).await.unwrap();
+    let first = f.submit("first", &"a".repeat(1800)).await.unwrap();
     let (socket, body) = f.request().await;
     assert!(!body.to_string().contains("private"));
     finish(socket, "prior").await;
     wait_terminal(&f.handle, first).await;
-    let second = f.submit("second", &"b".repeat(400)).await.unwrap();
+    let second = f.submit("second", &"b".repeat(1600)).await.unwrap();
     let (socket, summary) = f.request().await;
     assert!(!summary.to_string().contains("private"));
     assert!(summary.to_string().contains(context::SUMMARY_PROMPT));
@@ -582,7 +582,7 @@ async fn busy_check_precedes_agent_reload_but_follows_replay() {
 #[tokio::test]
 async fn oversized_input_remains_auditable_without_blocking_the_next_turn() {
     let f = Fixture::new().await;
-    let large = "x".repeat(3000);
+    let large = "x".repeat(12000);
     let failed = f.submit("big", &large).await.unwrap();
     wait_terminal(&f.handle, failed).await;
     assert_eq!(
@@ -662,7 +662,7 @@ async fn invalid_summary_usage_fails_only_the_turn_and_releases_the_session() {
         let failed: bool = f
             .db()
             .query_row(
-                "SELECT state='failed' AND output_tokens_estimate=5
+                "SELECT state='failed' AND output_tokens_estimate=2
              AND input_tokens IS NULL AND output_tokens IS NULL AND cached_input_tokens IS NULL
              AND NOT EXISTS(SELECT 1 FROM context_summaries)
              FROM model_requests WHERE purpose='summary'",
@@ -679,9 +679,9 @@ async fn invalid_summary_usage_fails_only_the_turn_and_releases_the_session() {
 
 #[tokio::test]
 async fn one_large_completed_turn_can_use_part_of_the_default_summary_reserve() {
-    for size in [600, 1200] {
+    for size in [2400, 4800] {
         let f = Fixture::new().await;
-        f.complete_first(size, &"z".repeat(200)).await;
+        f.complete_first(size, &"z".repeat(800)).await;
         let next = f.submit("next", "hi").await.unwrap();
         let (socket, summary) = f.request().await;
         assert!(summary.to_string().contains(context::SUMMARY_PROMPT));
@@ -695,7 +695,7 @@ async fn one_large_completed_turn_can_use_part_of_the_default_summary_reserve() 
             })
             .sum();
         assert!(cap > 0 && cap < 1024);
-        assert!(input + cap + are::budget::SAFETY_MARGIN_TOKENS <= 2048);
+        assert!(input + cap + are::budget::safety_margin_tokens(2048) <= 2048);
         finish(socket, "gist").await;
         let (socket, body) = f.request().await;
         assert_eq!(body["options"]["num_predict"], 1024);
@@ -713,7 +713,7 @@ async fn compaction_preserves_an_explicit_reserve_when_history_cannot_fit() {
         ..Default::default()
     })
     .await;
-    f.complete_first(600, &"z".repeat(200)).await;
+    f.complete_first(2400, &"z".repeat(800)).await;
     let next = f.submit("next", "hi").await.unwrap();
     wait_terminal(&f.handle, next).await;
     assert_eq!(
@@ -751,7 +751,7 @@ async fn interrupted_summary_keeps_private_text_estimate_without_publishing_it()
                         |r| r.get(0),
                     )
                     .unwrap();
-                if estimate == Some(text.len() as u64) {
+                if estimate == Some((text.len() as u64).div_ceil(4)) {
                     break;
                 }
                 sleep(Duration::from_millis(5)).await;
@@ -776,7 +776,10 @@ async fn interrupted_summary_keeps_private_text_estimate_without_publishing_it()
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        assert_eq!(row, ("unknown".into(), text.len() as u64, None));
+        assert_eq!(
+            row,
+            ("unknown".into(), (text.len() as u64).div_ceil(4), None)
+        );
         let mut sub = f.handle.subscribe(turn, None).await.unwrap();
         while let Some(event) = sub.next().await.unwrap() {
             assert!(!matches!(
@@ -831,7 +834,7 @@ async fn unsupported_tool_preserves_terminal_usage_and_suppresses_later_output()
 async fn non_reducing_summary_is_overflow_with_usage_and_no_replacement() {
     let f = Fixture::new().await;
     let (turn, socket, _) = f.start_summary().await;
-    finish(socket, &"x".repeat(500)).await;
+    finish(socket, &"x".repeat(2000)).await;
     f.drain().await;
     assert_eq!(
         f.handle.get(turn).await.unwrap().terminal_cause.as_deref(),
@@ -918,7 +921,7 @@ async fn summary_snapshot_traces_each_instruction_and_records_the_wire_limit() {
 #[tokio::test]
 async fn cancelled_large_input_remains_auditable_without_blocking_later_turns() {
     let f = Fixture::new().await;
-    let input = "a".repeat(1200);
+    let input = "a".repeat(4800);
     let cancelled = f.submit("cancel", &input).await.unwrap();
     let (_socket, _) = f.request().await;
     f.handle.cancel(cancelled).await.unwrap();
@@ -941,7 +944,7 @@ async fn cancelled_large_input_remains_auditable_without_blocking_later_turns() 
         let sources: Vec<Value> = serde_json::from_str(&trace).unwrap();
         assert!(sources.iter().any(|s| s["decision"] == "cancelled_input"
             && s["origin_turn"] == cancelled.turn.to_string()
-            && s["tokens"] == 1208
+            && s["tokens"] == 1205
             && s["selected_tokens"] == 0));
     }
     let mut replay = f.handle.subscribe(cancelled, None).await.unwrap();
@@ -981,8 +984,8 @@ async fn summary_middleware_can_edit_history_but_cannot_replace_the_task() {
     }
 
     let f = Fixture::with_middleware(Default::default(), Rewrite { task: true }).await;
-    f.complete_first(450, "previous").await;
-    let turn = f.submit("second", &"b".repeat(400)).await.unwrap();
+    f.complete_first(1800, "previous").await;
+    let turn = f.submit("second", &"b".repeat(1600)).await.unwrap();
     wait_terminal(&f.handle, turn).await;
     assert_eq!(
         f.handle.get(turn).await.unwrap().terminal_cause.as_deref(),

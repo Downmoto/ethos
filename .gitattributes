@@ -1,2 +1,0 @@
-# Preserve bundled tokeniser checksums across checkout platforms.
-crates/model_provider/data/*.tiktoken binary

@@ -199,7 +199,7 @@ fn crash_after_submission_preserves_partial_output_and_unknown_usage() {
     let attempt = &usage["items"][0];
     assert_eq!(attempt["state"], "unknown");
     assert_eq!(attempt["missing_usage"], true);
-    assert_eq!(attempt["output_tokens_estimate"], 7);
+    assert_eq!(attempt["output_tokens_estimate"], 2);
     f.assert_no_request();
     f.stop(restarted);
 }

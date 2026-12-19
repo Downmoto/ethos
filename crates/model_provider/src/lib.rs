@@ -6,7 +6,6 @@
 pub mod generation;
 pub mod metadata;
 pub mod provider;
-pub mod tokens;
 
 use serde::{Deserialize, Serialize};
 

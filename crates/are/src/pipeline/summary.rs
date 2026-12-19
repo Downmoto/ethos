@@ -2,7 +2,7 @@
 
 use super::{Attempt, Generation, Middleware, PreparedCall, PreparingTurn, assembly::message};
 use crate::budget;
-use context::{Content, ContextRequest, PlanError, SummaryReply, TokenEstimate};
+use context::{ByteEstimate, Content, ContextRequest, PlanError, SummaryReply};
 use ethos_core::{Error, ErrorCode};
 use ethos_domain::workspace::request::{Purpose, valid_usage};
 use model_provider::generation::{GenerationEvent, ModelRequest};
@@ -27,7 +27,7 @@ impl PreparingTurn {
         pending: &mut Option<Attempt>,
     ) -> Result<(), Error> {
         let agent = self.agent();
-        let estimator = agent.limits.estimator();
+        let estimator = ByteEstimate;
         let (prefix, task) = request.summary_instructions(&estimator, SUMMARY_TASK);
         let required = prefix.iter().chain([&task]).map(|source| {
             let Content::Text(text) = source.content() else {
@@ -157,13 +157,8 @@ impl PreparedCall<'_> {
         let mut finish = None;
         // Stop collecting rejected content but read through Done for the usage trailer.
         let mut rejected = false;
-        let limits = &self.turn.agent().limits;
-        let estimator = limits.estimator();
-        let mut observed = model_provider::tokens::OutputEstimate::new(limits.tokenizer);
-        // A token can span deltas. Count the final text once, bounding storage
-        // even if middleware expands a fragment or the provider ignores its cap.
-        let max_bytes = estimator.max_text_bytes(input_tokens);
-        let mut oversized = false;
+        let mut observed = context::OutputEstimate::default();
+        let mut summary_bytes = 0u64;
         use GenerationEvent::*;
         while let Some(event) = stream
             .next_event()
@@ -175,14 +170,14 @@ impl PreparedCall<'_> {
                     observed.push_text(&delta);
                     attempt.output_tokens = observed.tokens();
                     self.turn.checkpoint(attempt.output_tokens).await?;
-                    if !rejected && !oversized {
+                    if !rejected && ByteEstimate::message_bytes(summary_bytes) < input_tokens {
                         match self.stages.output(delta) {
-                            Ok(delta)
-                                if text.len().saturating_add(delta.len()) as u64 <= max_bytes =>
-                            {
-                                text.push_str(&delta);
+                            Ok(delta) => {
+                                summary_bytes = summary_bytes.saturating_add(delta.len() as u64);
+                                if ByteEstimate::message_bytes(summary_bytes) <= limit {
+                                    text.push_str(&delta);
+                                }
                             }
-                            Ok(_) => oversized = true,
                             Err(_) => rejected = true,
                         }
                     }
@@ -197,11 +192,7 @@ impl PreparedCall<'_> {
                     if rejected {
                         return Err(PlanError::SummaryFailed);
                     }
-                    let tokens = if oversized {
-                        u64::MAX
-                    } else {
-                        estimator.estimate_message(&text)
-                    };
+                    let tokens = ByteEstimate::message_bytes(summary_bytes);
                     if tokens >= input_tokens && reason == "stop" {
                         return Err(PlanError::ContextOverflow);
                     }

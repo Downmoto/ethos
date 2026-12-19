@@ -26,46 +26,9 @@ fn unavailable() -> Error {
 #[derive(Deserialize)]
 struct Show {
     model_info: Option<Map<String, Value>>,
-    modelfile: Option<Value>,
-    template: Option<Value>,
-    system: Option<Value>,
-    messages: Option<Value>,
     parameters: Option<String>,
     capabilities: Option<Vec<String>>,
     error: Option<Value>,
-}
-
-// The blob digest identifies the GGUF containing the verified vocabulary
-// and merge order. Never open the path supplied by the server or cache it.
-fn tokenizer(show: &Show) -> Option<crate::tokens::ChatTokenizer> {
-    use sha2::{Digest, Sha256};
-    const BLOB: &str = "sha256-3e4cb14174460404e7a233e531675303b2fbf7749c02f91864fe311ab6344e4f";
-    const TEMPLATE: [u8; 32] = [
-        0x2d, 0x54, 0xdb, 0x2b, 0x9b, 0xb2, 0x9c, 0xe7, 0xdb, 0x54, 0xfe, 0xa6, 0x3a, 0x89, 0x1f,
-        0x58, 0x59, 0x60, 0x38, 0x13, 0xc5, 0x55, 0xb1, 0xf8, 0x8b, 0x5e, 0x09, 0x94, 0x65, 0x28,
-        0x97, 0xf9,
-    ];
-    let info = show.model_info.as_ref()?;
-    let file = show.modelfile.as_ref()?.as_str()?;
-    let mut sources = file.lines().filter_map(|line| line.strip_prefix("FROM "));
-    let blob = sources.next()?.rsplit(['/', '\\']).next()?;
-    if blob != BLOB
-        || sources.next().is_some()
-        || info.get("tokenizer.ggml.pre")? != "qwen2"
-        || info.get("tokenizer.ggml.model")? != "gpt2"
-        || info.get("tokenizer.ggml.add_bos_token")? != false
-        || show.system.is_some()
-        || show.messages.is_some()
-        || file.lines().any(|line| {
-            line.starts_with("SYSTEM ")
-                || line.starts_with("MESSAGE ")
-                || line.starts_with("ADAPTER ")
-        })
-    {
-        return None;
-    }
-    let hash: [u8; 32] = Sha256::digest(show.template.as_ref()?.as_str()?.as_bytes()).into();
-    (hash == TEMPLATE).then_some(crate::tokens::ChatTokenizer::Qwen3Ollama)
 }
 
 fn parse_show(model: &str, bytes: &[u8]) -> Result<ProviderMetadata, Error> {
@@ -75,7 +38,6 @@ fn parse_show(model: &str, bytes: &[u8]) -> Result<ProviderMetadata, Error> {
     {
         return Err(invalid());
     }
-    let tokenizer = tokenizer(&show);
     let mut native_context_tokens = None;
     if let Some(info) = show.model_info
         && let Some(architecture) = info.get("general.architecture")
@@ -113,7 +75,6 @@ fn parse_show(model: &str, bytes: &[u8]) -> Result<ProviderMetadata, Error> {
         native_context_tokens,
         configured_context_tokens,
         observed_context_tokens: None,
-        tokenizer,
         capabilities: show.capabilities,
     })
 }
@@ -280,25 +241,6 @@ mod tests {
             assert_eq!(error.code, ErrorCode::InvalidMetadata);
             assert!(!error.message.contains("secret"));
         }
-    }
-
-    #[test]
-    fn a_known_blob_with_a_custom_template_keeps_limits_and_uses_the_fallback() {
-        let document = json!({
-            "model_info": {
-                "general.architecture": "qwen3", "qwen3.context_length": 40960,
-                "tokenizer.ggml.pre": "qwen2", "tokenizer.ggml.model": "gpt2",
-                "tokenizer.ggml.add_bos_token": false
-            },
-            "modelfile": "FROM /private/models/sha256-3e4cb14174460404e7a233e531675303b2fbf7749c02f91864fe311ab6344e4f",
-            "template": "custom"
-        });
-        let metadata = parse_show("qwen3:4b", &serde_json::to_vec(&document).unwrap()).unwrap();
-        assert_eq!(metadata.tokenizer, None);
-        assert_eq!(metadata.native_context_tokens, Some(40960));
-        let cached = serde_json::to_string(&metadata).unwrap();
-        assert!(!cached.contains("/private/"));
-        assert!(!cached.contains("tokenizer"));
     }
 
     #[test]

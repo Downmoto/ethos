@@ -167,7 +167,6 @@ mod tests {
             native_context_tokens: Some(131072),
             configured_context_tokens: Some(8192),
             observed_context_tokens: Some(context),
-            tokenizer: None,
             capabilities: Some(vec!["completion".into()]),
         }
     }

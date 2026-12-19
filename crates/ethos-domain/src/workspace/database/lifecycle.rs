@@ -126,7 +126,7 @@ fn apply(
                 output_tokens_estimate,
             },
         ) if text.len() <= MAX_DELTA_BYTES && (state == "streaming" || reasoning) => {
-            // A later fragment can merge earlier tokens and reduce the estimate.
+            // Persist the latest cumulative estimate supplied by the runtime.
             let summary = state == "preparing";
             let request: String = tx
                 .query_row(

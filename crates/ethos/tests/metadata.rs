@@ -103,14 +103,11 @@ fn stopped_inspection_uses_only_caches_and_identifies_assumptions_and_prices() {
     assert_eq!(empty["limits"]["fallback"]["tokens"], 128000);
     assert_eq!(empty["limits"]["fallback"]["source"], "default");
     assert_eq!(empty["budget"]["output_tokens"], 1024);
-    assert_eq!(empty["budget"]["input_budget_tokens"], 126720);
+    assert_eq!(empty["budget"]["input_budget_tokens"], 114176);
     assert_eq!(empty["budget"]["estimator_name"], "utf8_bytes");
     let mini = inspect(&path, "openai/gpt-5.4-mini");
-    assert_eq!(
-        mini["budget"]["estimator_name"],
-        "o200k_base_gpt_5_4_mini_chat"
-    );
-    assert_eq!(mini["budget"]["estimator_version"], 1);
+    assert_eq!(mini["budget"]["estimator_name"], "utf8_bytes");
+    assert_eq!(mini["budget"]["estimator_version"], 2);
     assert_eq!(empty["pricing_selection"], "unknown");
     assert!(empty["pricing_tier"].is_null());
     assert!(!path.join("cache").exists());
@@ -212,7 +209,7 @@ fn runtime_inspection_uses_active_config_and_first_use_discovery_then_stopped_ca
         "provider_observation"
     );
     assert_eq!(local["budget"]["output_tokens"], 1024);
-    assert_eq!(local["budget"]["input_budget_tokens"], 2816);
+    assert_eq!(local["budget"]["input_budget_tokens"], 2662);
     assert_eq!(
         fs::read_to_string(home.join("provider-requests")).unwrap(),
         "namespace/model:tag\n"
@@ -857,11 +854,11 @@ fn prepared_requests_keep_their_resolved_budgets_across_daemon_reload() {
         let budget: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(budget["limits"]["catalogue_revision"], revision);
         assert_eq!(budget["estimator_name"], "utf8_bytes");
-        assert_eq!(budget["estimator_version"], 1);
+        assert_eq!(budget["estimator_version"], 2);
         assert_eq!(budget["required_input_estimate"], estimate);
-        assert_eq!(estimate, input.len() as u64 + 8);
+        assert_eq!(estimate, input.len().div_ceil(4) as u64 + 5);
         assert_eq!(budget["output_tokens"], 1024);
-        assert_eq!(budget["safety_margin_tokens"], 256);
+
         budget
     };
     let before = stored(&first);
@@ -880,10 +877,12 @@ fn prepared_requests_keep_their_resolved_budgets_across_daemon_reload() {
     );
     assert_eq!(before["limits"]["fallback"]["source"], "default");
     assert_eq!(before["limits"]["context_window"]["source"], "fallback");
-    assert_eq!(before["input_budget_tokens"], 128000 - 1024 - 256);
+    assert_eq!(before["safety_margin_tokens"], 12800);
+    assert_eq!(before["input_budget_tokens"], 128000 - 1024 - 12800);
     assert!(after["limits"]["fallback"].is_null());
     assert_eq!(after["limits"]["input_ceiling_tokens"], 4096);
-    assert_eq!(after["input_budget_tokens"], 4096 - 1024 - 256);
+    assert_eq!(after["safety_margin_tokens"], 410);
+    assert_eq!(after["input_budget_tokens"], 4096 - 1024 - 410);
     drop(db);
     fs::remove_dir_all(root.path).unwrap();
     fs::remove_dir_all(home.path).unwrap();

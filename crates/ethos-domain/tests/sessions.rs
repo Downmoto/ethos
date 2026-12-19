@@ -598,7 +598,7 @@ fn invalid_transitions_and_stopped_streams_never_publish_a_final_message() {
     ] {
         let (other, active, _) = stream(&mut owner);
         assert!(owner.update_turn(session, active, Cancel).is_err());
-        // A suppressed fragment can complete a token across a batch boundary.
+        // A private checkpoint can revise the estimate without a visible delta.
         owner.update_turn(other, active, delta("", 4)).unwrap();
         owner.update_turn(other, active, update).unwrap();
         assert!(owner.update_turn(other, active, delta("late", 9)).is_err());

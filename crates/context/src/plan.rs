@@ -556,7 +556,7 @@ fn fit<'a>(
     estimator: &dyn TokenEstimate,
 ) -> Result<(ContextPlan<'a>, u64), PlanError> {
     let budget = request.input_budget_tokens;
-    let mut required = estimator.request_overhead();
+    let mut required = 0u64;
     let mut history = 0u64;
     for selection in &mut items {
         let trace = &mut selection.trace;

@@ -534,7 +534,6 @@ mod tests {
                 native_context_tokens: Some(65536),
                 configured_context_tokens: None,
                 observed_context_tokens: Some(512),
-                tokenizer: None,
                 capabilities: None,
             },
             100,

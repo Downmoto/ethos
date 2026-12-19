@@ -107,7 +107,7 @@ impl ActiveTurn {
         let mut deadline = Instant::now();
         let mut finish = None;
         let mut usage = None;
-        let mut observed = model_provider::tokens::OutputEstimate::new(self.agent.limits.tokenizer);
+        let mut observed = context::OutputEstimate::default();
         let mut unsupported = false;
         loop {
             let read = stream.next_event();

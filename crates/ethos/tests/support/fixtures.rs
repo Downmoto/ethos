@@ -65,7 +65,6 @@ pub async fn ollama_discovery(
         native_context_tokens: Some(131072),
         configured_context_tokens: Some(8192),
         observed_context_tokens: Some(if call > 1 { 2048 } else { 4096 }),
-        tokenizer: None,
         capabilities: Some(vec!["completion".into()]),
     })
 }

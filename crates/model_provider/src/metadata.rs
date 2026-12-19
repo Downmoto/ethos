@@ -52,9 +52,6 @@ pub struct ProviderMetadata {
     pub native_context_tokens: Option<u64>,
     pub configured_context_tokens: Option<u64>,
     pub observed_context_tokens: Option<u64>,
-    /// Absent in older cache records. Preserve their original revision.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tokenizer: Option<crate::tokens::ChatTokenizer>,
     pub capabilities: Option<Vec<String>>,
 }
 
