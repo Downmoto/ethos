@@ -7,7 +7,7 @@ use crate::workspace::{
     turn::TurnId,
 };
 use ethos_core::{Error, ErrorCode};
-use model_provider::metadata::download::SOURCE;
+use model_provider::{metadata::download::SOURCE, provider::OpenAiProvider};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 use uuid::Uuid;
@@ -148,13 +148,14 @@ pub(super) fn account(
         Purpose::Generation => ("streaming", "streaming"),
         Purpose::Summary => ("prepared", "preparing"),
     };
-    let (prices, input, tier): (Option<String>, u64, Option<String>) = tx.query_row(
-        "SELECT r.price_json, r.input_tokens_estimate, json_extract(c.outbound_request_json, '$.service_tier')
+    let (prices, input, tier, global): (Option<String>, u64, Option<String>, bool) = tx.query_row(
+        "SELECT r.price_json, r.input_tokens_estimate, json_extract(c.outbound_request_json, '$.service_tier'),
+                r.provider_id = 'openai' AND rtrim(json_extract(t.connection_json, '$.base_url'), '/') IS ?7
          FROM model_requests r JOIN context_snapshots c ON c.request_id = r.id
          JOIN turns t ON t.id = r.turn_id JOIN sessions s ON s.active_turn_id = t.id
          WHERE r.id = ?1 AND s.id = ?2 AND t.id = ?3 AND r.purpose = ?4 AND r.state = ?5 AND t.state = ?6",
-        params![result.request_id, session, turn, purpose.as_str(), request_state, turn_state],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        params![result.request_id, session, turn, purpose.as_str(), request_state, turn_state, OpenAiProvider::default().base_url],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     ).optional().map_err(db_error)?.ok_or_else(invalid)?;
     let usage = result.usage;
     if usage.is_some_and(|u| !crate::workspace::request::valid_usage(u)) {
@@ -167,7 +168,11 @@ pub(super) fn account(
         .map_err(|_| invalid())?;
     let (cost, basis) = pricing::cost(
         prices.as_ref(),
-        tier.as_deref(),
+        pricing::Qualifiers {
+            tier: tier.as_deref(),
+            // A proxy URL cannot establish the upstream processing region.
+            region: global.then_some("global"),
+        },
         input,
         result.output_tokens_estimate,
         usage,

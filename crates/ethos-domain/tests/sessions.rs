@@ -682,12 +682,16 @@ fn restart_reconciles_each_active_state_once_and_preserves_partial_output() {
 }
 
 fn catalogue(price: f64) -> ModelMetadataSnapshot {
-    let document = json!({"openai":{"id":"openai","models":{"model-1":{
-        "id":"model-1","type":"chat","api":{"chat-completions":{}},
-        "cost":{"text":{
+    catalogue_with_cost(json!({"text":{
             "input":{"price":price,"cache":{"read":1},"overrides":[{"when":{"context":{"gt":10}},"price":4,"cache":{"read":2}}]},
             "output":{"price":10,"reasoning":20}
-        }}
+    }}))
+}
+
+fn catalogue_with_cost(cost: serde_json::Value) -> ModelMetadataSnapshot {
+    let document = json!({"openai":{"id":"openai","models":{"model-1":{
+        "id":"model-1","type":"chat","api":{"chat-completions":{}},
+        "cost":cost
     }}}});
     ModelMetadataSnapshot {
         catalogue: Some(
@@ -1310,6 +1314,74 @@ fn history_reads_only_unsummarised_text_and_preserves_decoded_lengths_after_reop
         owner.turn_events(session, first, None).unwrap().events[1].payload["text"],
         input
     );
+    owner.close().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn global_openai_usage_excludes_the_regional_processing_surcharge() {
+    let root = root();
+    let mut owner = WorkspaceOwner::create(&root, "Pricing").unwrap();
+    let (session, turn) = admit(&mut owner);
+    owner
+        .update_turn(session, turn, TurnUpdate::Prepare("hello"))
+        .unwrap();
+    // GPT-5.4 mini rates and qualifiers from Models.dev revision 9ea74a9c.
+    let metadata = catalogue_with_cost(json!({
+        "text":{"input":{"price":0.75,"cache":{"read":0.075}},"output":{"price":4.5}},
+        "web_search":{"price":10},
+        "multipliers":[
+            {"when":{"service_tier":{"equals":"priority"}},"factor":{"text":2}},
+            {"when":{"service_tier":{"equals":"flex"}},"factor":{"text":0.5}},
+            {"when":{"not":{"region":{"equals":"global"}}},"factor":{"text":1.1}},
+            {"when":{"batch":{"equals":true}},"factor":{"text":0.5}}
+        ]
+    }));
+    let id = owner
+        .prepare_request(
+            session,
+            turn,
+            RequestSnapshot {
+                purpose: Purpose::Generation,
+                assembly: None,
+                generation: &generation(&Provider::OpenAi(Default::default())),
+                metadata: &metadata,
+                input_tokens_estimate: 111,
+                sources: &[],
+                budget: &json!({}),
+            },
+        )
+        .unwrap();
+    owner
+        .update_turn(
+            session,
+            turn,
+            TurnUpdate::StartStreaming { request_id: &id },
+        )
+        .unwrap();
+    owner.update_turn(session, turn, delta("OK", 2)).unwrap();
+    owner
+        .update_turn(
+            session,
+            turn,
+            TurnUpdate::Complete(RequestCompletion {
+                usage: Some(&Usage {
+                    input_tokens: 30,
+                    output_tokens: 4,
+                    cached_input_tokens: Some(0),
+                    reasoning_output_tokens: Some(0),
+                }),
+                output_tokens_estimate: Some(2),
+                ..completion(&id)
+            }),
+        )
+        .unwrap();
+    let rows = owner.usage_requests(&Default::default(), None, 1).unwrap();
+    assert_eq!(rows[0].cost_basis, "provider_usage");
+    assert_eq!(rows[0].estimated_cost_usd, Some(0.0000405));
+    let totals = owner.usage_totals(&Default::default()).unwrap();
+    assert_eq!(totals.missing_cost_requests, 0);
+    assert_eq!(totals.estimated_cost_usd, Some(0.0000405));
     owner.close().unwrap();
     fs::remove_dir_all(root).unwrap();
 }
