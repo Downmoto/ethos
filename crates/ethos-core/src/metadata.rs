@@ -59,8 +59,9 @@ impl MetadataClient {
         &self,
         provider: Provider,
         model: String,
-        credential: Option<Credential>,
+        credential: Option<&Credential>,
     ) -> Result<ModelMetadataSnapshot, Error> {
+        let credential = provider.discovery().and(credential).cloned();
         let (reply, result) = oneshot::channel();
         self.0
             .send(MetadataRequest::Resolve {

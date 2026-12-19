@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 static METADATA_DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
 
-pub async fn ollama_discovery(
-    provider: &model_provider::provider::OllamaProvider,
+pub async fn provider_discovery(
+    provider: model_provider::provider::ModelDiscovery<'_>,
     model: &str,
     credential: Option<&[u8]>,
     deadline: Instant,

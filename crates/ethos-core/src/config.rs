@@ -36,6 +36,12 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn providers(&self) -> impl Iterator<Item = Provider> {
+        [ProviderId::OpenAi, ProviderId::Ollama]
+            .into_iter()
+            .map(|id| self.provider(id))
+    }
+
     pub fn provider(&self, id: ProviderId) -> Provider {
         match id {
             ProviderId::OpenAi => Provider::OpenAi(self.openai.clone()),
@@ -256,9 +262,8 @@ fn parse_with_sources(text: &str) -> Result<ResolvedConfig, Error> {
             "api.listen must be a loopback address with a nonzero port",
         ));
     }
-    for id in [ProviderId::OpenAi, ProviderId::Ollama] {
-        config
-            .provider(id)
+    for provider in config.providers() {
+        provider
             .validate()
             .map_err(|error| Error::new(ErrorCode::InvalidConfig, error.message))?;
     }

@@ -96,7 +96,7 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
     let (metadata, metadata_handle) = MetadataService::new(
         owner.home.path.clone(),
         startup_deadline,
-        owner.config.config.ollama.clone(),
+        owner.config.config.providers(),
         workspace_handle.clone(),
         health.clone(),
     );

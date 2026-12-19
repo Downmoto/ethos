@@ -4,6 +4,7 @@ use crate::{
     Error, ErrorCode,
     home::{Home, validate_private_path},
 };
+use model_provider::provider::{CredentialRequirement, Provider};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -25,16 +26,27 @@ impl Credential {
 }
 
 /// Captures a provider's credential while the caller owns the instance.
-/// OpenAI requires a key; Ollama accepts an optional key for authenticated servers.
-pub fn for_provider(
+pub fn for_provider(home: &Home, provider: &Provider) -> Result<Option<Credential>, Error> {
+    capture(home, provider, provider.generation_credential())
+}
+
+pub fn for_discovery(home: &Home, provider: &Provider) -> Result<Option<Credential>, Error> {
+    let Some(discovery) = provider.discovery() else {
+        return Ok(None);
+    };
+    capture(home, provider, discovery.credential_requirement())
+}
+
+fn capture(
     home: &Home,
-    provider: &crate::config::Provider,
+    provider: &Provider,
+    requirement: CredentialRequirement,
 ) -> Result<Option<Credential>, Error> {
     provider
         .validate()
         .map_err(|error| Error::new(ErrorCode::InvalidConfig, error.message))?;
     let key = read(home, provider.id().as_str())?;
-    if key.is_none() && provider.requires_generation_credential() {
+    if key.is_none() && requirement == CredentialRequirement::Required {
         return Err(Error::new(
             ErrorCode::ProviderCredentialMissing,
             format!(
@@ -298,6 +310,7 @@ mod tests {
             ErrorCode::ProviderCredentialMissing
         );
         set(&home, "openai", b"first-private-key").unwrap();
+        assert!(for_discovery(&home, &provider).unwrap().is_none());
         let active = for_provider(&home, &provider).unwrap().unwrap();
         set(&home, "openai", b"second-private-key").unwrap();
         assert_eq!(
@@ -317,7 +330,12 @@ mod tests {
         );
         let provider = config.provider(ProviderId::Ollama);
         assert!(for_provider(&home, &provider).unwrap().is_none());
+        assert!(for_discovery(&home, &provider).unwrap().is_none());
         set(&home, "ollama", b"optional-private-key").unwrap();
+        assert_eq!(
+            for_discovery(&home, &provider).unwrap().unwrap().as_bytes(),
+            b"optional-private-key"
+        );
         assert_eq!(
             for_provider(&home, &provider).unwrap().unwrap().as_bytes(),
             b"optional-private-key"

@@ -8,7 +8,10 @@ use ethos_core::{
     metadata::{MetadataClient, MetadataRequest},
     metadata_cache::{self, CachedMetadata},
 };
-use model_provider::metadata::download::Download;
+use model_provider::{
+    metadata::download::Download,
+    provider::{Provider, ProviderId},
+};
 use std::{
     future::Future,
     path::{Path, PathBuf},
@@ -26,7 +29,7 @@ struct Snapshot {
     cached: Option<Arc<CachedMetadata>>,
     startup_refresh_pending: bool,
     failure: Option<ErrorCode>,
-    providers: std::collections::BTreeMap<String, providers::ProviderSnapshot>,
+    providers: std::collections::BTreeMap<(ProviderId, String), providers::ProviderSnapshot>,
     provider_failure: Option<ErrorCode>,
 }
 
@@ -60,8 +63,8 @@ impl MetadataHandle {
             // Keep status below the control response limit, regardless of cache size.
             "provider_count": state.providers.len(),
             "provider_details_truncated": state.providers.len() > 16,
-            "providers": state.providers.iter().take(16).map(|(model, snapshot)| serde_json::json!({
-                "provider_id": "ollama", "model": model.chars().take(256).collect::<String>(),
+            "providers": state.providers.iter().take(16).map(|((id,model), snapshot)| serde_json::json!({
+                "provider_id": id, "model": model.chars().take(256).collect::<String>(),
                 "model_truncated": model.chars().nth(256).is_some(),
                 "revision": snapshot.cached.as_ref().map(|cached| cached.revision()),
                 "fetched_at": snapshot.cached.as_ref().map(|cached| cached.fetched_at()),
@@ -111,7 +114,7 @@ impl MetadataService {
     pub fn new(
         home: PathBuf,
         deadline: Instant,
-        ollama: model_provider::provider::OllamaProvider,
+        providers: impl Iterator<Item = Provider>,
         workspaces: crate::workspace_service::WorkspaceHandle,
         health: Health,
     ) -> (Self, MetadataHandle) {
@@ -127,7 +130,10 @@ impl MetadataService {
             Self {
                 discovery: providers::Discovery {
                     home: home.clone(),
-                    ollama,
+                    providers: providers
+                        .filter(|p| p.discovery().is_some())
+                        .map(|p| (p.id(), p))
+                        .collect(),
                     workspaces,
                 },
                 home,
@@ -149,7 +155,7 @@ impl MetadataService {
         Self::new(
             home,
             deadline,
-            Default::default(),
+            std::iter::empty(),
             workspaces,
             Health::new("test".into(), 1),
         )
@@ -440,7 +446,7 @@ mod tests {
         let (mut service, handle) = MetadataService::new(
             home.path.clone(),
             deadline,
-            config.config.ollama.clone(),
+            config.config.providers(),
             workspace_handle.clone(),
             health.clone(),
         );
@@ -483,7 +489,32 @@ mod tests {
             original,
             concurrent.metadata.provider.as_ref().unwrap()
         ));
+        // A catalogue-only agent sharing the exact name must never trigger discovery.
+        cell.run(|owner| {
+            owner.create_agent(AgentSpec {
+                name: "catalogue".into(),
+                model: "openai/namespace/model:tag".into(),
+                options: Default::default(),
+                capabilities: Vec::new(),
+            })
+        })
+        .await
+        .unwrap();
         handle.refresh().await.unwrap();
+        let remote = handle
+            .client
+            .resolve(
+                config.config.provider(ProviderId::OpenAi),
+                "namespace/model:tag".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(remote.provider.is_none());
+        assert!(remote.discovery_error.is_none());
+        let diagnostics = handle.diagnostics();
+        assert_eq!(diagnostics["provider_count"], 1);
+        assert_eq!(diagnostics["providers"][0]["provider_id"], "ollama");
         let later = are::prepare_agent(&home, &config, definition, &handle.client)
             .await
             .unwrap();
@@ -513,7 +544,7 @@ mod tests {
             .unwrap()
             .items
             .into_iter()
-            .next()
+            .find(|agent| agent.spec.model == "ollama/namespace/model:tag")
             .unwrap();
         let smaller = are::prepare_agent(&home, &changed, definition, &handle.client)
             .await
@@ -603,7 +634,10 @@ mod tests {
         let (_, handle) = MetadataService::for_test(home.path.clone(), Instant::now());
         for index in 0..17 {
             handle.state.lock().unwrap().providers.insert(
-                format!("{index:03}{}", "x".repeat(50000)),
+                (
+                    ProviderId::Ollama,
+                    format!("{index:03}{}", "x".repeat(50000)),
+                ),
                 providers::ProviderSnapshot {
                     source: "http://127.0.0.1:11434/v1".into(),
                     cached: None,
@@ -628,7 +662,7 @@ mod tests {
                 .unwrap()
                 .providers
                 .keys()
-                .all(|name| name.len() == 50003)
+                .all(|(_, name)| name.len() == 50003)
         );
         fs::remove_dir_all(home.path).unwrap();
     }

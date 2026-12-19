@@ -9,7 +9,7 @@ pub use stream::Generation;
 use super::{
     GenerationProtocol,
     GenerationProtocol::{ChatCompletions, OllamaChat},
-    Provider, valid_bearer_token,
+    Provider,
 };
 use crate::{
     Error, ErrorCode,
@@ -17,7 +17,7 @@ use crate::{
 };
 use reqwest::{
     Response, StatusCode,
-    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue},
+    header::{ACCEPT, CONTENT_TYPE},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -107,25 +107,12 @@ impl PreparedGeneration {
             .header(ACCEPT, media_type)
             .header(CONTENT_TYPE, "application/json")
             .body(self.body);
-        if let Some(token) = credential {
-            if !valid_bearer_token(token) {
-                return Err(Error::new(
-                    ErrorCode::Authentication,
-                    "invalid provider credential",
-                ));
-            }
-            let mut value = b"Bearer ".to_vec();
-            value.extend_from_slice(token);
-            let mut header = HeaderValue::from_bytes(&value).map_err(|_| {
-                Error::new(ErrorCode::Authentication, "invalid provider credential")
-            })?;
-            header.set_sensitive(true);
-            request = request.header(AUTHORIZATION, header);
-        } else if self.provider.requires_generation_credential() {
-            return Err(Error::new(
-                ErrorCode::Authentication,
-                "OpenAI credential is required",
-            ));
+        if let Some(token) = self
+            .provider
+            .generation_credential()
+            .bearer(credential, ErrorCode::Authentication)?
+        {
+            request = request.bearer_auth(token);
         }
 
         let response = request.send().await.map_err(|error| {
@@ -384,8 +371,14 @@ mod tests {
         assert_eq!(remote.body(), local.body());
         assert_eq!(remote.provider().id(), ProviderId::OpenAi);
         assert_eq!(local.provider().id(), ProviderId::Ollama);
-        assert!(remote.provider().requires_generation_credential());
-        assert!(!local.provider().requires_generation_credential());
+        assert_eq!(
+            remote.provider().generation_credential(),
+            crate::provider::CredentialRequirement::Required
+        );
+        assert_eq!(
+            local.provider().generation_credential(),
+            crate::provider::CredentialRequirement::Optional
+        );
         assert_eq!(remote.endpoint.origin(), openai.url().unwrap().origin());
         assert_eq!(local.endpoint.origin(), ollama.url().unwrap().origin());
         assert_eq!(local.endpoint.path(), "/v1/chat/completions");

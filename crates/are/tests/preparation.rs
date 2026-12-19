@@ -105,9 +105,13 @@ async fn preparation_resolves_built_ins_requires_keys_and_preserves_snapshots() 
     let (metadata, mut requests) = MetadataClient::channel();
     let serving = tokio::spawn(async move {
         while let Some(request) = requests.recv().await {
-            let MetadataRequest::Resolve { reply, .. } = request else {
+            let MetadataRequest::Resolve {
+                reply, credential, ..
+            } = request
+            else {
                 panic!("expected model resolution");
             };
+            assert!(credential.is_none());
             let _ = reply.send(Ok(ModelMetadataSnapshot::default()));
         }
     });

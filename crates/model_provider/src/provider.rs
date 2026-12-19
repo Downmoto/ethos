@@ -122,6 +122,56 @@ pub enum Provider {
     Ollama(OllamaProvider),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialRequirement {
+    Required,
+    Optional,
+}
+
+impl CredentialRequirement {
+    fn bearer(self, credential: Option<&[u8]>, invalid: ErrorCode) -> Result<Option<&str>, Error> {
+        match credential {
+            Some(bytes) if valid_bearer_token(bytes) => {
+                Ok(Some(std::str::from_utf8(bytes).expect("validated ASCII")))
+            }
+            Some(_) => Err(Error::new(invalid, "invalid provider credential")),
+            None if self == Self::Required => Err(Error::new(
+                ErrorCode::Authentication,
+                "provider credential is required",
+            )),
+            None => Ok(None),
+        }
+    }
+}
+
+/// A provider-owned metadata endpoint, bound to the selected connection.
+#[derive(Clone, Copy)]
+pub enum ModelDiscovery<'a> {
+    Ollama(&'a OllamaProvider),
+}
+
+impl ModelDiscovery<'_> {
+    pub fn credential_requirement(self) -> CredentialRequirement {
+        match self {
+            Self::Ollama(_) => CredentialRequirement::Optional,
+        }
+    }
+
+    pub async fn discover_until(
+        self,
+        model: &str,
+        credential: Option<&[u8]>,
+        deadline: std::time::Instant,
+    ) -> Result<crate::metadata::ProviderMetadata, Error> {
+        let token = self
+            .credential_requirement()
+            .bearer(credential, ErrorCode::InvalidConfig)?;
+        match self {
+            Self::Ollama(settings) => settings.discover_until(model, token, deadline).await,
+        }
+    }
+}
+
 impl Provider {
     pub fn generation_protocol(&self) -> GenerationProtocol {
         match self {
@@ -130,10 +180,18 @@ impl Provider {
         }
     }
 
-    pub fn requires_generation_credential(&self) -> bool {
+    pub fn generation_credential(&self) -> CredentialRequirement {
         match self {
-            Self::OpenAi(_) => true,
-            Self::Ollama(_) => false,
+            Self::OpenAi(_) => CredentialRequirement::Required,
+            Self::Ollama(_) => CredentialRequirement::Optional,
+        }
+    }
+
+    /// Catalogue-only providers receive no discovery requests or credentials.
+    pub fn discovery(&self) -> Option<ModelDiscovery<'_>> {
+        match self {
+            Self::OpenAi(_) => None,
+            Self::Ollama(settings) => Some(ModelDiscovery::Ollama(settings)),
         }
     }
 

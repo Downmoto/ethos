@@ -117,6 +117,9 @@ pub fn load(
     model: &str,
 ) -> Result<Option<CachedProviderMetadata>, Error> {
     provider.validate().map_err(|_| invalid())?;
+    if provider.discovery().is_none() {
+        return Ok(None);
+    }
     let Some(bytes) = read_cache(home, &filename(provider.id(), model), MAX_BYTES)? else {
         return Ok(None);
     };
