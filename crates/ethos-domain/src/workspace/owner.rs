@@ -70,24 +70,19 @@ impl WorkspaceOwner {
         }
         rename_no_replace(&temporary, &published)?;
         sync_directory(root).map_err(|_| {
-            Error::new(
-                ErrorCode::CriticalFailure,
-                format!("workspace {id} was published but its directory sync failed"),
-            )
+            Error::critical(format!(
+                "workspace {id} was published but its directory sync failed"
+            ))
         })?;
         fs::remove_file(published.join(TEMP_MARKER)).map_err(|error| {
-            Error::new(
-                ErrorCode::CriticalFailure,
-                format!(
-                    "workspace {id} was published but its marker could not be removed: {error}"
-                ),
-            )
+            Error::critical(format!(
+                "workspace {id} was published but its marker could not be removed: {error}"
+            ))
         })?;
         sync_directory(&published).map_err(|_| {
-            Error::new(
-                ErrorCode::CriticalFailure,
-                format!("workspace {id} was published but its marker removal could not be synced"),
-            )
+            Error::critical(format!(
+                "workspace {id} was published but its marker removal could not be synced"
+            ))
         })?;
         let database = WorkspaceDatabase::open(&published.join(DATABASE), id).map_err(|error| {
             Error::new(
@@ -134,7 +129,7 @@ impl WorkspaceOwner {
         validate_private_path(&manifest_path, true)?;
         let manifest_bytes = revision::read_definition_file(&manifest_path)?;
         let manifest_toml = std::str::from_utf8(&manifest_bytes)
-            .map_err(|_| Error::new(ErrorCode::InvalidConfig, "workspace.toml is not UTF-8"))?;
+            .map_err(|_| Error::invalid_config("workspace.toml is not UTF-8"))?;
         let manifest = WorkspaceManifest::parse(manifest_toml, id)?;
         let agents = path.join(AGENTS);
         validate_private_path(&agents, false)?;
@@ -167,7 +162,7 @@ impl WorkspaceOwner {
         let manifest_path = self.path.join(MANIFEST);
         let bytes = revision::read_definition_file(&manifest_path)?;
         let text = std::str::from_utf8(&bytes)
-            .map_err(|_| Error::new(ErrorCode::InvalidConfig, "workspace.toml is not UTF-8"))?;
+            .map_err(|_| Error::invalid_config("workspace.toml is not UTF-8"))?;
         WorkspaceManifest::parse(text, self.manifest.id)
     }
 

@@ -7,7 +7,7 @@ use crate::{
 };
 use context::Instruction;
 use ethos_core::{
-    Error, ErrorCode,
+    Error,
     config::ResolvedConfig,
     health::{Admission, Health},
     home::Home,
@@ -54,7 +54,7 @@ impl Policy for TextPolicy {
     }
     fn authorise(&self, _: TurnKey, request: &ModelRequest) -> Result<(), Error> {
         if !request.tools.is_empty() {
-            return Err(Error::new(ErrorCode::InvalidRequest, "tools are disabled"));
+            return Err(Error::invalid_request("tools are disabled"));
         }
         Ok(())
     }
@@ -113,10 +113,7 @@ impl Drop for Task {
 }
 
 fn unavailable() -> Error {
-    Error::new(
-        ErrorCode::Unavailable,
-        "agent runtime is stopping or unavailable",
-    )
+    Error::unavailable("agent runtime is stopping or unavailable")
 }
 
 impl AreHandle {
@@ -150,10 +147,7 @@ impl AreHandle {
     /// The lifecycle owner must stop dirty when a task cannot confirm its outcome.
     pub async fn failure(&self) -> Error {
         self.0.failure.notified().await;
-        Error::new(
-            ErrorCode::CriticalFailure,
-            "agent runtime could not resolve a turn",
-        )
+        Error::critical("agent runtime could not resolve a turn")
     }
 
     pub fn healthy(&self) -> bool {
@@ -163,7 +157,7 @@ impl AreHandle {
     fn resolve(&self, workspace: WorkspaceId) -> Result<Arc<WorkspaceCell>, Error> {
         let cell = (self.0.workspace)(workspace)?;
         if cell.id() != workspace {
-            return Err(Error::new(ErrorCode::NotFound, "workspace mismatch"));
+            return Err(Error::not_found("workspace mismatch"));
         }
         Ok(cell)
     }
@@ -177,10 +171,7 @@ impl AreHandle {
         input: String,
     ) -> Result<TurnKey, Error> {
         if key.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::InvalidRequest,
-                "idempotency key must not be empty",
-            ));
+            return Err(Error::invalid_request("idempotency key must not be empty"));
         }
         let permit = self.0.health.admit()?;
         let cell = self.resolve(workspace)?;
@@ -302,13 +293,10 @@ impl AreHandle {
             self.0.interrupt.send_replace(true);
             tokio::time::timeout_at(deadline.into(), self.0.drain())
                 .await
-                .map_err(|_| Error::new(ErrorCode::DeadlineExpired, "turns did not drain"))?;
+                .map_err(|_| Error::deadline_expired("turns did not drain"))?;
         }
         if !self.0.tasks.lock().unwrap().unresolved.is_empty() {
-            return Err(Error::new(
-                ErrorCode::CriticalFailure,
-                "turn outcome unresolved",
-            ));
+            return Err(Error::critical("turn outcome unresolved"));
         }
         Ok(())
     }

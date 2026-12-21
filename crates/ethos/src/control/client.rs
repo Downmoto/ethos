@@ -32,10 +32,7 @@ pub async fn request(
         Ok(Ok(stream)) => stream,
         Ok(Err(_)) => return Ok(None),
         Err(_) => {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                "control connection timed out",
-            ));
+            return Err(Error::unavailable("control connection timed out"));
         }
     };
     exchange(stream, operation).await.map(Some)
@@ -52,23 +49,18 @@ async fn exchange(stream: UnixStream, operation: Operation) -> Result<serde_json
     )
     .await
     .unwrap_or_else(|_| {
-        Err(Error::new(
-            ErrorCode::Unavailable,
+        Err(Error::unavailable(
             "control request timed out, outcome unknown",
         ))
     })
     .map_err(|error| match (error.code, &request.op) {
         (ErrorCode::Unavailable, Operation::ApiTokenCreate | Operation::ApiTokenRotate) => {
-            Error::new(
-                ErrorCode::Unavailable,
-                "credential outcome is uncertain; rotate explicitly to recover",
-            )
+            Error::unavailable("credential outcome is uncertain; rotate explicitly to recover")
         }
         (
             ErrorCode::Unavailable,
             Operation::ProviderCredentialSet { .. } | Operation::ProviderCredentialRemove { .. },
-        ) => Error::new(
-            ErrorCode::Unavailable,
+        ) => Error::unavailable(
             "provider credential outcome is uncertain; set or remove it explicitly to recover",
         ),
         _ => error,
@@ -77,17 +69,10 @@ async fn exchange(stream: UnixStream, operation: Operation) -> Result<serde_json
 }
 
 async fn request_connected(mut stream: UnixStream, request: &Request) -> Result<Response, Error> {
-    let request = serde_json::to_vec(request).map_err(|_| {
-        Error::new(
-            ErrorCode::InvalidRequest,
-            "could not encode control request",
-        )
-    })?;
+    let request = serde_json::to_vec(request)
+        .map_err(|_| Error::invalid_request("could not encode control request"))?;
     if request.len() as u64 > MAX_REQUEST {
-        return Err(Error::new(
-            ErrorCode::InvalidRequest,
-            "control request exceeds 64 KiB",
-        ));
+        return Err(Error::invalid_request("control request exceeds 64 KiB"));
     }
     stream
         .write_all(&request)
@@ -101,22 +86,16 @@ async fn request_connected(mut stream: UnixStream, request: &Request) -> Result<
         .await
         .map_err(super::control_io)?;
     if bytes.len() as u64 > MAX_REQUEST {
-        return Err(Error::new(
-            ErrorCode::Unavailable,
-            "control response exceeds 64 KiB",
-        ));
+        return Err(Error::unavailable("control response exceeds 64 KiB"));
     }
     parse_response(&bytes)
 }
 
 fn parse_response(bytes: &[u8]) -> Result<Response, Error> {
     let response: Response = serde_json::from_slice(bytes)
-        .map_err(|_| Error::new(ErrorCode::Unavailable, "invalid control response"))?;
+        .map_err(|_| Error::unavailable("invalid control response"))?;
     if response.v != 1 {
-        return Err(Error::new(
-            ErrorCode::Unavailable,
-            "unsupported control response version",
-        ));
+        return Err(Error::unavailable("unsupported control response version"));
     }
     Ok(response)
 }

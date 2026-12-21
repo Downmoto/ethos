@@ -87,10 +87,6 @@ impl Service for ApiService {
         Ok(())
     }
 
-    fn recover(&mut self) -> Result<(), Error> {
-        Ok(())
-    }
-
     fn health(&self) -> Result<(), Error> {
         if self.listener.lock().unwrap().is_some() {
             Ok(())

@@ -1,6 +1,6 @@
 //! Private, durable file operations shared by workspace definitions.
 
-use ethos_core::{Error, ErrorCode};
+use ethos_core::Error;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
@@ -8,7 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
 pub(super) fn io_error(error: std::io::Error) -> Error {
-    Error::new(ErrorCode::InvalidConfig, format!("workspace: {error}"))
+    Error::invalid_config(format!("workspace: {error}"))
 }
 
 pub(super) fn create_directory(path: &Path) -> Result<(), Error> {
@@ -38,18 +38,10 @@ pub(super) fn sync_directory(path: &Path) -> Result<(), Error> {
 }
 
 pub(super) fn rename_no_replace(from: &Path, to: &Path) -> Result<(), Error> {
-    let from = std::ffi::CString::new(from.as_os_str().as_bytes()).map_err(|_| {
-        Error::new(
-            ErrorCode::InvalidRequest,
-            "workspace path contains a NUL byte",
-        )
-    })?;
-    let to = std::ffi::CString::new(to.as_os_str().as_bytes()).map_err(|_| {
-        Error::new(
-            ErrorCode::InvalidRequest,
-            "workspace path contains a NUL byte",
-        )
-    })?;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())
+        .map_err(|_| Error::invalid_request("workspace path contains a NUL byte"))?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())
+        .map_err(|_| Error::invalid_request("workspace path contains a NUL byte"))?;
     // Both paths remain valid C strings for the duration of the platform call.
     #[cfg(target_os = "linux")]
     let result = unsafe {

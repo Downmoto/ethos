@@ -39,6 +39,12 @@ pub struct WorkspaceDatabase {
 }
 
 impl WorkspaceDatabase {
+    fn write_transaction(&mut self) -> Result<Transaction<'_>, Error> {
+        self.connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)
+    }
+
     /// Creates version-2 schema in a new file inside an unpublished workspace.
     pub fn create(path: &Path, id: WorkspaceId) -> Result<Self, Error> {
         let file = OpenOptions::new()
@@ -80,8 +86,7 @@ impl WorkspaceDatabase {
             .and_then(|mut file| file.read_exact(&mut header))
             .map_err(io_error)?;
         if &header[..16] != b"SQLite format 3\0" {
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
+            return Err(Error::invalid_config(
                 "workspace.sqlite has an invalid header",
             ));
         }
@@ -101,10 +106,9 @@ impl WorkspaceDatabase {
             .pragma_query_value(None, "integrity_check", |row| row.get(0))
             .map_err(db_error)?;
         if integrity != "ok" {
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
-                format!("workspace.sqlite integrity check: {integrity}"),
-            ));
+            return Err(Error::invalid_config(format!(
+                "workspace.sqlite integrity check: {integrity}"
+            )));
         }
         let stored: Option<String> = connection
             .query_row(
@@ -116,8 +120,7 @@ impl WorkspaceDatabase {
             .map_err(db_error)?;
         let expected = id.to_string();
         if stored.as_deref() != Some(expected.as_str()) {
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
+            return Err(Error::invalid_config(
                 "workspace.sqlite ID does not match its directory",
             ));
         }
@@ -125,8 +128,7 @@ impl WorkspaceDatabase {
             .query_row("SELECT COUNT(*) FROM workspace_meta", [], |row| row.get(0))
             .map_err(db_error)?;
         if count != 1 {
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
+            return Err(Error::invalid_config(
                 "workspace.sqlite has extra identity rows",
             ));
         }
@@ -153,8 +155,7 @@ impl WorkspaceDatabase {
             .exists([])
             .map_err(db_error)?
         {
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
+            return Err(Error::invalid_config(
                 "workspace.sqlite has broken record references",
             ));
         }
@@ -204,7 +205,7 @@ impl WorkspaceDatabase {
             params![id.to_string()],
             session_row,
         ).optional().map_err(db_error)?;
-        let row = row.ok_or_else(|| Error::new(ErrorCode::NotFound, "session not found"))?;
+        let row = row.ok_or_else(|| Error::not_found("session not found"))?;
         decode_session(workspace_id, row)
     }
 
@@ -301,12 +302,8 @@ impl WorkspaceDatabase {
             .optional()
             .map_err(db_error)?;
         if let Some((id, original)) = existing {
-            let original = original.ok_or_else(|| {
-                Error::new(
-                    ErrorCode::InvalidConfig,
-                    "turn is missing its original input",
-                )
-            })?;
+            let original = original
+                .ok_or_else(|| Error::invalid_config("turn is missing its original input"))?;
             if original != input {
                 return Err(Error::new(
                     ErrorCode::IdempotencyConflict,
@@ -315,7 +312,7 @@ impl WorkspaceDatabase {
             }
             let id = id
                 .parse()
-                .map_err(|_| Error::new(ErrorCode::InvalidConfig, "invalid stored turn ID"))?;
+                .map_err(|_| Error::invalid_config("invalid stored turn ID"))?;
             return Ok(Some(id));
         }
         let active: Option<String> = connection
@@ -326,7 +323,7 @@ impl WorkspaceDatabase {
             )
             .optional()
             .map_err(db_error)?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "session not found"))?;
+            .ok_or_else(|| Error::not_found("session not found"))?;
         if active.is_some() {
             return Err(Error::new(
                 ErrorCode::SessionBusy,
@@ -345,37 +342,29 @@ impl WorkspaceDatabase {
         provider: &Provider,
     ) -> Result<TurnAdmission, Error> {
         if idempotency_key.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::InvalidRequest,
-                "idempotency key must not be empty",
-            ));
+            return Err(Error::invalid_request("idempotency key must not be empty"));
         }
         let input = encode_json(&TextEvent { text: input })?;
         let session_id = session.id.to_string();
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
+        let tx = self.write_transaction()?;
         if let Some(id) = Self::check_admission(&tx, &session_id, idempotency_key, &input)? {
             return Ok(TurnAdmission::Replay(id));
         }
         if agent.workspace_id != session.workspace_id || agent.id != session.agent_id {
-            return Err(Error::new(
-                ErrorCode::InvalidRequest,
+            return Err(Error::invalid_request(
                 "agent snapshot does not match the session",
             ));
         }
         let (provider_id, model) = agent.selected_model()?;
         agent.spec.validate()?;
         if provider_id != provider.id() {
-            return Err(Error::new(
-                ErrorCode::InvalidRequest,
+            return Err(Error::invalid_request(
                 "provider does not match the agent snapshot",
             ));
         }
         provider
             .validate()
-            .map_err(|error| Error::new(ErrorCode::InvalidConfig, error.message))?;
+            .map_err(|error| Error::invalid_config(error.message))?;
         let id = TurnId::generate();
         let turn_id = id.to_string();
         tx.execute(
@@ -422,12 +411,8 @@ impl WorkspaceDatabase {
         kind: &str,
         payload_json: &str,
     ) -> Result<Session, Error> {
-        serde_json::from_str::<serde_json::Value>(payload_json).map_err(|_| {
-            Error::new(
-                ErrorCode::InvalidRequest,
-                "session event payload must be valid JSON",
-            )
-        })?;
+        serde_json::from_str::<serde_json::Value>(payload_json)
+            .map_err(|_| Error::invalid_request("session event payload must be valid JSON"))?;
         let transaction = self.connection.transaction().map_err(db_error)?;
         let current: Option<i64> = transaction
             .query_row(
@@ -437,8 +422,7 @@ impl WorkspaceDatabase {
             )
             .optional()
             .map_err(db_error)?;
-        let current =
-            current.ok_or_else(|| Error::new(ErrorCode::NotFound, "session not found"))?;
+        let current = current.ok_or_else(|| Error::not_found("session not found"))?;
         if current != expected_revision {
             return Err(Error::new(
                 ErrorCode::StaleRevision,
@@ -460,21 +444,16 @@ impl WorkspaceDatabase {
 
 fn check_schema_version(version: i64) -> Result<(), Error> {
     if version != SCHEMA_VERSION {
-        return Err(Error::new(
-            ErrorCode::InvalidConfig,
-            format!("workspace.sqlite schema {version} is unsupported"),
-        ));
+        return Err(Error::invalid_config(format!(
+            "workspace.sqlite schema {version} is unsupported"
+        )));
     }
     Ok(())
 }
 
 fn encode_json(value: &impl serde::Serialize) -> Result<String, Error> {
-    serde_json::to_string(value).map_err(|_| {
-        Error::new(
-            ErrorCode::InvalidRequest,
-            "could not encode workspace record",
-        )
-    })
+    serde_json::to_string(value)
+        .map_err(|_| Error::invalid_request("could not encode workspace record"))
 }
 
 fn insert_event(
@@ -514,12 +493,7 @@ fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredSession> {
 
 fn decode_session(workspace_id: WorkspaceId, row: StoredSession) -> Result<Session, Error> {
     let (id, project_id, agent_id, created_at, updated_at, revision) = row;
-    let invalid = || {
-        Error::new(
-            ErrorCode::InvalidConfig,
-            "workspace.sqlite has invalid session metadata",
-        )
-    };
+    let invalid = || Error::invalid_config("workspace.sqlite has invalid session metadata");
     if revision < 0 {
         return Err(invalid());
     }
@@ -535,17 +509,11 @@ fn decode_session(workspace_id: WorkspaceId, row: StoredSession) -> Result<Sessi
 }
 
 fn db_error(error: rusqlite::Error) -> Error {
-    Error::new(
-        ErrorCode::InvalidConfig,
-        format!("workspace.sqlite: {error}"),
-    )
+    Error::invalid_config(format!("workspace.sqlite: {error}"))
 }
 
 fn io_error(error: std::io::Error) -> Error {
-    Error::new(
-        ErrorCode::InvalidConfig,
-        format!("workspace.sqlite: {error}"),
-    )
+    Error::invalid_config(format!("workspace.sqlite: {error}"))
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ pub mod turn;
 pub mod usage;
 pub mod worker;
 
-use ethos_core::{Error, ErrorCode};
+use ethos_core::Error;
 use revision::FileRevision;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
@@ -30,15 +30,17 @@ impl WorkspaceId {
     }
 }
 
+fn canonical_uuid(text: &str) -> Option<Uuid> {
+    Uuid::parse_str(text)
+        .ok()
+        .filter(|id| id.to_string() == text)
+}
+
 impl FromStr for WorkspaceId {
     type Err = InvalidWorkspaceId;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let id = Uuid::parse_str(text).map_err(|_| InvalidWorkspaceId)?;
-        if text != id.to_string() {
-            return Err(InvalidWorkspaceId);
-        }
-        Ok(Self(id))
+        canonical_uuid(text).map(Self).ok_or(InvalidWorkspaceId)
     }
 }
 
@@ -80,10 +82,7 @@ impl WorkspaceManifest {
     /// Validates metadata for a workspace about to be created.
     pub fn new(id: WorkspaceId, name: &str) -> Result<Self, Error> {
         if name.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::InvalidRequest,
-                "workspace name must not be empty",
-            ));
+            return Err(Error::invalid_request("workspace name must not be empty"));
         }
         let revision = FileRevision::of(encode_manifest(id, name)?.as_bytes());
         Ok(Self {
@@ -100,26 +99,24 @@ impl WorkspaceManifest {
 
     /// Reads a strict manifest and verifies its ID matches the directory name.
     pub fn parse(text: &str, directory_id: WorkspaceId) -> Result<Self, Error> {
-        let raw: RawWorkspaceManifest = toml::from_str(text)
-            .map_err(|error| Error::new(ErrorCode::InvalidConfig, error.to_string()))?;
+        let raw: RawWorkspaceManifest =
+            toml::from_str(text).map_err(|error| Error::invalid_config(error.to_string()))?;
         if raw.schema_version != 1 {
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
+            return Err(Error::invalid_config(
                 "workspace.toml schema_version must be 1",
             ));
         }
-        let id = raw.id.parse().map_err(|_| {
-            Error::new(ErrorCode::InvalidConfig, "workspace.toml has an invalid ID")
-        })?;
+        let id = raw
+            .id
+            .parse()
+            .map_err(|_| Error::invalid_config("workspace.toml has an invalid ID"))?;
         if id != directory_id {
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
+            return Err(Error::invalid_config(
                 "workspace.toml ID does not match its directory",
             ));
         }
         if raw.name.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
+            return Err(Error::invalid_config(
                 "workspace.toml name must not be empty",
             ));
         }
@@ -137,7 +134,7 @@ fn encode_manifest(id: WorkspaceId, name: &str) -> Result<String, Error> {
         id: id.to_string(),
         name: name.to_owned(),
     })
-    .map_err(|error| Error::new(ErrorCode::CriticalFailure, error.to_string()))
+    .map_err(|error| Error::critical(error.to_string()))
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@ use crate::workspace::{
     session::SessionId,
     turn::{HistoryContent, HistoryEvent, HistoryKind, HistoryState, TurnId},
 };
-use ethos_core::{Error, ErrorCode};
+use ethos_core::Error;
 use rusqlite::params;
 
 impl WorkspaceDatabase {
@@ -54,10 +54,7 @@ impl WorkspaceDatabase {
                 "failed" if cause.as_deref() == Some("context_overflow") => HistoryState::Overflow,
                 "failed" => HistoryState::Failed,
                 _ => {
-                    return Err(Error::new(
-                        ErrorCode::InvalidConfig,
-                        "invalid conversation state",
-                    ));
+                    return Err(Error::invalid_config("invalid conversation state"));
                 }
             };
             let omitted = |kind| {
@@ -77,10 +74,7 @@ impl WorkspaceDatabase {
                 "assistant_final" => HistoryContent::Final(string(4)?),
                 "turn_state" => HistoryContent::Interrupted,
                 _ => {
-                    return Err(Error::new(
-                        ErrorCode::InvalidConfig,
-                        "invalid conversation event",
-                    ));
+                    return Err(Error::invalid_config("invalid conversation event"));
                 }
             };
             events.push(HistoryEvent {
@@ -104,8 +98,7 @@ impl WorkspaceDatabase {
                 event.turn != turn || !matches!(event.content, HistoryContent::Effective(_))
             })
         {
-            return Err(Error::new(
-                ErrorCode::InvalidRequest,
+            return Err(Error::invalid_request(
                 "turn is not preparing in this session",
             ));
         }

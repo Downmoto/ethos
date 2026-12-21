@@ -2,7 +2,7 @@
 
 use crate::workspace_service::WorkspaceHandle;
 use ethos_core::{
-    Error, ErrorCode,
+    Error,
     lifecycle::{Service, ServiceSpec, StopOutcome},
 };
 use ethos_domain::workspace::owner::WorkspaceOwner;
@@ -70,14 +70,9 @@ impl Service for AreService {
         tokio::runtime::Handle::current().block_on(async {
             tokio::time::timeout_at(self.startup_deadline.into(), self.reconcile())
                 .await
-                .map_err(|_| Error::new(ErrorCode::DeadlineExpired, "turn recovery timed out"))?
+                .map_err(|_| Error::deadline_expired("turn recovery timed out"))?
         })?;
         self.ready = true;
-        Ok(())
-    }
-
-    fn recover(&mut self) -> Result<(), Error> {
-        // start already reconciled every available workspace.
         Ok(())
     }
 
@@ -85,10 +80,7 @@ impl Service for AreService {
         if self.ready && self.handle.healthy() {
             Ok(())
         } else {
-            Err(Error::new(
-                ErrorCode::Unavailable,
-                "agent runtime is offline",
-            ))
+            Err(Error::unavailable("agent runtime is offline"))
         }
     }
 

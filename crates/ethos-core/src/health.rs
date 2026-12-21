@@ -39,6 +39,16 @@ struct Inner {
     active_admissions: usize,
 }
 
+impl Inner {
+    fn publish_state(&mut self) {
+        self.state = if self.degraded.is_empty() {
+            State::Ready
+        } else {
+            State::Degraded
+        };
+    }
+}
+
 /// Shared lifecycle state and admission gate.
 #[derive(Clone)]
 pub struct Health(Arc<Mutex<Inner>>);
@@ -81,12 +91,8 @@ impl Health {
         if inner.state != State::Starting {
             return Err(invalid_transition(inner.state));
         }
-        inner.state = if degraded.is_empty() {
-            State::Ready
-        } else {
-            State::Degraded
-        };
         inner.degraded = degraded;
+        inner.publish_state();
         Ok(())
     }
 
@@ -94,7 +100,7 @@ impl Health {
     pub fn admit(&self) -> Result<Admission, Error> {
         let mut inner = self.0.lock().unwrap();
         if !matches!(inner.state, State::Ready | State::Degraded) {
-            return Err(Error::new(ErrorCode::Unavailable, "admission is closed"));
+            return Err(Error::unavailable("admission is closed"));
         }
         inner.active_admissions += 1;
         Ok(Admission(Arc::clone(&self.0)))
@@ -122,16 +128,11 @@ impl Health {
             return Err(invalid_transition(inner.state));
         }
         if !critical_healthy {
-            return Err(Error::new(
-                ErrorCode::CriticalFailure,
+            return Err(Error::critical(
                 "critical service health or recovery is unresolved",
             ));
         }
-        inner.state = if inner.degraded.is_empty() {
-            State::Ready
-        } else {
-            State::Degraded
-        };
+        inner.publish_state();
         Ok(())
     }
 
@@ -186,11 +187,7 @@ impl Health {
             });
         }
         if matches!(inner.state, State::Ready | State::Degraded) {
-            inner.state = if inner.degraded.is_empty() {
-                State::Ready
-            } else {
-                State::Degraded
-            };
+            inner.publish_state();
         }
     }
 }
@@ -202,10 +199,7 @@ impl Drop for Admission {
 }
 
 fn invalid_transition(state: State) -> Error {
-    Error::new(
-        ErrorCode::InvalidRequest,
-        format!("invalid lifecycle transition from {state:?}"),
-    )
+    Error::invalid_request(format!("invalid lifecycle transition from {state:?}"))
 }
 
 #[cfg(test)]

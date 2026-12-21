@@ -18,12 +18,9 @@ impl FromStr for AgentId {
     type Err = Error;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let id = Uuid::parse_str(text)
-            .map_err(|_| Error::new(ErrorCode::InvalidRequest, "invalid agent ID"))?;
-        if id.to_string() != text {
-            return Err(Error::new(ErrorCode::InvalidRequest, "invalid agent ID"));
-        }
-        Ok(Self(id))
+        super::canonical_uuid(text)
+            .map(Self)
+            .ok_or_else(|| Error::invalid_request("invalid agent ID"))
     }
 }
 
@@ -63,16 +60,12 @@ impl AgentOptions {
             .temperature
             .is_some_and(|value| !value.is_finite() || value < 0.0)
         {
-            return Err(Error::new(
-                ErrorCode::InvalidRequest,
+            return Err(Error::invalid_request(
                 "temperature must be finite and nonnegative",
             ));
         }
         if self.max_output_tokens == Some(0) {
-            return Err(Error::new(
-                ErrorCode::InvalidRequest,
-                "max_output_tokens must be positive",
-            ));
+            return Err(Error::invalid_request("max_output_tokens must be positive"));
         }
         Ok(())
     }
@@ -127,28 +120,25 @@ impl AgentDefinition {
         if let Some(provider) = &self.legacy_provider {
             provider
                 .parse::<ethos_core::config::ProviderId>()
-                .map_err(|error| Error::new(ErrorCode::InvalidRequest, error.message))?;
+                .map_err(|error| Error::invalid_request(error.message))?;
         }
         self.spec.selected_model()
     }
 
     fn parse(bytes: &[u8], workspace_id: WorkspaceId, expected_id: AgentId) -> Result<Self, Error> {
         let text = std::str::from_utf8(bytes)
-            .map_err(|_| Error::new(ErrorCode::InvalidConfig, "agent file is not UTF-8"))?;
-        let raw: RawAgentDefinition = toml::from_str(text)
-            .map_err(|error| Error::new(ErrorCode::InvalidConfig, error.to_string()))?;
+            .map_err(|_| Error::invalid_config("agent file is not UTF-8"))?;
+        let raw: RawAgentDefinition =
+            toml::from_str(text).map_err(|error| Error::invalid_config(error.to_string()))?;
         let id: AgentId = raw
             .id
             .parse()
-            .map_err(|_| Error::new(ErrorCode::InvalidConfig, "agent file has an invalid ID"))?;
+            .map_err(|_| Error::invalid_config("agent file has an invalid ID"))?;
         let (model, legacy_provider) = match raw.model {
             StoredModel::Name(model) => (model, None),
             StoredModel::Legacy { provider, name } => {
                 if provider.trim().is_empty() || name.trim().is_empty() {
-                    return Err(Error::new(
-                        ErrorCode::InvalidConfig,
-                        "invalid legacy agent model",
-                    ));
+                    return Err(Error::invalid_config("invalid legacy agent model"));
                 }
                 (format!("{provider}/{name}"), Some(provider))
             }
@@ -165,10 +155,7 @@ impl AgentDefinition {
             spec.validate()
         };
         if raw.schema_version != 1 || id != expected_id || validation.is_err() {
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
-                "invalid agent definition",
-            ));
+            return Err(Error::invalid_config("invalid agent definition"));
         }
         Ok(Self {
             workspace_id,
@@ -189,7 +176,7 @@ impl AgentDefinition {
         if fs::symlink_metadata(&agent_path)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         {
-            return Err(Error::new(ErrorCode::NotFound, "agent was not found"));
+            return Err(Error::not_found("agent was not found"));
         }
         let bytes = revision::read_definition_file(&agent_path)?;
         Self::parse(&bytes, workspace_id, id)
@@ -290,7 +277,7 @@ impl AgentSpec {
     /// Selects a built-in provider while preserving its complete opaque model name.
     pub fn selected_model(&self) -> Result<(ethos_core::config::ProviderId, &str), Error> {
         ethos_core::config::selected_model(&self.model)
-            .map_err(|error| Error::new(ErrorCode::InvalidRequest, error.message))
+            .map_err(|error| Error::invalid_request(error.message))
     }
 
     pub fn validate(&self) -> Result<(), Error> {
@@ -301,15 +288,11 @@ impl AgentSpec {
 
     fn validate_fields(&self) -> Result<(), Error> {
         if self.name.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::InvalidRequest,
-                "agent name must not be empty",
-            ));
+            return Err(Error::invalid_request("agent name must not be empty"));
         }
         self.options.validate()?;
         if !self.capabilities.is_empty() {
-            return Err(Error::new(
-                ErrorCode::InvalidRequest,
+            return Err(Error::invalid_request(
                 "agent capabilities must be empty in 0.3.0",
             ));
         }
@@ -330,8 +313,5 @@ fn encode(id: AgentId, spec: &AgentSpec) -> Vec<u8> {
 }
 
 fn io_error(error: std::io::Error) -> Error {
-    Error::new(
-        ErrorCode::InvalidConfig,
-        format!("agent definition: {error}"),
-    )
+    Error::invalid_config(format!("agent definition: {error}"))
 }

@@ -1,6 +1,6 @@
 //! Instance API credential generation and verification.
 
-use crate::{Error, ErrorCode};
+use crate::Error;
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
 use std::sync::{Arc, RwLock};
@@ -41,12 +41,8 @@ impl ApiToken {
     /// Reads 32 random bytes from the operating system and creates one token.
     pub fn generate() -> Result<Self, Error> {
         let mut random = [0_u8; RANDOM_BYTES];
-        getrandom::fill(&mut random).map_err(|_| {
-            Error::new(
-                ErrorCode::CriticalFailure,
-                "could not generate API credential",
-            )
-        })?;
+        getrandom::fill(&mut random)
+            .map_err(|_| Error::critical("could not generate API credential"))?;
         let mut value = String::with_capacity(TOKEN_LENGTH);
         value.push_str(PREFIX);
         for byte in random {

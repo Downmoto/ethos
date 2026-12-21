@@ -8,17 +8,14 @@ use crate::workspace::{
 };
 use ethos_core::{Error, ErrorCode};
 use model_provider::{metadata::download::SOURCE, provider::PricingQualifiers};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::Value;
 use uuid::Uuid;
 
 mod pricing;
 
 fn invalid() -> Error {
-    Error::new(
-        ErrorCode::InvalidRequest,
-        "model request does not match the active turn or request state",
-    )
+    Error::invalid_request("model request does not match the active turn or request state")
 }
 
 impl WorkspaceDatabase {
@@ -35,10 +32,7 @@ impl WorkspaceDatabase {
         }
         let session = session.to_string();
         let turn = turn.to_string();
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
+        let tx = self.write_transaction()?;
         let model = snapshot.generation.model();
         let project: String = tx.query_row(
             "SELECT s.project_id FROM sessions s JOIN turns t ON t.id = s.active_turn_id

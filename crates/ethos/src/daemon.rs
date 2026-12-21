@@ -57,9 +57,9 @@ pub(crate) struct PreparedRun {
 impl PreparedRun {
     pub(crate) fn acquire(home: Home) -> Result<Self, Error> {
         let interrupt = signal(SignalKind::interrupt())
-            .map_err(|e| Error::new(ErrorCode::CriticalFailure, format!("SIGINT handler: {e}")))?;
+            .map_err(|e| Error::critical(format!("SIGINT handler: {e}")))?;
         let terminate = signal(SignalKind::terminate())
-            .map_err(|e| Error::new(ErrorCode::CriticalFailure, format!("SIGTERM handler: {e}")))?;
+            .map_err(|e| Error::critical(format!("SIGTERM handler: {e}")))?;
         Ok(Self {
             owner: Owner::acquire(home)?,
             interrupt,
@@ -154,7 +154,7 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
     let startup_event = tokio::select! {
         result = &mut startup => {
             match result
-                .map_err(|e| Error::new(ErrorCode::CriticalFailure, format!("service startup task: {e}")))
+                .map_err(|e| Error::critical(format!("service startup task: {e}")))
                 .and_then(|started| started)
                 .and_then(|mut causes| {
                     causes.extend(workspace_handle.causes());
@@ -222,12 +222,7 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
         .await
         {
             Ok(result) => {
-                result.map_err(|e| {
-                    Error::new(
-                        ErrorCode::CriticalFailure,
-                        format!("service startup task: {e}"),
-                    )
-                })??;
+                result.map_err(|e| Error::critical(format!("service startup task: {e}")))??;
             }
             Err(_) => {
                 // A blocking service hook cannot be cancelled safely. Process exit
@@ -252,10 +247,7 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
     {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(error)) => {
-            return Err(Error::new(
-                ErrorCode::CriticalFailure,
-                format!("service stop task: {error}"),
-            ));
+            return Err(Error::critical(format!("service stop task: {error}")));
         }
         Err(_) => {
             // A blocked hook still owns the registry. Exit to release OS ownership
@@ -277,10 +269,7 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
     } else if let Err(error) = control_cleanup {
         Err(error)
     } else if Instant::now() >= deadline {
-        Err(Error::new(
-            ErrorCode::DeadlineExpired,
-            "shutdown deadline expired",
-        ))
+        Err(Error::deadline_expired("shutdown deadline expired"))
     } else {
         #[cfg(feature = "test-fixtures")]
         crate::fixtures::before_clean_commit();
@@ -299,11 +288,8 @@ pub async fn run(prepared: PreparedRun) -> Result<(), Error> {
 
 fn api_exit(result: Result<Result<(), Error>, tokio::task::JoinError>) -> Error {
     match result {
-        Ok(Ok(())) => Error::new(
-            ErrorCode::CriticalFailure,
-            "API listener exited unexpectedly",
-        ),
+        Ok(Ok(())) => Error::critical("API listener exited unexpectedly"),
         Ok(Err(error)) => error,
-        Err(error) => Error::new(ErrorCode::CriticalFailure, format!("API task: {error}")),
+        Err(error) => Error::critical(format!("API task: {error}")),
     }
 }

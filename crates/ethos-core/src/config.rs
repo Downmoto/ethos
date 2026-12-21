@@ -1,6 +1,6 @@
 //! Strict instance configuration and the sources of effective values.
 
-use crate::{Error, ErrorCode};
+use crate::Error;
 pub use model_provider::provider::{
     OllamaProvider, OpenAiProvider, Provider, ProviderId, selected_model,
 };
@@ -54,13 +54,10 @@ impl Config {
 }
 
 fn config_syntax_error(error: toml::de::Error) -> Error {
-    Error::new(
-        ErrorCode::InvalidConfig,
-        format!(
-            "invalid instance TOML at byte {}",
-            error.span().map_or(0, |span| span.start)
-        ),
-    )
+    Error::invalid_config(format!(
+        "invalid instance TOML at byte {}",
+        error.span().map_or(0, |span| span.start)
+    ))
 }
 
 /// A configuration snapshot paired with the source of each defaultable value.
@@ -182,12 +179,8 @@ pub fn load(path: &Path) -> Result<Config, Error> {
 
 /// Reads the same validated values and records which defaults were used.
 pub fn load_with_sources(path: &Path) -> Result<ResolvedConfig, Error> {
-    let text = std::fs::read_to_string(path).map_err(|error| {
-        Error::new(
-            ErrorCode::InvalidConfig,
-            format!("{}: {error}", path.display()),
-        )
-    })?;
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| Error::invalid_config(format!("{}: {error}", path.display())))?;
     parse_with_sources(&text)
         .map_err(|error| Error::new(error.code, format!("{}: {}", path.display(), error.message)))
 }
@@ -231,8 +224,7 @@ fn parse_with_sources(text: &str) -> Result<ResolvedConfig, Error> {
     // TOML diagnostics can quote source lines containing misplaced credentials.
     let table: toml::Table = toml::from_str(text).map_err(config_syntax_error)?;
     if table.contains_key("providers") || table.contains_key("models") {
-        return Err(Error::new(
-            ErrorCode::InvalidConfig,
+        return Err(Error::invalid_config(
             "provider/model registration was removed; select a built-in provider/model and use optional [openai] or [ollama] connection settings",
         ));
     }
@@ -242,33 +234,27 @@ fn parse_with_sources(text: &str) -> Result<ResolvedConfig, Error> {
     let are_fallback_source = source_of(&table, "are", "fallback_context_tokens");
     let config: Config = table.try_into().map_err(config_syntax_error)?;
     if config.schema_version != 1 {
-        return Err(Error::new(
-            ErrorCode::InvalidConfig,
-            "schema_version must be 1",
-        ));
+        return Err(Error::invalid_config("schema_version must be 1"));
     }
     if !(1..=MAX_GRACE_SECONDS).contains(&config.shutdown.grace_seconds) {
-        return Err(Error::new(
-            ErrorCode::InvalidConfig,
-            format!("shutdown.grace_seconds must be 1 through {MAX_GRACE_SECONDS}"),
-        ));
+        return Err(Error::invalid_config(format!(
+            "shutdown.grace_seconds must be 1 through {MAX_GRACE_SECONDS}"
+        )));
     }
     if config.are.fallback_context_tokens == 0 {
-        return Err(Error::new(
-            ErrorCode::InvalidConfig,
+        return Err(Error::invalid_config(
             "are.fallback_context_tokens must be positive",
         ));
     }
     if !config.api.listen.ip().is_loopback() || config.api.listen.port() == 0 {
-        return Err(Error::new(
-            ErrorCode::InvalidConfig,
+        return Err(Error::invalid_config(
             "api.listen must be a loopback address with a nonzero port",
         ));
     }
     for provider in config.providers() {
         provider
             .validate()
-            .map_err(|error| Error::new(ErrorCode::InvalidConfig, error.message))?;
+            .map_err(|error| Error::invalid_config(error.message))?;
     }
     Ok(ResolvedConfig {
         config,

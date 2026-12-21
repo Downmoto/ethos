@@ -4,17 +4,10 @@ pub(super) async fn session_route(
     State(state): State<ApiState>,
     Path((workspace_id, session_id)): Path<(String, String)>,
 ) -> Result<Response, ApiFailure> {
-    let (Ok(workspace_id), Ok(session_id)) = (
-        workspace_id.parse::<WorkspaceId>(),
-        session_id.parse::<SessionId>(),
-    ) else {
-        return Err(ApiFailure::new(StatusCode::NOT_FOUND, "not_found"));
-    };
-    let workspace = state
-        .workspaces
-        .get(workspace_id)
-        .map_err(workspace_error)?;
-    let session = workspace
+    let workspace_id = parse_id(&workspace_id)?;
+    let session_id = parse_id(&session_id)?;
+    let session = state
+        .workspace(workspace_id)?
         .run(move |owner| owner.session(session_id))
         .await
         .map_err(session_error)?;
@@ -26,36 +19,15 @@ pub(super) async fn sessions_route(
     Path(workspace_id): Path<String>,
     query: Result<Query<SessionQuery>, QueryRejection>,
 ) -> Result<Response, ApiFailure> {
-    let Ok(workspace_id) = workspace_id.parse::<WorkspaceId>() else {
-        return Err(ApiFailure::new(StatusCode::NOT_FOUND, "not_found"));
-    };
-    let Ok(Query(query)) = query else {
-        return Err(ApiFailure::new(StatusCode::BAD_REQUEST, "invalid_query"));
-    };
-    let cursor = match query.cursor {
-        Some(cursor) => match cursor.parse::<SessionId>() {
-            Ok(id) => Some(id),
-            Err(_) => return Err(ApiFailure::new(StatusCode::BAD_REQUEST, "invalid_cursor")),
-        },
-        None => None,
-    };
-    let project_id = match query.project_id {
-        Some(project_id) => match project_id.parse::<ProjectId>() {
-            Ok(id) => Some(id),
-            Err(_) => {
-                return Err(ApiFailure::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_project_id",
-                ));
-            }
-        },
-        None => None,
-    };
-    let workspace = state
-        .workspaces
-        .get(workspace_id)
-        .map_err(workspace_error)?;
-    let page = workspace
+    let workspace_id = parse_id(&workspace_id)?;
+    let query = query_params(query)?;
+    let cursor = optional_id(query.cursor.as_deref(), INVALID_CURSOR)?;
+    let project_id = optional_id(
+        query.project_id.as_deref(),
+        ApiFailure::new(StatusCode::BAD_REQUEST, "invalid_project_id"),
+    )?;
+    let page = state
+        .workspace(workspace_id)?
         .run(move |owner| owner.session_page(project_id, cursor))
         .await
         .map_err(session_error)?;
@@ -71,45 +43,21 @@ pub(super) async fn create_session_route(
     Path(workspace_id): Path<String>,
     body: Result<Json<SessionInput>, JsonRejection>,
 ) -> Result<Response, ApiFailure> {
-    let Ok(workspace_id) = workspace_id.parse::<WorkspaceId>() else {
-        return Err(ApiFailure::new(StatusCode::NOT_FOUND, "not_found"));
-    };
+    let workspace_id = parse_id(&workspace_id)?;
     let body = json_body(body)?;
-    let agent_id = match body.agent_id.parse::<AgentId>() {
-        Ok(id) => id,
-        Err(_) => {
-            return Err(ApiFailure::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "invalid_request",
-            ));
-        }
-    };
-    let project_id = match body.project_id {
-        Some(project_id) => match project_id.parse::<ProjectId>() {
-            Ok(ProjectId::Visible(id)) => Some(ProjectId::Visible(id)),
-            _ => {
-                return Err(ApiFailure::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "invalid_request",
-                ));
-            }
-        },
-        None => None,
-    };
-    let admission = admit(&state.health)?;
-    let workspace = state
-        .workspaces
-        .get(workspace_id)
-        .map_err(workspace_error)?;
-    let session = workspace
-        .run(move |owner| {
-            let _admission = admission;
+    let agent_id = body.agent_id.parse().map_err(|_| INVALID_REQUEST)?;
+    let project_id = body
+        .project_id
+        .as_deref()
+        .map(|id| visible_project(id, INVALID_REQUEST))
+        .transpose()?;
+    let session = state
+        .write(workspace_id, session_error, move |owner| {
             #[cfg(feature = "test-fixtures")]
             crate::fixtures::before_session_create();
             owner.create_session(project_id, agent_id)
         })
-        .await
-        .map_err(session_error)?;
+        .await?;
     Ok(created_response(
         revision_response(session_json(&session), session.revision),
         format!("/v1/workspaces/{workspace_id}/sessions/{}", session.id),
@@ -137,14 +85,9 @@ pub(super) async fn session_events_route(
     Path((workspace, session)): Path<(String, String)>,
     query: Result<Query<PageQuery>, QueryRejection>,
 ) -> Result<Response, ApiFailure> {
-    let (Ok(workspace), Ok(session)) = (
-        workspace.parse::<WorkspaceId>(),
-        session.parse::<SessionId>(),
-    ) else {
-        return Err(ApiFailure::new(StatusCode::NOT_FOUND, "not_found"));
-    };
-    let Query(query) =
-        query.map_err(|_| ApiFailure::new(StatusCode::BAD_REQUEST, "invalid_query"))?;
+    let workspace = parse_id(&workspace)?;
+    let session = parse_id(&session)?;
+    let query = query_params(query)?;
     let after = query
         .cursor
         .map(|value| {
@@ -152,13 +95,11 @@ pub(super) async fn session_events_route(
                 .parse::<u64>()
                 .ok()
                 .filter(|n| (1..=i64::MAX as u64).contains(n) && n.to_string() == value)
-                .ok_or(ApiFailure::new(StatusCode::BAD_REQUEST, "invalid_cursor"))
+                .ok_or(INVALID_CURSOR)
         })
         .transpose()?;
     let page = state
-        .workspaces
-        .get(workspace)
-        .map_err(workspace_error)?
+        .workspace(workspace)?
         .run(move |owner| owner.session_events(session, after))
         .await
         .map_err(session_error)?;

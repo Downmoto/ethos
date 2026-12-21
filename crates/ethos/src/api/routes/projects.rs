@@ -5,18 +5,11 @@ pub(super) async fn project_route(
     State(state): State<ApiState>,
     Path((workspace_id, project_id)): Path<(String, String)>,
 ) -> Result<Response, ApiFailure> {
-    let (Ok(workspace_id), Ok(ProjectId::Visible(project_id))) = (
-        workspace_id.parse::<WorkspaceId>(),
-        project_id.parse::<ProjectId>(),
-    ) else {
-        return Err(ApiFailure::new(StatusCode::NOT_FOUND, "not_found"));
-    };
-    let workspace = state
-        .workspaces
-        .get(workspace_id)
-        .map_err(workspace_error)?;
-    let project = workspace
-        .run(move |owner| owner.project(ProjectId::Visible(project_id)))
+    let workspace_id = parse_id(&workspace_id)?;
+    let project_id = visible_project(&project_id, NOT_FOUND)?;
+    let project = state
+        .workspace(workspace_id)?
+        .run(move |owner| owner.project(project_id))
         .await
         .map_err(project_error)?;
     Ok(revision_response(project_json(&project), project.revision))
@@ -27,41 +20,24 @@ pub(super) async fn projects_route(
     Path(workspace_id): Path<String>,
     query: Result<Query<PageQuery>, QueryRejection>,
 ) -> Result<Response, ApiFailure> {
-    let Ok(workspace_id) = workspace_id.parse::<WorkspaceId>() else {
-        return Err(ApiFailure::new(StatusCode::NOT_FOUND, "not_found"));
-    };
-    let Ok(Query(query)) = query else {
-        return Err(ApiFailure::new(StatusCode::BAD_REQUEST, "invalid_query"));
-    };
-    let cursor = match query.cursor {
-        Some(cursor) => match cursor.parse::<ProjectId>() {
-            Ok(ProjectId::Visible(id)) => Some(ProjectId::Visible(id)),
-            _ => return Err(ApiFailure::new(StatusCode::BAD_REQUEST, "invalid_cursor")),
-        },
-        None => None,
-    };
-    let workspace = state
-        .workspaces
-        .get(workspace_id)
-        .map_err(workspace_error)?;
-    let listing = workspace
+    let workspace_id = parse_id(&workspace_id)?;
+    let query = query_params(query)?;
+    let cursor = query
+        .cursor
+        .as_deref()
+        .map(|id| visible_project(id, INVALID_CURSOR))
+        .transpose()?;
+    let listing = state
+        .workspace(workspace_id)?
         .run(|owner| owner.projects())
         .await
         .map_err(project_error)?;
-    let page: Vec<_> = listing
-        .items
-        .into_iter()
-        .filter(|project| cursor.is_none_or(|cursor| project.id > cursor))
-        .take(101)
-        .collect();
-    let has_more = page.len() > 100;
-    let items: Vec<_> = page.iter().take(100).map(project_json).collect();
-    let next_cursor = if has_more {
-        items.last().and_then(|item| item["id"].as_str())
-    } else {
-        None
-    };
-    Ok(Json(json!({"items": items, "next_cursor": next_cursor})).into_response())
+    Ok(listing_page(
+        listing.items,
+        cursor,
+        |item| item.id,
+        project_json,
+    ))
 }
 
 pub(super) async fn create_project_route(
@@ -69,22 +45,13 @@ pub(super) async fn create_project_route(
     Path(workspace_id): Path<String>,
     body: Result<Json<NameInput>, JsonRejection>,
 ) -> Result<Response, ApiFailure> {
-    let Ok(workspace_id) = workspace_id.parse::<WorkspaceId>() else {
-        return Err(ApiFailure::new(StatusCode::NOT_FOUND, "not_found"));
-    };
+    let workspace_id = parse_id(&workspace_id)?;
     let body = json_body(body)?;
-    let admission = admit(&state.health)?;
-    let workspace = state
-        .workspaces
-        .get(workspace_id)
-        .map_err(workspace_error)?;
-    let project = workspace
-        .run(move |owner| {
-            let _admission = admission;
+    let project = state
+        .write(workspace_id, project_error, move |owner| {
             owner.create_project(&body.name)
         })
-        .await
-        .map_err(project_error)?;
+        .await?;
     Ok(created_response(
         revision_response(project_json(&project), project.revision),
         format!("/v1/workspaces/{workspace_id}/projects/{}", project.id),
@@ -97,26 +64,15 @@ pub(super) async fn rename_project_route(
     headers: HeaderMap,
     body: Result<Json<NameInput>, JsonRejection>,
 ) -> Result<Response, ApiFailure> {
-    let (Ok(workspace_id), Ok(ProjectId::Visible(project_id))) = (
-        workspace_id.parse::<WorkspaceId>(),
-        project_id.parse::<ProjectId>(),
-    ) else {
-        return Err(ApiFailure::new(StatusCode::NOT_FOUND, "not_found"));
-    };
+    let workspace_id = parse_id(&workspace_id)?;
+    let project_id = visible_project(&project_id, NOT_FOUND)?;
     let revision = required_revision(&headers)?;
     let body = json_body(body)?;
-    let admission = admit(&state.health)?;
-    let workspace = state
-        .workspaces
-        .get(workspace_id)
-        .map_err(workspace_error)?;
-    let project = workspace
-        .run(move |owner| {
-            let _admission = admission;
-            owner.rename_project(ProjectId::Visible(project_id), revision, &body.name)
+    let project = state
+        .write(workspace_id, project_error, move |owner| {
+            owner.rename_project(project_id, revision, &body.name)
         })
-        .await
-        .map_err(project_error)?;
+        .await?;
     Ok(revision_response(project_json(&project), project.revision))
 }
 

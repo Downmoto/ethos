@@ -48,12 +48,9 @@ impl Discovery {
     ) -> Result<ModelMetadataSnapshot, Error> {
         provider
             .validate()
-            .map_err(|error| Error::new(ErrorCode::InvalidConfig, error.message))?;
+            .map_err(|error| Error::invalid_config(error.message))?;
         if model.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::InvalidRequest,
-                "model name must not be empty",
-            ));
+            return Err(Error::invalid_request("model name must not be empty"));
         }
         if provider.discovery().is_some() {
             let source = provider.url().map_err(|_| worker_error())?;
@@ -153,8 +150,7 @@ impl Discovery {
             }
         }
         if failed {
-            Err(Error::new(
-                ErrorCode::Unavailable,
+            Err(Error::unavailable(
                 "one or more saved model discoveries failed",
             ))
         } else {
@@ -267,7 +263,7 @@ impl Discovery {
         let metadata = tokio::select! {
             biased;
             _ = cancel.changed() => return Err(worker_error()),
-            result = discovery => result.map_err(|error| Error::new(ErrorCode::Unavailable, error.message))?,
+            result = discovery => result.map_err(|error| Error::unavailable(error.message))?,
         };
         let home = self.home.clone();
         let provider = provider.clone();

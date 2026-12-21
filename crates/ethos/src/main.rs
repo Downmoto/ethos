@@ -122,10 +122,7 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
             let status = control::request(&home.control_path(), operation.clone())
                 .await?
                 .ok_or_else(|| {
-                    ethos_core::Error::new(
-                        ErrorCode::Unavailable,
-                        "instance control socket is unreachable",
-                    )
+                    ethos_core::Error::unavailable("instance control socket is unreachable")
                 })?;
             match operation {
                 Operation::Reload => {
@@ -166,9 +163,10 @@ async fn issue_token(
         TokenCommand::Rotate => control::Operation::ApiTokenRotate,
     };
     let token = match control::request(&home.control_path(), operation).await? {
-        Some(data) => data["token"].as_str().map(str::to_owned).ok_or_else(|| {
-            ethos_core::Error::new(ErrorCode::Unavailable, "control response is missing token")
-        })?,
+        Some(data) => data["token"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| ethos_core::Error::unavailable("control response is missing token"))?,
         None => {
             home.validate()?;
             let _lock = home.lock().map_err(unreachable_owner)?;
@@ -185,8 +183,7 @@ async fn issue_token(
         }
     };
     writeln!(std::io::stdout().lock(), "{token}").map_err(|_| {
-        ethos_core::Error::new(
-            ErrorCode::Unavailable,
+        ethos_core::Error::unavailable(
             "API credential was committed but could not be printed; rotate to recover",
         )
     })
@@ -282,10 +279,7 @@ async fn show_status(home: &ethos_core::home::Home, json: bool) -> Result<(), et
 
 fn unreachable_owner(error: ethos_core::Error) -> ethos_core::Error {
     if error.code == ErrorCode::InstanceBusy {
-        ethos_core::Error::new(
-            ErrorCode::Unavailable,
-            "instance owns the home but control is unreachable",
-        )
+        ethos_core::Error::unavailable("instance owns the home but control is unreachable")
     } else {
         error
     }
@@ -301,8 +295,7 @@ async fn change_provider_credential(
         cli::ProviderCredentialCommand::Set { id, token } => {
             let bytes = token.as_bytes();
             if bytes.is_empty() || bytes.len() > MAX_BYTES {
-                return Err(Error::new(
-                    ErrorCode::InvalidRequest,
+                return Err(Error::invalid_request(
                     "provider credential must contain 1 through 16384 bytes",
                 ));
             }

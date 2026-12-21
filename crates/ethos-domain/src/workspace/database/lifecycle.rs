@@ -7,14 +7,11 @@ use crate::workspace::{
         FailureEvent, FinalMessage, MAX_DELTA_BYTES, StateEvent, TextEvent, TurnId, TurnUpdate,
     },
 };
-use ethos_core::{Error, ErrorCode};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use ethos_core::Error;
+use rusqlite::{OptionalExtension, Transaction, params};
 
 fn invalid_transition() -> Error {
-    Error::new(
-        ErrorCode::InvalidRequest,
-        "invalid turn or request transition",
-    )
+    Error::invalid_request("invalid turn or request transition")
 }
 
 impl WorkspaceDatabase {
@@ -24,10 +21,7 @@ impl WorkspaceDatabase {
         turn: TurnId,
         update: TurnUpdate<'_>,
     ) -> Result<(), Error> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
+        let tx = self.write_transaction()?;
         let session = session.to_string();
         let turn = turn.to_string();
         let state: String = tx
@@ -58,10 +52,7 @@ impl WorkspaceDatabase {
     }
 
     pub(in crate::workspace) fn recover_turns(&mut self) -> Result<(), Error> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
+        let tx = self.write_transaction()?;
         // Include requests without a turn. A prepared request may already have left the process.
         tx.execute(
             "UPDATE model_requests SET state = 'unknown', failure_code = 'interrupted',
@@ -248,10 +239,7 @@ fn transition(
             )
             .map_err(db_error)?;
         if released != 1 {
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
-                "inconsistent active turn",
-            ));
+            return Err(Error::invalid_config("inconsistent active turn"));
         }
     }
     insert_event(

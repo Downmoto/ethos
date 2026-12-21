@@ -67,20 +67,16 @@ pub fn resolve(
     fallback_source: ValueSource,
 ) -> Result<ModelLimits, Error> {
     if fallback_tokens == 0 {
-        return Err(Error::new(
-            ErrorCode::InvalidConfig,
+        return Err(Error::invalid_config(
             "are.fallback_context_tokens must be positive",
         ));
     }
     if model.trim().is_empty() {
-        return Err(Error::new(
-            ErrorCode::InvalidRequest,
-            "model name must not be empty",
-        ));
+        return Err(Error::invalid_request("model name must not be empty"));
     }
     provider
         .validate()
-        .map_err(|error| Error::new(ErrorCode::InvalidConfig, error.message))?;
+        .map_err(|error| Error::invalid_config(error.message))?;
     let mut diagnostics = Vec::new();
     let entry = metadata
         .catalogue
@@ -112,7 +108,7 @@ pub fn resolve(
         .and_then(|entry| entry.limits.output);
     let source = provider
         .url()
-        .map_err(|error| Error::new(ErrorCode::InvalidConfig, error.message))?;
+        .map_err(|error| Error::invalid_config(error.message))?;
     let record = metadata.provider.as_ref().filter(|record| {
         let hints = record.metadata();
         let valid = record.provider_id() == provider.id()

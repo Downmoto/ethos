@@ -1,7 +1,6 @@
 use super::*;
 use chrono::{DateTime, Datelike, SecondsFormat, Utc};
 use ethos_domain::workspace::usage::{UsageCursor, UsageFilter, UsageTotals};
-use ethos_domain::workspace::worker::WorkspaceCell;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,24 +14,16 @@ pub(super) struct UsageQuery {
     cursor: Option<String>,
 }
 
-fn invalid_query() -> ApiFailure {
-    ApiFailure::new(StatusCode::BAD_REQUEST, "invalid_query")
-}
-
-fn invalid_cursor() -> ApiFailure {
-    ApiFailure::new(StatusCode::BAD_REQUEST, "invalid_cursor")
-}
-
 // Match the precision and ordering of SQLite's UTC timestamp strings.
 fn timestamp(value: &str) -> Result<String, ApiFailure> {
     let utc = DateTime::parse_from_rfc3339(value)
-        .map_err(|_| invalid_query())?
+        .map_err(|_| INVALID_QUERY)?
         .with_timezone(&Utc);
     if !(0..=9999).contains(&utc.year())
         || utc.timestamp_subsec_nanos() >= 1_000_000_000
         || !utc.timestamp_subsec_nanos().is_multiple_of(1_000_000)
     {
-        return Err(invalid_query());
+        return Err(INVALID_QUERY);
     }
     Ok(utc.to_rfc3339_opts(SecondsFormat::Millis, true))
 }
@@ -44,24 +35,14 @@ impl UsageQuery {
         if let (Some(start), Some(end)) = (&from, &until)
             && start >= end
         {
-            return Err(invalid_query());
+            return Err(INVALID_QUERY);
         }
         if let Some(model) = &self.model {
-            model_provider::provider::selected_model(model).map_err(|_| invalid_query())?;
+            model_provider::provider::selected_model(model).map_err(|_| INVALID_QUERY)?;
         }
         Ok(UsageFilter {
-            project: self
-                .project_id
-                .as_deref()
-                .map(str::parse)
-                .transpose()
-                .map_err(|_| invalid_query())?,
-            session: self
-                .session_id
-                .as_deref()
-                .map(str::parse)
-                .transpose()
-                .map_err(|_| invalid_query())?,
+            project: optional_id(self.project_id.as_deref(), INVALID_QUERY)?,
+            session: optional_id(self.session_id.as_deref(), INVALID_QUERY)?,
             model: self.model.clone(),
             from,
             until,
@@ -73,7 +54,7 @@ impl UsageQuery {
         handle: &WorkspaceHandle,
     ) -> Result<Vec<(WorkspaceId, Arc<WorkspaceCell>)>, ApiFailure> {
         if let Some(workspace) = &self.workspace_id {
-            let id = workspace.parse().map_err(|_| invalid_query())?;
+            let id = workspace.parse().map_err(|_| INVALID_QUERY)?;
             return Ok(vec![(id, handle.get(id).map_err(workspace_error)?)]);
         }
         // Resolve the whole scope before returning even the first page.
@@ -102,9 +83,9 @@ pub(super) async fn usage_route(
     State(state): State<ApiState>,
     query: Result<Query<UsageQuery>, QueryRejection>,
 ) -> Result<Response, ApiFailure> {
-    let Query(query) = query.map_err(|_| invalid_query())?;
+    let query = query_params(query)?;
     if query.cursor.is_some() {
-        return Err(invalid_query());
+        return Err(INVALID_QUERY);
     }
     let filter = query.filter()?;
     let mut totals = UsageTotals::default();
@@ -123,20 +104,14 @@ pub(super) async fn usage_requests_route(
     State(state): State<ApiState>,
     query: Result<Query<UsageQuery>, QueryRejection>,
 ) -> Result<Response, ApiFailure> {
-    const PAGE: usize = 100;
-    let Query(query) = query.map_err(|_| invalid_query())?;
+    let query = query_params(query)?;
     let filter = query.filter()?;
-    let cursor = query
-        .cursor
-        .as_deref()
-        .map(str::parse::<UsageCursor>)
-        .transpose()
-        .map_err(|_| invalid_cursor())?;
+    let cursor = optional_id::<UsageCursor>(query.cursor.as_deref(), INVALID_CURSOR)?;
     let entries = query.workspaces(&state.workspaces)?;
     if let Some(cursor) = &cursor
         && !entries.iter().any(|(id, _)| *id == cursor.workspace)
     {
-        return Err(invalid_cursor());
+        return Err(INVALID_CURSOR);
     }
     let mut items = Vec::new();
     for (id, workspace) in entries {

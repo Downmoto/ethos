@@ -5,15 +5,12 @@ use crate::workspace::{
     session::SessionId,
     turn::TurnId,
 };
-use ethos_core::{Error, ErrorCode};
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use ethos_core::Error;
+use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 
 fn invalid() -> Error {
-    Error::new(
-        ErrorCode::InvalidRequest,
-        "invalid summary or stale source range",
-    )
+    Error::invalid_request("invalid summary or stale source range")
 }
 
 impl WorkspaceDatabase {
@@ -36,10 +33,7 @@ impl WorkspaceDatabase {
         }
         let session = session.to_string();
         let turn = turn.to_string();
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
+        let tx = self.write_transaction()?;
         let first = summary.first.to_string();
         let last = summary.last.to_string();
         let (start, end): (i64, i64) = tx

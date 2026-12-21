@@ -20,13 +20,15 @@ use ethos_core::{
 };
 use ethos_domain::workspace::{
     WorkspaceId,
-    agent::{AgentDefinition, AgentId, AgentSpec},
+    agent::{AgentDefinition, AgentSpec},
     project::ProjectId,
     revision::FileRevision,
-    session::{Session, SessionId},
+    session::Session,
 };
+use ethos_domain::workspace::{owner::WorkspaceOwner, worker::WorkspaceCell};
 use serde::Deserialize;
 use serde_json::json;
+use std::str::FromStr;
 
 mod agents;
 mod projects;
@@ -72,6 +74,76 @@ struct NameInput {
 struct SessionInput {
     agent_id: String,
     project_id: Option<String>,
+}
+
+fn parse_id<T: FromStr>(value: &str) -> Result<T, ApiFailure> {
+    value.parse().map_err(|_| NOT_FOUND)
+}
+
+impl ApiState {
+    async fn write<T: Send + 'static>(
+        &self,
+        id: WorkspaceId,
+        error: fn(Error) -> ApiFailure,
+        operation: impl FnOnce(&mut WorkspaceOwner) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, ApiFailure> {
+        let admission = admit(&self.health)?;
+        self.workspace(id)?
+            .run(move |owner| {
+                // Keep admission until the blocking work finishes, even on disconnect.
+                let _admission = admission;
+                operation(owner)
+            })
+            .await
+            .map_err(error)
+    }
+
+    fn workspace(&self, id: WorkspaceId) -> Result<Arc<WorkspaceCell>, ApiFailure> {
+        self.workspaces.get(id).map_err(workspace_error)
+    }
+}
+
+fn query_params<T>(query: Result<Query<T>, QueryRejection>) -> Result<T, ApiFailure> {
+    query.map(|Query(params)| params).map_err(|_| INVALID_QUERY)
+}
+
+fn optional_id<T: FromStr>(
+    value: Option<&str>,
+    error: ApiFailure,
+) -> Result<Option<T>, ApiFailure> {
+    value.map(str::parse).transpose().map_err(|_| error)
+}
+
+fn visible_project(value: &str, error: ApiFailure) -> Result<ProjectId, ApiFailure> {
+    match value.parse() {
+        Ok(id @ ProjectId::Visible(_)) => Ok(id),
+        _ => Err(error),
+    }
+}
+
+const PAGE: usize = 100;
+const INVALID_QUERY: ApiFailure = ApiFailure::new(StatusCode::BAD_REQUEST, "invalid_query");
+const INVALID_CURSOR: ApiFailure = ApiFailure::new(StatusCode::BAD_REQUEST, "invalid_cursor");
+const INVALID_REQUEST: ApiFailure =
+    ApiFailure::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request");
+const NOT_FOUND: ApiFailure = ApiFailure::new(StatusCode::NOT_FOUND, "not_found");
+
+fn listing_page<T, Id: Ord + Copy>(
+    items: Vec<T>,
+    cursor: Option<Id>,
+    id: impl Fn(&T) -> Id,
+    render: impl Fn(&T) -> serde_json::Value,
+) -> Response {
+    let mut remaining = items
+        .iter()
+        .filter(|item| cursor.is_none_or(|after| id(item) > after));
+    let items = remaining.by_ref().take(PAGE).map(render).collect();
+    page_response(items, remaining.next().is_some())
+}
+
+fn page_response(items: Vec<serde_json::Value>, has_more: bool) -> Response {
+    let next_cursor = items.last().filter(|_| has_more).map(|item| &item["id"]);
+    Json(json!({"items": items, "next_cursor": next_cursor})).into_response()
 }
 
 struct ApiFailure {
@@ -190,26 +262,21 @@ fn created_response(mut response: Response, location: String) -> Response {
 fn required_revision(headers: &HeaderMap) -> Result<FileRevision, ApiFailure> {
     let mut values = headers.get_all(IF_MATCH).iter();
     let Some(value) = values.next() else {
-        return Err(ApiFailure {
-            status: StatusCode::PRECONDITION_REQUIRED,
-            code: "precondition_required",
-        });
+        return Err(ApiFailure::new(
+            StatusCode::PRECONDITION_REQUIRED,
+            "precondition_required",
+        ));
     };
+    let invalid = ApiFailure::new(StatusCode::BAD_REQUEST, "invalid_precondition");
     if values.next().is_some() {
-        return Err(ApiFailure {
-            status: StatusCode::BAD_REQUEST,
-            code: "invalid_precondition",
-        });
+        return Err(invalid);
     }
     value
         .to_str()
         .ok()
         .and_then(|text| text.strip_prefix('"')?.strip_suffix('"'))
         .and_then(|text| text.parse().ok())
-        .ok_or(ApiFailure {
-            status: StatusCode::BAD_REQUEST,
-            code: "invalid_precondition",
-        })
+        .ok_or(invalid)
 }
 
 fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiFailure> {
@@ -219,14 +286,14 @@ fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiFailure> {
 fn admit(health: &Health) -> Result<Admission, ApiFailure> {
     match health.admit() {
         Ok(admission) => Ok(admission),
-        Err(_) if health.status().state == HealthState::Maintenance => Err(ApiFailure {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            code: "maintenance",
-        }),
-        Err(_) => Err(ApiFailure {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            code: "unavailable",
-        }),
+        Err(_) if health.status().state == HealthState::Maintenance => Err(ApiFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance",
+        )),
+        Err(_) => Err(ApiFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+        )),
     }
 }
 
@@ -244,15 +311,9 @@ fn project_error(error: Error) -> ApiFailure {
 
 fn json_error(error: JsonRejection) -> ApiFailure {
     if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        ApiFailure {
-            status: StatusCode::PAYLOAD_TOO_LARGE,
-            code: "body_too_large",
-        }
+        ApiFailure::new(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large")
     } else {
-        ApiFailure {
-            status: StatusCode::BAD_REQUEST,
-            code: "invalid_json",
-        }
+        ApiFailure::new(StatusCode::BAD_REQUEST, "invalid_json")
     }
 }
 

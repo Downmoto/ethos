@@ -102,12 +102,7 @@ impl WorkspaceCell {
             accepted.0.with_owner(operation)
         })
         .await
-        .map_err(|error| {
-            Error::new(
-                ErrorCode::CriticalFailure,
-                format!("workspace operation task: {error}"),
-            )
-        })?
+        .map_err(|error| Error::critical(format!("workspace operation task: {error}")))?
     }
 
     /// Number of accepted operations, including those waiting for this owner.
@@ -124,7 +119,7 @@ impl WorkspaceCell {
         let mut guard = self.owner.lock().map_err(|_| poisoned())?;
         let owner = guard
             .as_mut()
-            .ok_or_else(|| Error::new(ErrorCode::Unavailable, "workspace is closed"))?;
+            .ok_or_else(|| Error::unavailable("workspace is closed"))?;
         operation(owner)
     }
 
@@ -138,8 +133,7 @@ impl WorkspaceCell {
         while state.pending != 0 {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(Error::new(
-                    ErrorCode::DeadlineExpired,
+                return Err(Error::deadline_expired(
                     "workspace operations did not drain",
                 ));
             }
@@ -155,10 +149,7 @@ impl WorkspaceCell {
     pub(super) fn close(&self) -> Result<(), Error> {
         self.close_admission();
         if self.state.lock().map_err(|_| poisoned())?.pending != 0 {
-            return Err(Error::new(
-                ErrorCode::CriticalFailure,
-                "workspace still has accepted operations",
-            ));
+            return Err(Error::critical("workspace still has accepted operations"));
         }
         let mut guard = self.owner.lock().map_err(|_| poisoned())?;
         if let Some(owner) = guard.take() {
@@ -181,12 +172,9 @@ impl Drop for Accepted {
 }
 
 fn closing() -> Error {
-    Error::new(ErrorCode::Unavailable, "workspace is closing")
+    Error::unavailable("workspace is closing")
 }
 
 fn poisoned() -> Error {
-    Error::new(
-        ErrorCode::CriticalFailure,
-        "workspace work state is poisoned",
-    )
+    Error::critical("workspace work state is poisoned")
 }

@@ -5,11 +5,11 @@ use crate::workspace::{
     session::SessionId,
     turn::{self, EventPage, TurnEvent, TurnId, TurnStatus},
 };
-use ethos_core::{Error, ErrorCode};
+use ethos_core::Error;
 use rusqlite::{OptionalExtension, params};
 
 fn missing() -> Error {
-    Error::new(ErrorCode::NotFound, "turn not found in this session")
+    Error::not_found("turn not found in this session")
 }
 
 impl WorkspaceDatabase {
@@ -72,8 +72,7 @@ impl WorkspaceDatabase {
                     )
                     .map_err(db_error)?;
             if !valid {
-                return Err(Error::new(
-                    ErrorCode::InvalidRequest,
+                return Err(Error::invalid_request(
                     "event cursor does not belong to this turn",
                 ));
             }

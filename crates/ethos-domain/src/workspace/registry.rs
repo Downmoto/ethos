@@ -94,10 +94,7 @@ impl WorkspaceRegistry {
     pub fn insert(&mut self, owner: WorkspaceOwner) -> Result<(), Error> {
         let id = owner.manifest().id;
         if self.owners.contains_key(&id) {
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
-                "workspace ID already exists",
-            ));
+            return Err(Error::invalid_config("workspace ID already exists"));
         }
         self.owners.insert(id, Arc::new(WorkspaceCell::new(owner)));
         Ok(())
@@ -157,10 +154,7 @@ fn invalid_name() -> WorkspaceIssue {
 }
 
 fn io_error(error: std::io::Error) -> Error {
-    Error::new(
-        ErrorCode::CriticalFailure,
-        format!("workspace registry: {error}"),
-    )
+    Error::critical(format!("workspace registry: {error}"))
 }
 
 #[cfg(test)]

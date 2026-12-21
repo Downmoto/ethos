@@ -14,12 +14,6 @@ pub(super) struct TurnInput {
     content: String,
 }
 
-fn parse_id<T: std::str::FromStr>(value: &str) -> Result<T, ApiFailure> {
-    value
-        .parse()
-        .map_err(|_| ApiFailure::new(StatusCode::NOT_FOUND, "not_found"))
-}
-
 fn turn_key((workspace, session, turn): (String, String, String)) -> Result<TurnKey, ApiFailure> {
     Ok(TurnKey {
         workspace: parse_id(&workspace)?,
@@ -149,9 +143,7 @@ pub(super) async fn turn_context_route(
 ) -> Result<Response, ApiFailure> {
     let key = turn_key(ids)?;
     let context = state
-        .workspaces
-        .get(key.workspace)
-        .map_err(workspace_error)?
+        .workspace(key.workspace)?
         .run(move |owner| owner.turn_context(key.session, key.turn))
         .await
         .map_err(turn_error)?;
