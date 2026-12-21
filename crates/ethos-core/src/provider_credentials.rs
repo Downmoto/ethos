@@ -44,7 +44,7 @@ fn capture(
 ) -> Result<Option<Credential>, Error> {
     provider
         .validate()
-        .map_err(|error| Error::new(ErrorCode::InvalidConfig, error.message))?;
+        .map_err(|error| Error::invalid_config(error.message))?;
     let key = read(home, provider.id().as_str())?;
     if key.is_none() && requirement == CredentialRequirement::Required {
         return Err(Error::new(
@@ -59,18 +59,14 @@ fn capture(
 }
 
 fn storage_error(_: std::io::Error) -> Error {
-    Error::new(
-        ErrorCode::Unavailable,
-        "provider credential storage operation failed",
-    )
+    Error::unavailable("provider credential storage operation failed")
 }
 
 fn check_path(path: &Path, file: bool) -> Result<(), Error> {
     validate_private_path(path, file)?;
     let mode = fs::symlink_metadata(path).map_err(storage_error)?.mode() & 0o777;
     if mode != if file { 0o600 } else { 0o700 } {
-        return Err(Error::new(
-            ErrorCode::InvalidConfig,
+        return Err(Error::invalid_config(
             "provider secrets require mode 0600 for files and 0700 for directories",
         ));
     }
@@ -90,8 +86,7 @@ fn key_path(home: &Home, id: &str, create: bool) -> Result<Option<PathBuf>, Erro
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
-        return Err(Error::new(
-            ErrorCode::InvalidRequest,
+        return Err(Error::invalid_request(
             "invalid provider credential path component",
         ));
     }
@@ -133,14 +128,12 @@ fn exists(path: &Path) -> Result<bool, Error> {
 
 fn validate_bytes(bytes: &[u8]) -> Result<(), Error> {
     if bytes.is_empty() || bytes.len() > MAX_BYTES {
-        return Err(Error::new(
-            ErrorCode::InvalidRequest,
+        return Err(Error::invalid_request(
             "provider credential must contain 1 through 16384 bytes",
         ));
     }
     if !model_provider::provider::valid_bearer_token(bytes) {
-        return Err(Error::new(
-            ErrorCode::InvalidRequest,
+        return Err(Error::invalid_request(
             "provider credential must contain only printable ASCII without whitespace",
         ));
     }
@@ -189,8 +182,7 @@ pub fn set(home: &Home, id: &str, bytes: &[u8]) -> Result<(), Error> {
         exists(&path)?;
         fs::rename(&temporary, &path).map_err(storage_error)?;
         sync(parent).map_err(|_| {
-            Error::new(
-                ErrorCode::Unavailable,
+            Error::unavailable(
                 "provider credential was replaced, but durability could not be confirmed",
             )
         })
@@ -209,8 +201,7 @@ pub fn remove(home: &Home, id: &str) -> Result<(), Error> {
     if exists(&path)? {
         fs::remove_file(&path).map_err(storage_error)?;
         sync(path.parent().unwrap()).map_err(|_| {
-            Error::new(
-                ErrorCode::Unavailable,
+            Error::unavailable(
                 "provider credential was removed, but durability could not be confirmed",
             )
         })?;

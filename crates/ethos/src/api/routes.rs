@@ -6,7 +6,7 @@ use axum::{
         rejection::{JsonRejection, QueryRejection},
     },
     http::{
-        HeaderMap, HeaderValue, StatusCode,
+        HeaderMap, StatusCode,
         header::{AUTHORIZATION, ETAG, IF_MATCH, LOCATION},
     },
     middleware::{self, Next},
@@ -20,13 +20,15 @@ use ethos_core::{
 };
 use ethos_domain::workspace::{
     WorkspaceId,
-    agent::{AgentDefinition, AgentId, AgentSpec},
+    agent::{AgentDefinition, AgentSpec},
     project::ProjectId,
     revision::FileRevision,
-    session::{Session, SessionId},
+    session::Session,
 };
+use ethos_domain::workspace::{owner::WorkspaceOwner, worker::WorkspaceCell};
 use serde::Deserialize;
 use serde_json::json;
+use std::{str::FromStr, sync::Arc};
 
 mod agents;
 mod projects;
@@ -74,20 +76,85 @@ struct SessionInput {
     project_id: Option<String>,
 }
 
-struct ApiFailure {
-    status: StatusCode,
-    code: &'static str,
+fn parse_id<T: FromStr>(value: &str) -> Result<T, ApiFailure> {
+    value.parse().map_err(|_| NOT_FOUND)
 }
 
-impl ApiFailure {
-    const fn new(status: StatusCode, code: &'static str) -> Self {
-        Self { status, code }
+impl ApiState {
+    async fn write<T: Send + 'static>(
+        &self,
+        id: WorkspaceId,
+        error: fn(Error) -> ApiFailure,
+        operation: impl FnOnce(&mut WorkspaceOwner) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, ApiFailure> {
+        let admission = admit(&self.health)?;
+        self.workspace(id)?
+            .run(move |owner| {
+                // Keep admission until the blocking work finishes, even on disconnect.
+                let _admission = admission;
+                operation(owner)
+            })
+            .await
+            .map_err(error)
+    }
+
+    fn workspace(&self, id: WorkspaceId) -> Result<Arc<WorkspaceCell>, ApiFailure> {
+        self.workspaces.get(id).map_err(workspace_error)
     }
 }
 
+fn query_params<T>(query: Result<Query<T>, QueryRejection>) -> Result<T, ApiFailure> {
+    query.map(|Query(params)| params).map_err(|_| INVALID_QUERY)
+}
+
+fn optional_id<T: FromStr>(
+    value: Option<&str>,
+    error: ApiFailure,
+) -> Result<Option<T>, ApiFailure> {
+    value.map(str::parse).transpose().map_err(|_| error)
+}
+
+fn visible_project(value: &str, error: ApiFailure) -> Result<ProjectId, ApiFailure> {
+    match value.parse() {
+        Ok(id @ ProjectId::Visible(_)) => Ok(id),
+        _ => Err(error),
+    }
+}
+
+const PAGE: usize = 100;
+const INVALID_QUERY: ApiFailure = ApiFailure(StatusCode::BAD_REQUEST, "invalid_query");
+const INVALID_CURSOR: ApiFailure = ApiFailure(StatusCode::BAD_REQUEST, "invalid_cursor");
+const INVALID_REQUEST: ApiFailure = ApiFailure(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request");
+const NOT_FOUND: ApiFailure = ApiFailure(StatusCode::NOT_FOUND, "not_found");
+
+fn listing_page<T, Id: Ord + Copy>(
+    items: Vec<T>,
+    cursor: Option<Id>,
+    id: impl Fn(&T) -> Id,
+    render: impl Fn(&T) -> serde_json::Value,
+) -> Response {
+    let mut remaining = items
+        .iter()
+        .filter(|item| cursor.is_none_or(|after| id(item) > after));
+    let items = remaining.by_ref().take(PAGE).map(render).collect();
+    page_response(items, remaining.next().is_some())
+}
+
+fn page_response(items: Vec<serde_json::Value>, has_more: bool) -> Response {
+    let next_cursor = items.last().filter(|_| has_more).map(|item| &item["id"]);
+    Json(json!({"items": items, "next_cursor": next_cursor})).into_response()
+}
+
+struct ApiFailure(StatusCode, &'static str);
+
 impl IntoResponse for ApiFailure {
     fn into_response(self) -> Response {
-        api_error(self.status, self.code)
+        let Self(status, code) = self;
+        (
+            status,
+            Json(json!({"error": {"code": code, "message": code}})),
+        )
+            .into_response()
     }
 }
 
@@ -96,7 +163,27 @@ pub(super) fn router(
     workspaces: WorkspaceHandle,
     credential: ActiveCredential,
 ) -> Router {
-    let state = ApiState { health, workspaces };
+    let session = Router::new()
+        .route("/events", get(session_events_route))
+        .route("/turns", post(turn_submit_route))
+        .route("/turns/{turn_id}", get(turn_status_route))
+        .route("/turns/{turn_id}/cancel", post(turn_cancel_route))
+        .route("/turns/{turn_id}/events", get(turn_events_route))
+        .route("/turns/{turn_id}/context", get(turn_context_route));
+    let workspace = Router::new()
+        .route("/projects", get(projects_route).post(create_project_route))
+        .route(
+            "/projects/{project_id}",
+            get(project_route).patch(rename_project_route),
+        )
+        .route("/agents", get(agents_route).post(create_agent_route))
+        .route(
+            "/agents/{agent_id}",
+            get(agent_route).put(replace_agent_route),
+        )
+        .route("/sessions", get(sessions_route).post(create_session_route))
+        .route("/sessions/{session_id}", get(session_route))
+        .nest("/sessions/{session_id}", session);
     Router::new()
         .route("/v1/health", get(health_route))
         .route("/v1/usage", get(usage_route))
@@ -109,61 +196,14 @@ pub(super) fn router(
             "/v1/workspaces/{workspace_id}",
             get(workspace_route).patch(rename_workspace_route),
         )
-        .route(
-            "/v1/workspaces/{workspace_id}/projects",
-            get(projects_route).post(create_project_route),
-        )
-        .route(
-            "/v1/workspaces/{workspace_id}/projects/{project_id}",
-            get(project_route).patch(rename_project_route),
-        )
-        .route(
-            "/v1/workspaces/{workspace_id}/agents",
-            get(agents_route).post(create_agent_route),
-        )
-        .route(
-            "/v1/workspaces/{workspace_id}/agents/{agent_id}",
-            get(agent_route).put(replace_agent_route),
-        )
-        .route(
-            "/v1/workspaces/{workspace_id}/sessions",
-            get(sessions_route).post(create_session_route),
-        )
-        .route(
-            "/v1/workspaces/{workspace_id}/sessions/{session_id}",
-            get(session_route),
-        )
-        .route(
-            "/v1/workspaces/{workspace_id}/sessions/{session_id}/events",
-            get(session_events_route),
-        )
-        .route(
-            "/v1/workspaces/{workspace_id}/sessions/{session_id}/turns",
-            post(turn_submit_route),
-        )
-        .route(
-            "/v1/workspaces/{workspace_id}/sessions/{session_id}/turns/{turn_id}",
-            get(turn_status_route),
-        )
-        .route(
-            "/v1/workspaces/{workspace_id}/sessions/{session_id}/turns/{turn_id}/cancel",
-            post(turn_cancel_route),
-        )
-        .route(
-            "/v1/workspaces/{workspace_id}/sessions/{session_id}/turns/{turn_id}/events",
-            get(turn_events_route),
-        )
-        .route(
-            "/v1/workspaces/{workspace_id}/sessions/{session_id}/turns/{turn_id}/context",
-            get(turn_context_route),
-        )
-        .fallback(|| async { api_error(StatusCode::NOT_FOUND, "not_found") })
+        .nest("/v1/workspaces/{workspace_id}", workspace)
+        .fallback(|| async { NOT_FOUND })
         .method_not_allowed_fallback(|| async {
-            api_error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
+            ApiFailure(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
         })
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(credential, authenticate))
-        .with_state(state)
+        .with_state(ApiState { health, workspaces })
 }
 
 async fn health_route(State(state): State<ApiState>) -> Json<serde_json::Value> {
@@ -171,45 +211,31 @@ async fn health_route(State(state): State<ApiState>) -> Json<serde_json::Value> 
 }
 
 fn revision_response(body: serde_json::Value, revision: impl std::fmt::Display) -> Response {
-    let mut response = Json(body).into_response();
-    response.headers_mut().insert(
-        ETAG,
-        HeaderValue::from_str(&format!("\"{revision}\"")).unwrap(),
-    );
-    response
+    ([(ETAG, format!("\"{revision}\""))], Json(body)).into_response()
 }
 
-fn created_response(mut response: Response, location: String) -> Response {
-    *response.status_mut() = StatusCode::CREATED;
-    response
-        .headers_mut()
-        .insert(LOCATION, HeaderValue::from_str(&location).unwrap());
-    response
+fn created_response(response: Response, location: String) -> Response {
+    (StatusCode::CREATED, [(LOCATION, location)], response).into_response()
 }
 
 fn required_revision(headers: &HeaderMap) -> Result<FileRevision, ApiFailure> {
     let mut values = headers.get_all(IF_MATCH).iter();
     let Some(value) = values.next() else {
-        return Err(ApiFailure {
-            status: StatusCode::PRECONDITION_REQUIRED,
-            code: "precondition_required",
-        });
+        return Err(ApiFailure(
+            StatusCode::PRECONDITION_REQUIRED,
+            "precondition_required",
+        ));
     };
+    let invalid = ApiFailure(StatusCode::BAD_REQUEST, "invalid_precondition");
     if values.next().is_some() {
-        return Err(ApiFailure {
-            status: StatusCode::BAD_REQUEST,
-            code: "invalid_precondition",
-        });
+        return Err(invalid);
     }
     value
         .to_str()
         .ok()
         .and_then(|text| text.strip_prefix('"')?.strip_suffix('"'))
         .and_then(|text| text.parse().ok())
-        .ok_or(ApiFailure {
-            status: StatusCode::BAD_REQUEST,
-            code: "invalid_precondition",
-        })
+        .ok_or(invalid)
 }
 
 fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiFailure> {
@@ -217,17 +243,14 @@ fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiFailure> {
 }
 
 fn admit(health: &Health) -> Result<Admission, ApiFailure> {
-    match health.admit() {
-        Ok(admission) => Ok(admission),
-        Err(_) if health.status().state == HealthState::Maintenance => Err(ApiFailure {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            code: "maintenance",
-        }),
-        Err(_) => Err(ApiFailure {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            code: "unavailable",
-        }),
-    }
+    health.admit().map_err(|_| {
+        let code = if health.status().state == HealthState::Maintenance {
+            "maintenance"
+        } else {
+            "unavailable"
+        };
+        ApiFailure(StatusCode::SERVICE_UNAVAILABLE, code)
+    })
 }
 
 fn agent_error(error: Error) -> ApiFailure {
@@ -244,15 +267,9 @@ fn project_error(error: Error) -> ApiFailure {
 
 fn json_error(error: JsonRejection) -> ApiFailure {
     if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        ApiFailure {
-            status: StatusCode::PAYLOAD_TOO_LARGE,
-            code: "body_too_large",
-        }
+        ApiFailure(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large")
     } else {
-        ApiFailure {
-            status: StatusCode::BAD_REQUEST,
-            code: "invalid_json",
-        }
+        ApiFailure(StatusCode::BAD_REQUEST, "invalid_json")
     }
 }
 
@@ -262,8 +279,8 @@ fn workspace_error(error: Error) -> ApiFailure {
 
 fn domain_error(error: Error, damaged_code: &'static str) -> ApiFailure {
     let (status, code) = match error.code {
-        ErrorCode::NotFound => (StatusCode::NOT_FOUND, "not_found"),
-        ErrorCode::InvalidRequest => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_request"),
+        ErrorCode::NotFound => return NOT_FOUND,
+        ErrorCode::InvalidRequest => return INVALID_REQUEST,
         ErrorCode::ContextOverflow => (StatusCode::UNPROCESSABLE_ENTITY, "context_overflow"),
         ErrorCode::SessionBusy | ErrorCode::IdempotencyConflict => {
             (StatusCode::CONFLICT, error.code.as_str())
@@ -275,7 +292,7 @@ fn domain_error(error: Error, damaged_code: &'static str) -> ApiFailure {
         ErrorCode::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     };
-    ApiFailure::new(status, code)
+    ApiFailure(status, code)
 }
 
 async fn authenticate(
@@ -291,14 +308,6 @@ async fn authenticate(
     if headers.next().is_none() && token.is_some_and(|token| credential.accepts(token)) {
         next.run(request).await
     } else {
-        api_error(StatusCode::UNAUTHORIZED, "unauthorized")
+        ApiFailure(StatusCode::UNAUTHORIZED, "unauthorized").into_response()
     }
-}
-
-fn api_error(status: StatusCode, code: &'static str) -> Response {
-    (
-        status,
-        Json(json!({"error": {"code": code, "message": code}})),
-    )
-        .into_response()
 }

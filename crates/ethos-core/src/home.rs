@@ -25,6 +25,7 @@ impl Source {
 }
 
 /// Resolved home path and its selection source.
+#[derive(Clone)]
 pub struct Home {
     /// Canonical absolute home path, or a new path under a canonical parent.
     pub path: PathBuf,
@@ -74,8 +75,8 @@ impl Home {
             (PathBuf::from("~/.ethos"), Source::Default)
         };
         let chosen = if chosen == Path::new("~") || chosen.starts_with("~/") {
-            let user_home = std::env::var_os("HOME")
-                .ok_or_else(|| Error::new(ErrorCode::InvalidRequest, "HOME is unset"))?;
+            let user_home =
+                std::env::var_os("HOME").ok_or_else(|| Error::invalid_request("HOME is unset"))?;
             PathBuf::from(user_home).join(chosen.strip_prefix("~").unwrap())
         } else {
             chosen
@@ -90,17 +91,12 @@ impl Home {
         } else {
             let parent = absolute
                 .parent()
-                .ok_or_else(|| Error::new(ErrorCode::InvalidRequest, "home has no parent"))?;
+                .ok_or_else(|| Error::invalid_request("home has no parent"))?;
             let name = absolute
                 .file_name()
-                .ok_or_else(|| Error::new(ErrorCode::InvalidRequest, "home has no name"))?;
+                .ok_or_else(|| Error::invalid_request("home has no name"))?;
             fs::canonicalize(parent)
-                .map_err(|e| {
-                    Error::new(
-                        ErrorCode::InvalidRequest,
-                        format!("{}: {e}", parent.display()),
-                    )
-                })?
+                .map_err(|e| Error::invalid_request(format!("{}: {e}", parent.display())))?
                 .join(name)
         };
         Ok(Self { path, source })
@@ -130,13 +126,10 @@ impl Home {
             } else {
                 &config_path
             };
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
-                format!(
-                    "partial instance: {} is missing; repair it manually",
-                    missing.display()
-                ),
-            ));
+            return Err(Error::invalid_config(format!(
+                "partial instance: {} is missing; repair it manually",
+                missing.display()
+            )));
         }
         if has_config {
             validate_private_path(&config_path, true)?;
@@ -147,13 +140,10 @@ impl Home {
         if run_path.symlink_metadata().is_ok() {
             validate_private_path(&run_path, false)?;
         } else if has_config {
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
-                format!(
-                    "partial instance: {} is missing; repair it manually",
-                    run_path.display()
-                ),
-            ));
+            return Err(Error::invalid_config(format!(
+                "partial instance: {} is missing; repair it manually",
+                run_path.display()
+            )));
         } else {
             fs::DirBuilder::new()
                 .mode(0o700)
@@ -164,13 +154,10 @@ impl Home {
         if workspaces_path.symlink_metadata().is_ok() {
             validate_private_path(&workspaces_path, false)?;
         } else if has_config {
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
-                format!(
-                    "partial instance: {} is missing; initialise a fresh home",
-                    workspaces_path.display()
-                ),
-            ));
+            return Err(Error::invalid_config(format!(
+                "partial instance: {} is missing; initialise a fresh home",
+                workspaces_path.display()
+            )));
         } else {
             fs::DirBuilder::new()
                 .mode(0o700)
@@ -230,13 +217,10 @@ impl Home {
         let workspaces_path = self.workspaces_path();
         if let Err(error) = workspaces_path.symlink_metadata() {
             if error.kind() == std::io::ErrorKind::NotFound {
-                return Err(Error::new(
-                    ErrorCode::InvalidConfig,
-                    format!(
-                        "{} is missing; initialise a fresh 0.2.0 home",
-                        workspaces_path.display()
-                    ),
-                ));
+                return Err(Error::invalid_config(format!(
+                    "{} is missing; initialise a fresh 0.2.0 home",
+                    workspaces_path.display()
+                )));
             }
             return Err(io_error(error));
         }
@@ -248,20 +232,17 @@ impl Home {
 pub fn validate_private_path(path: &Path, expect_file: bool) -> Result<(), Error> {
     // Inspect the path itself so a symlink cannot pass by pointing at a private file.
     let meta = fs::symlink_metadata(path)
-        .map_err(|e| Error::new(ErrorCode::InvalidConfig, format!("{}: {e}", path.display())))?;
+        .map_err(|e| Error::invalid_config(format!("{}: {e}", path.display())))?;
     if meta.file_type().is_symlink()
         || (expect_file && !meta.is_file())
         || (!expect_file && !meta.is_dir())
         || meta.uid() != unsafe { libc::geteuid() }
         || meta.mode() & 0o077 != 0
     {
-        return Err(Error::new(
-            ErrorCode::InvalidConfig,
-            format!(
-                "{} has unsafe type, owner, or permissions; repair it manually",
-                path.display()
-            ),
-        ));
+        return Err(Error::invalid_config(format!(
+            "{} has unsafe type, owner, or permissions; repair it manually",
+            path.display()
+        )));
     }
     Ok(())
 }
@@ -294,7 +275,7 @@ fn write_config(path: &Path) -> Result<(), Error> {
 }
 
 fn io_error(e: std::io::Error) -> Error {
-    Error::new(ErrorCode::InvalidConfig, e.to_string())
+    Error::invalid_config(e.to_string())
 }
 
 #[cfg(test)]

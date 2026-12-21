@@ -2,7 +2,7 @@
 
 use super::{Assembly, Generation, Middleware, PreparingTurn, StageError};
 use context::Instruction;
-use ethos_core::{Error, ErrorCode};
+use ethos_core::Error;
 use ethos_domain::workspace::request::{Purpose, RequestSnapshot};
 use model_provider::{
     generation::{Message, ModelRequest},
@@ -85,7 +85,7 @@ impl PreparingTurn {
             agent
                 .provider
                 .prepare_generation(request)
-                .map_err(|e| Error::new(ErrorCode::InvalidRequest, e.message))
+                .map_err(|e| Error::invalid_request(e.message))
         };
         let assembly = encode(&plan.request)?;
         let roles = plan
@@ -96,8 +96,7 @@ impl PreparingTurn {
             .collect::<Result<Vec<_>, _>>()?;
         let original = text_estimate(&plan)?;
         if original != plan.input_tokens {
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
+            return Err(Error::invalid_config(
                 "context estimate differs from assembled messages",
             ));
         }
@@ -106,15 +105,13 @@ impl PreparingTurn {
         if matches!(purpose, Purpose::Summary)
             && !matches!(plan.request.messages.last(), Some(Message::User(text)) if text == super::summary::SUMMARY_TASK)
         {
-            return Err(Error::new(
-                ErrorCode::InvalidRequest,
+            return Err(Error::invalid_request(
                 "middleware changed the summary task",
             ));
         }
         for (message, role) in plan.request.messages.iter().zip(roles) {
             if Role::of(message)? != role {
-                return Err(Error::new(
-                    ErrorCode::InvalidRequest,
+                return Err(Error::invalid_request(
                     "middleware changed a role or instruction",
                 ));
             }
@@ -127,7 +124,7 @@ impl PreparingTurn {
         let turn = self.id();
         let metadata = agent.metadata.clone();
         let mut budget = serde_json::to_value(&plan.budget)
-            .map_err(|_| Error::new(ErrorCode::InvalidConfig, "cannot encode request budget"))?;
+            .map_err(|_| Error::invalid_config("cannot encode request budget"))?;
         budget["effective_output_tokens"] = serde_json::json!(plan.request.max_output_tokens);
         let (request_id, generation) = self
             .turn
@@ -174,8 +171,7 @@ impl Role {
                 content: Some(_),
                 tool_calls,
             } if tool_calls.is_empty() => Ok(Self::Assistant),
-            _ => Err(Error::new(
-                ErrorCode::InvalidRequest,
+            _ => Err(Error::invalid_request(
                 "tool messages are unsupported for this agent",
             )),
         }

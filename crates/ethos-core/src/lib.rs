@@ -74,6 +74,30 @@ pub struct Error {
 }
 
 impl Error {
+    pub fn invalid_request(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidRequest, message)
+    }
+
+    pub fn invalid_config(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidConfig, message)
+    }
+
+    pub fn critical(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::CriticalFailure, message)
+    }
+
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Unavailable, message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::NotFound, message)
+    }
+
+    pub fn deadline_expired(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::DeadlineExpired, message)
+    }
+
     /// Constructs an error without altering its machine-readable code.
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {

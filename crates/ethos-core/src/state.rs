@@ -25,7 +25,7 @@ pub fn initialise(path: &Path) -> Result<(), Error> {
         .create_new(true)
         .mode(0o600)
         .open(path)
-        .map_err(|e| Error::new(ErrorCode::InvalidConfig, format!("{}: {e}", path.display())))?;
+        .map_err(|e| Error::invalid_config(format!("{}: {e}", path.display())))?;
     drop(file);
     let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(db_error)?;
@@ -53,7 +53,7 @@ pub fn initialise(path: &Path) -> Result<(), Error> {
     db.close().map_err(|(_, e)| db_error(e))?;
     fs::File::open(path.parent().unwrap())
         .and_then(|f| f.sync_all())
-        .map_err(|e| Error::new(ErrorCode::InvalidConfig, e.to_string()))
+        .map_err(|e| Error::invalid_config(e.to_string()))
 }
 
 /// Checks schema, integrity, and singleton cardinality before returning state.
@@ -68,21 +68,19 @@ pub fn inspect(path: &Path) -> Result<InstanceState, Error> {
         .pragma_query_value(None, "integrity_check", |row| row.get(0))
         .map_err(db_error)?;
     if integrity != "ok" {
-        return Err(Error::new(
-            ErrorCode::InvalidConfig,
-            format!("state.sqlite integrity check: {integrity}"),
-        ));
+        return Err(Error::invalid_config(format!(
+            "state.sqlite integrity check: {integrity}"
+        )));
     }
     let row = db.query_row("SELECT instance_id, clean_shutdown, run_generation FROM instance_state WHERE singleton = 1", [], |r| {
         Ok(InstanceState { instance_id: r.get(0)?, clean_shutdown: r.get::<_, i64>(1)? == 1, run_generation: r.get(2)? })
     }).optional().map_err(db_error)?
-        .ok_or_else(|| Error::new(ErrorCode::InvalidConfig, "state.sqlite is missing its instance row"))?;
+        .ok_or_else(|| Error::invalid_config("state.sqlite is missing its instance row"))?;
     let count: i64 = db
         .query_row("SELECT COUNT(*) FROM instance_state", [], |r| r.get(0))
         .map_err(db_error)?;
     if count != 1 {
-        return Err(Error::new(
-            ErrorCode::InvalidConfig,
+        return Err(Error::invalid_config(
             "state.sqlite has extra instance rows",
         ));
     }
@@ -90,8 +88,7 @@ pub fn inspect(path: &Path) -> Result<InstanceState, Error> {
         .query_row("SELECT COUNT(*) FROM api_credential", [], |r| r.get(0))
         .map_err(db_error)?;
     if count > 1 {
-        return Err(Error::new(
-            ErrorCode::InvalidConfig,
+        return Err(Error::invalid_config(
             "state.sqlite has extra API credential rows",
         ));
     }
@@ -103,8 +100,7 @@ pub fn inspect(path: &Path) -> Result<InstanceState, Error> {
         )
         .map_err(db_error)?;
     if invalid != 0 {
-        return Err(Error::new(
-            ErrorCode::InvalidConfig,
+        return Err(Error::invalid_config(
             "state.sqlite has an invalid API credential",
         ));
     }
@@ -126,12 +122,9 @@ pub fn api_credential_hash(path: &Path) -> Result<Option<[u8; 32]>, Error> {
         .map_err(db_error)?;
     stored
         .map(|bytes| {
-            bytes.try_into().map_err(|_| {
-                Error::new(
-                    ErrorCode::InvalidConfig,
-                    "state.sqlite has an invalid API credential",
-                )
-            })
+            bytes
+                .try_into()
+                .map_err(|_| Error::invalid_config("state.sqlite has an invalid API credential"))
         })
         .transpose()
 }
@@ -175,13 +168,10 @@ fn write_api_credential(
     .map_err(db_error)?;
     if changed != 1 {
         return Err(match change {
-            CredentialChange::Create => {
-                Error::new(ErrorCode::InvalidRequest, "API credential already exists")
+            CredentialChange::Create => Error::invalid_request("API credential already exists"),
+            CredentialChange::Rotate => {
+                Error::invalid_request("API credential has not been created")
             }
-            CredentialChange::Rotate => Error::new(
-                ErrorCode::InvalidRequest,
-                "API credential has not been created",
-            ),
         });
     }
     tx.commit().map_err(db_error)
@@ -198,10 +188,9 @@ fn unsupported_schema(version: i64) -> Error {
     } else {
         "use a compatible Ethos version"
     };
-    Error::new(
-        ErrorCode::InvalidConfig,
-        format!("state.sqlite schema {version} is unsupported; {action}"),
-    )
+    Error::invalid_config(format!(
+        "state.sqlite schema {version} is unsupported; {action}"
+    ))
 }
 
 /// Commits the dirty marker and next generation, returning the prior row.
@@ -219,8 +208,7 @@ pub fn begin_run(path: &Path) -> Result<InstanceState, Error> {
         [],
     ).map_err(db_error)?;
     if changed != 1 {
-        return Err(Error::new(
-            ErrorCode::InvalidConfig,
+        return Err(Error::invalid_config(
             "state.sqlite instance row changed during startup",
         ));
     }
@@ -247,8 +235,7 @@ pub fn finish_run(path: &Path, deadline: Instant) -> Result<(), Error> {
         )
         .map_err(|error| shutdown_error_at(deadline, error))?;
     if changed != 1 {
-        return Err(Error::new(
-            ErrorCode::CriticalFailure,
+        return Err(Error::critical(
             "state.sqlite instance row missing during shutdown",
         ));
     }
@@ -285,11 +272,11 @@ fn shutdown_error_at(deadline: Instant, error: rusqlite::Error) -> Error {
 }
 
 fn db_error(e: rusqlite::Error) -> Error {
-    Error::new(ErrorCode::InvalidConfig, format!("state.sqlite: {e}"))
+    Error::invalid_config(format!("state.sqlite: {e}"))
 }
 
 fn shutdown_error(e: rusqlite::Error) -> Error {
-    Error::new(ErrorCode::CriticalFailure, format!("state.sqlite: {e}"))
+    Error::critical(format!("state.sqlite: {e}"))
 }
 
 #[cfg(test)]

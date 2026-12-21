@@ -1,6 +1,6 @@
 //! Write-ahead model requests and accounting from immutable price snapshots.
 
-use super::{WorkspaceDatabase, db_error, encode_json};
+use super::{WorkspaceOwner, db_error, encode_json};
 use crate::workspace::{
     request::{MAX_SUMMARY_CALLS, Purpose, RequestCompletion, RequestSnapshot},
     session::SessionId,
@@ -8,21 +8,19 @@ use crate::workspace::{
 };
 use ethos_core::{Error, ErrorCode};
 use model_provider::{metadata::download::SOURCE, provider::PricingQualifiers};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::Value;
 use uuid::Uuid;
 
 mod pricing;
 
 fn invalid() -> Error {
-    Error::new(
-        ErrorCode::InvalidRequest,
-        "model request does not match the active turn or request state",
-    )
+    Error::invalid_request("model request does not match the active turn or request state")
 }
 
-impl WorkspaceDatabase {
-    pub(in crate::workspace) fn prepare_request(
+impl WorkspaceOwner {
+    /// Persist one attempt and its exact snapshot before sending the prepared body.
+    pub fn prepare_request(
         &mut self,
         session: SessionId,
         turn: TurnId,
@@ -35,10 +33,7 @@ impl WorkspaceDatabase {
         }
         let session = session.to_string();
         let turn = turn.to_string();
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
+        let tx = self.database.write_transaction()?;
         let model = snapshot.generation.model();
         let project: String = tx.query_row(
             "SELECT s.project_id FROM sessions s JOIN turns t ON t.id = s.active_turn_id
@@ -102,7 +97,8 @@ impl WorkspaceDatabase {
         Ok(id)
     }
 
-    pub(in crate::workspace) fn fail_attempt(
+    /// Close a failed attempt before a retry proven safe by the transport.
+    pub fn fail_attempt(
         &mut self,
         session: SessionId,
         turn: TurnId,
@@ -112,7 +108,7 @@ impl WorkspaceDatabase {
         if code.trim().is_empty() {
             return Err(invalid());
         }
-        let changed = self.connection.execute(
+        let changed = self.database.connection.execute(
             "UPDATE model_requests SET state = 'failed', failure_code = ?4, ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE session_id = ?1 AND turn_id = ?2 AND id = ?3 AND state = 'prepared'
              AND EXISTS (SELECT 1 FROM turns WHERE id = ?2 AND state = 'preparing')",

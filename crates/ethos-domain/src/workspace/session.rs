@@ -1,7 +1,7 @@
 //! Persistent session identity and metadata within one workspace.
 
 use super::{WorkspaceId, agent::AgentId, project::ProjectId};
-use ethos_core::{Error, ErrorCode};
+use ethos_core::Error;
 use std::str::FromStr;
 use uuid::Uuid;
 
@@ -20,12 +20,9 @@ impl FromStr for SessionId {
     type Err = Error;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let id = Uuid::parse_str(text)
-            .map_err(|_| Error::new(ErrorCode::InvalidRequest, "invalid session ID"))?;
-        if id.to_string() != text {
-            return Err(Error::new(ErrorCode::InvalidRequest, "invalid session ID"));
-        }
-        Ok(Self(id))
+        super::canonical_uuid(text)
+            .map(Self)
+            .ok_or_else(|| Error::invalid_request("invalid session ID"))
     }
 }
 

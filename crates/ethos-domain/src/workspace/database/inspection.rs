@@ -1,6 +1,6 @@
 //! Read-only projections of the session log and saved context decisions.
 
-use super::{WorkspaceDatabase, db_error};
+use super::{WorkspaceOwner, db_error};
 use crate::workspace::{
     session::{SessionEvent, SessionEventPage, SessionId},
     turn::{RequestContext, SummaryLineage, TurnContext, TurnId},
@@ -8,14 +8,17 @@ use crate::workspace::{
 use ethos_core::{Error, ErrorCode};
 use rusqlite::{OptionalExtension, params};
 
-impl WorkspaceDatabase {
-    pub(in crate::workspace) fn session_events(
+impl WorkspaceOwner {
+    /// Return raw session events in ascending durable sequence order.
+    pub fn session_events(
         &self,
         session: SessionId,
         after: Option<u64>,
     ) -> Result<SessionEventPage, Error> {
+        self.session(session)?;
         const PAGE: usize = 100;
         let mut stmt = self
+            .database
             .connection
             .prepare(
                 "SELECT sequence, turn_id, kind, payload_json, created_at FROM session_events
@@ -43,13 +46,11 @@ impl WorkspaceDatabase {
         Ok(SessionEventPage { items, next_cursor })
     }
 
-    pub(in crate::workspace) fn turn_context(
-        &self,
-        session: SessionId,
-        turn: TurnId,
-    ) -> Result<TurnContext, Error> {
+    /// Preserve inspection when the original agent definition has since disappeared.
+    pub fn turn_context(&self, session: SessionId, turn: TurnId) -> Result<TurnContext, Error> {
         let scope = params![session.to_string(), turn.to_string()];
-        let (agent_id, snapshot_revision) = self
+        let (agent_id, snapshot_revision): (String, String) = self
+            .database
             .connection
             .query_row(
                 "SELECT agent_id, agent_revision FROM turns WHERE session_id = ?1 AND id = ?2",
@@ -59,7 +60,7 @@ impl WorkspaceDatabase {
             .optional()
             .map_err(db_error)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "turn not found in this session"))?;
-        let mut stmt = self.connection.prepare(
+        let mut stmt = self.database.connection.prepare(
             "SELECT r.id, r.purpose, r.state, r.provider_id, r.model_name, c.sources_json, c.budget_json,
                     r.input_tokens_estimate, r.output_tokens_estimate, r.input_tokens, r.output_tokens,
                     r.cached_input_tokens, r.reasoning_output_tokens
@@ -88,6 +89,7 @@ impl WorkspaceDatabase {
             .collect::<Result<_, _>>()
             .map_err(db_error)?;
         let mut stmt = self
+            .database
             .connection
             .prepare(include_str!("lineage.sql"))
             .map_err(db_error)?;
@@ -110,10 +112,17 @@ impl WorkspaceDatabase {
             .map_err(db_error)?
             .collect::<Result<_, _>>()
             .map_err(db_error)?;
+        let current_revision = match self.agent(agent_id.parse()?) {
+            Ok(agent) => Some(agent.revision.to_string()),
+            Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::InvalidConfig) => {
+                None
+            }
+            Err(error) => return Err(error),
+        };
         Ok(TurnContext {
             agent_id,
             snapshot_revision,
-            current_revision: None,
+            current_revision,
             requests,
             summaries,
         })

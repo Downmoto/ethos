@@ -102,19 +102,18 @@ impl Control {
 
     async fn change_credential(
         &self,
-        path: PathBuf,
+        home: Home,
         operation: Operation,
     ) -> Result<serde_json::Value, Error> {
         let credential = self.credential.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let work = tokio::task::spawn_blocking(move || {
-            let home = Home {
-                path,
-                source: ethos_core::home::Source::Argument,
-            };
             let result = match operation {
                 Operation::ApiTokenCreate | Operation::ApiTokenRotate => {
-                    issue_token(&home.state_path(), &credential, operation)
+                    issue_token(&home.state_path(), operation).map(|token| {
+                        credential.replace(*token.hash());
+                        serde_json::json!({"token": token.reveal()})
+                    })
                 }
                 _ => change_provider_credential(&home, &operation)
                     .map(|()| serde_json::json!({"updated":true})),
@@ -124,7 +123,7 @@ impl Control {
         *self.credential_work.lock().unwrap() = Some(work);
         receiver
             .await
-            .map_err(|_| Error::new(ErrorCode::CriticalFailure, "credential worker failed"))?
+            .map_err(|_| Error::critical("credential worker failed"))?
     }
 
     /// Called after the serving future is dropped, before releasing instance ownership.
@@ -149,10 +148,10 @@ impl Control {
         let home =
             fs::metadata(self.path.parent().unwrap().parent().unwrap()).map_err(control_io)?;
         if !metadata.file_type().is_socket() || metadata.uid() != home.uid() {
-            return Err(Error::new(
-                ErrorCode::InvalidConfig,
-                format!("{} {reason}", self.path.display()),
-            ));
+            return Err(Error::invalid_config(format!(
+                "{} {reason}",
+                self.path.display()
+            )));
         }
         fs::remove_file(&self.path).map_err(control_io)
     }
@@ -175,16 +174,12 @@ impl Control {
             .unwrap()
             .as_ref()
             .cloned()
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::CriticalFailure,
-                    "control listener is not started",
-                )
-            })?;
+            .ok_or_else(|| Error::critical("control listener is not started"))?;
         loop {
-            let (stream, _) = listener.accept().await.map_err(|e| {
-                Error::new(ErrorCode::CriticalFailure, format!("control accept: {e}"))
-            })?;
+            let (stream, _) = listener
+                .accept()
+                .await
+                .map_err(|e| Error::critical(format!("control accept: {e}")))?;
             match handle(stream, health, services, active, home, self).await {
                 Ok(Some(stream)) => return Ok(stream),
                 Ok(None) => {}
@@ -219,18 +214,11 @@ impl Service for Control {
         Ok(())
     }
 
-    fn recover(&mut self) -> Result<(), Error> {
-        Ok(())
-    }
-
     fn health(&self) -> Result<(), Error> {
         if self.listener.lock().unwrap().is_some() {
             Ok(())
         } else {
-            Err(Error::new(
-                ErrorCode::Unavailable,
-                "control listener is absent",
-            ))
+            Err(Error::unavailable("control listener is absent"))
         }
     }
 
@@ -259,7 +247,7 @@ async fn handle(
         (&mut stream).take(MAX_REQUEST + 1).read_to_end(&mut bytes),
     )
     .await
-    .map_err(|_| Error::new(ErrorCode::InvalidRequest, "control request timed out"))?
+    .map_err(|_| Error::invalid_request("control request timed out"))?
     .map_err(control_io)?;
     let response = if read as u64 > MAX_REQUEST {
         failure(ErrorCode::InvalidRequest, "control request exceeds 64 KiB")
@@ -269,10 +257,9 @@ async fn handle(
                 let result: Result<serde_json::Value, Error> = match op {
                     Operation::Status => Ok(control.status(health)),
                     Operation::ConfigShow => Ok(config_data(active)),
-                    _ if health.status().state == State::Starting => Err(Error::new(
-                        ErrorCode::Unavailable,
-                        "instance startup is still in progress",
-                    )),
+                    _ if health.status().state == State::Starting => {
+                        Err(Error::unavailable("instance startup is still in progress"))
+                    }
                     Operation::Reload => reload(active, home, health, control).await,
                     Operation::ModelInspect { model } => {
                         crate::model_inspection::running(
@@ -287,9 +274,7 @@ async fn handle(
                     | Operation::ApiTokenRotate
                     | Operation::ProviderCredentialSet { .. }
                     | Operation::ProviderCredentialRemove { .. }) => {
-                        control
-                            .change_credential(home.path.clone(), operation)
-                            .await
+                        control.change_credential(home.clone(), operation).await
                     }
                     Operation::MaintenanceEnter => health
                         .enter_maintenance()
@@ -304,11 +289,7 @@ async fn handle(
             _ => failure(ErrorCode::InvalidRequest, "expected protocol v1 request"),
         }
     };
-    let mut output = serde_json::to_vec(&response)
-        .map_err(|e| Error::new(ErrorCode::CriticalFailure, e.to_string()))?;
-    output.push(b'\n');
-    stream.write_all(&output).await.map_err(control_io)?;
-    stream.shutdown().await.map_err(control_io)?;
+    write_response(stream, response).await?;
     Ok(None)
 }
 
@@ -320,31 +301,26 @@ pub fn change_provider_credential(home: &Home, operation: &Operation) -> Result<
         Operation::ProviderCredentialSet { id, credential } => (id, Some(credential)),
         Operation::ProviderCredentialRemove { id } => (id, None),
         _ => {
-            return Err(Error::new(
-                ErrorCode::InvalidRequest,
+            return Err(Error::invalid_request(
                 "expected a provider credential operation",
             ));
         }
     };
     let provider = id
         .parse::<ethos_core::config::ProviderId>()
-        .map_err(|error| Error::new(ErrorCode::NotFound, error.message))?;
+        .map_err(|error| Error::not_found(error.message))?;
     match credential {
         Some(encoded) => {
-            let bytes = BASE64_STANDARD.decode(encoded).map_err(|_| {
-                Error::new(ErrorCode::InvalidRequest, "invalid credential encoding")
-            })?;
+            let bytes = BASE64_STANDARD
+                .decode(encoded)
+                .map_err(|_| Error::invalid_request("invalid credential encoding"))?;
             provider_credentials::set(home, provider.as_str(), &bytes)
         }
         None => provider_credentials::remove(home, provider.as_str()),
     }
 }
 
-fn issue_token(
-    path: &std::path::Path,
-    credential: &ActiveCredential,
-    operation: Operation,
-) -> Result<serde_json::Value, Error> {
+pub fn issue_token(path: &std::path::Path, operation: Operation) -> Result<ApiToken, Error> {
     // Shutdown tracks this worker through both commit and snapshot publication.
     let token = ApiToken::generate()?;
     match operation {
@@ -352,13 +328,12 @@ fn issue_token(
         Operation::ApiTokenRotate => state::rotate_api_credential(path, token.hash())?,
         _ => unreachable!(),
     }
-    credential.replace(*token.hash());
-    Ok(serde_json::json!({"token": token.reveal()}))
+    Ok(token)
 }
 
 /// Replies to a host stop only after the daemon has released ownership.
 pub async fn finish_stop(
-    mut stream: UnixStream,
+    stream: UnixStream,
     result: &Result<(), Error>,
     health: &Health,
 ) -> Result<(), Error> {
@@ -366,8 +341,12 @@ pub async fn finish_stop(
         Ok(()) => Response::new(Ok(serde_json::json!(health.status()))),
         Err(error) => failure(error.code, &error.message),
     };
-    let mut output = serde_json::to_vec(&response)
-        .map_err(|error| Error::new(ErrorCode::CriticalFailure, error.to_string()))?;
+    write_response(stream, response).await
+}
+
+async fn write_response(mut stream: UnixStream, response: Response) -> Result<(), Error> {
+    let mut output =
+        serde_json::to_vec(&response).map_err(|error| Error::critical(error.to_string()))?;
     output.push(b'\n');
     stream.write_all(&output).await.map_err(control_io)?;
     stream.shutdown().await.map_err(control_io)
@@ -401,15 +380,12 @@ async fn reload(
     let refreshed = control.metadata.refresh().await;
     if let Err(error) = refreshed {
         let diagnostics = control.metadata.diagnostics();
-        return Err(Error::new(
-            ErrorCode::Unavailable,
-            format!(
-                "configuration applied (generation {}); metadata refresh incomplete; active catalogue revision: {}; {}",
-                health.status().config_generation,
-                diagnostics["revision"].as_str().unwrap_or("none"),
-                error.message,
-            ),
-        ));
+        return Err(Error::unavailable(format!(
+            "configuration applied (generation {}); metadata refresh incomplete; active catalogue revision: {}; {}",
+            health.status().config_generation,
+            diagnostics["revision"].as_str().unwrap_or("none"),
+            error.message,
+        )));
     }
     Ok(control.status(health))
 }
@@ -436,7 +412,7 @@ fn failure(code: ErrorCode, message: &str) -> Response {
 }
 
 fn control_io(error: std::io::Error) -> Error {
-    Error::new(ErrorCode::Unavailable, format!("control socket: {error}"))
+    Error::unavailable(format!("control socket: {error}"))
 }
 
 #[cfg(test)]

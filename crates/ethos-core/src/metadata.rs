@@ -33,10 +33,7 @@ pub enum MetadataRequest {
 pub struct MetadataClient(mpsc::Sender<MetadataRequest>);
 
 fn unavailable() -> Error {
-    Error::new(
-        ErrorCode::Unavailable,
-        "model metadata coordinator is unavailable",
-    )
+    Error::unavailable("model metadata coordinator is unavailable")
 }
 
 impl MetadataClient {

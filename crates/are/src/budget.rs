@@ -77,10 +77,7 @@ pub fn resolve_with<'a, E: TokenEstimate>(
     let ceiling = total_window
         .or(limits.input_ceiling_tokens)
         .ok_or_else(|| {
-            Error::new(
-                ErrorCode::InvalidConfig,
-                "model budget requires a resolved context or input bound",
-            )
+            Error::invalid_config("model budget requires a resolved context or input bound")
         })?;
     // A lone input ceiling also reserves output as a conservative margin.
     // With a total window, the input ceiling applies only to input.
@@ -171,8 +168,7 @@ pub fn validate_options(limits: &ModelLimits, options: &AgentOptions) -> Result<
             .output_ceiling_tokens
             .is_some_and(|ceiling| u64::from(output) > ceiling)
     {
-        return Err(Error::new(
-            ErrorCode::InvalidRequest,
+        return Err(Error::invalid_request(
             "max_output_tokens exceeds the selected model's output ceiling",
         ));
     }
@@ -183,8 +179,7 @@ pub fn validate_options(limits: &ModelLimits, options: &AgentOptions) -> Result<
             .and_then(|entry| entry.capabilities.temperature)
             == Some(false)
     {
-        return Err(Error::new(
-            ErrorCode::InvalidRequest,
+        return Err(Error::invalid_request(
             "selected model does not support temperature",
         ));
     }

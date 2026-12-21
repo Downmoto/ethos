@@ -1,26 +1,24 @@
 //! A summary, its accounting, lineage and creation event commit together.
-use super::{WorkspaceDatabase, db_error, encode_json, insert_event, ledger};
+use super::{WorkspaceOwner, db_error, encode_json, insert_event, ledger};
 use crate::workspace::{
     request::{Purpose, RequestCompletion, StoredSummary, SummaryDraft},
     session::SessionId,
     turn::TurnId,
 };
-use ethos_core::{Error, ErrorCode};
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use ethos_core::Error;
+use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 
 fn invalid() -> Error {
-    Error::new(
-        ErrorCode::InvalidRequest,
-        "invalid summary or stale source range",
-    )
+    Error::invalid_request("invalid summary or stale source range")
 }
 
-impl WorkspaceDatabase {
-    pub(in crate::workspace) fn complete_summary(
+impl WorkspaceOwner {
+    /// Finish an intermediate summary without completing the parent turn.
+    pub fn complete_summary(
         &mut self,
         session: SessionId,
-        turn: TurnId,
+        turn_id: TurnId,
         result: RequestCompletion<'_>,
         summary: &SummaryDraft,
     ) -> Result<(), Error> {
@@ -35,11 +33,8 @@ impl WorkspaceDatabase {
             return Err(invalid());
         }
         let session = session.to_string();
-        let turn = turn.to_string();
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
+        let turn = turn_id.to_string();
+        let tx = self.database.write_transaction()?;
         let first = summary.first.to_string();
         let last = summary.last.to_string();
         let (start, end): (i64, i64) = tx
@@ -130,14 +125,15 @@ impl WorkspaceDatabase {
                 "request_id":result.request_id,"first_sequence":start,"last_sequence":end,"parents":summary.parents
             }))?,
         )?;
-        tx.commit().map_err(db_error)
+        tx.commit().map_err(db_error)?;
+        self.notify_turn(turn_id, false);
+        Ok(())
     }
 
-    pub(in crate::workspace) fn summaries(
-        &self,
-        session: SessionId,
-    ) -> Result<Vec<StoredSummary>, Error> {
-        let mut stmt = self.connection.prepare(
+    /// Inspect complete summary lineage, including superseded records.
+    pub fn summaries(&self, session: SessionId) -> Result<Vec<StoredSummary>, Error> {
+        self.session(session)?;
+        let mut stmt = self.database.connection.prepare(
             "SELECT s.request_id,first_turn,last_turn,first_sequence,last_sequence,text,prompt_revision,
              source_ids_json,parent_ids_json,before_tokens,after_tokens,superseded_by,r.provider_id,r.model_name,r.ended_at
              FROM context_summaries s JOIN model_requests r ON s.request_id=r.id AND s.session_id=r.session_id

@@ -44,7 +44,9 @@ pub trait Service: Send {
     /// Acquires resources needed to serve requests.
     fn start(&mut self) -> Result<(), Error>;
     /// Resolves state left by an interrupted prior run before dependents start.
-    fn recover(&mut self) -> Result<(), Error>;
+    fn recover(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
     /// Checks whether the started service can still fulfil its role.
     fn health(&self) -> Result<(), Error>;
     /// Stops within the shared deadline and reports the durability of its work.
@@ -65,10 +67,9 @@ impl Registry {
         for (index, service) in services.iter().enumerate() {
             let name = service.spec().name;
             if name.is_empty() || names.insert(name, index).is_some() {
-                return Err(Error::new(
-                    ErrorCode::CriticalFailure,
-                    format!("duplicate or empty service name: {name}"),
-                ));
+                return Err(Error::critical(format!(
+                    "duplicate or empty service name: {name}"
+                )));
             }
         }
 
@@ -123,10 +124,9 @@ impl Registry {
             {
                 if spec.critical {
                     self.stop_all(deadline);
-                    return Err(Error::new(
-                        ErrorCode::CriticalFailure,
-                        format!("critical service {name} depends on an unavailable service"),
-                    ));
+                    return Err(Error::critical(format!(
+                        "critical service {name} depends on an unavailable service"
+                    )));
                 }
                 unavailable.insert(name);
                 causes.push(ServiceCause {
@@ -147,10 +147,10 @@ impl Registry {
             if let Err(error) = result {
                 if spec.critical {
                     self.stop_all(deadline);
-                    return Err(Error::new(
-                        ErrorCode::CriticalFailure,
-                        format!("service {name} failed ({}): {}", error.code, error.message),
-                    ));
+                    return Err(Error::critical(format!(
+                        "service {name} failed ({}): {}",
+                        error.code, error.message
+                    )));
                 }
                 match service.stop(deadline) {
                     Ok(StopOutcome::Completed | StopOutcome::Suspended) => {
@@ -163,10 +163,9 @@ impl Registry {
                         });
                     }
                     Ok(StopOutcome::Unknown) | Err(_) => {
-                        return Err(Error::new(
-                            ErrorCode::CriticalFailure,
-                            format!("optional service {name} could not be isolated"),
-                        ));
+                        return Err(Error::critical(format!(
+                            "optional service {name} could not be isolated"
+                        )));
                     }
                 }
             }
@@ -213,21 +212,18 @@ fn visit(
     }
     let spec = services[index].spec();
     if marks[index] == 1 {
-        return Err(Error::new(
-            ErrorCode::CriticalFailure,
-            format!("service dependency cycle at {}", spec.name),
-        ));
+        return Err(Error::critical(format!(
+            "service dependency cycle at {}",
+            spec.name
+        )));
     }
     marks[index] = 1;
     for dependency in spec.dependencies {
         let dependency_index = names.get(dependency).ok_or_else(|| {
-            Error::new(
-                ErrorCode::CriticalFailure,
-                format!(
-                    "service {} depends on unknown service {dependency}",
-                    spec.name
-                ),
-            )
+            Error::critical(format!(
+                "service {} depends on unknown service {dependency}",
+                spec.name
+            ))
         })?;
         visit(*dependency_index, services, names, marks, order)?;
     }

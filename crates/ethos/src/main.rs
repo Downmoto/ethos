@@ -13,7 +13,7 @@ mod model_inspection;
 mod workspace_service;
 
 use clap::Parser;
-use ethos_core::{ErrorCode, config::LogLevel, token::ApiToken};
+use ethos_core::{Error, ErrorCode, config::LogLevel, home::Home};
 use std::io::Write;
 use tracing_subscriber::filter::LevelFilter;
 
@@ -69,27 +69,19 @@ fn logging_filter(level: LogLevel) -> LevelFilter {
     }
 }
 
-async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
+async fn execute(cli: cli::Cli) -> Result<(), Error> {
     use cli::{ApiCommand, Command, ConfigCommand, MaintenanceCommand};
     use control::Operation;
-    let home = ethos_core::home::Home::resolve(cli.home.as_deref())?;
+    let home = Home::resolve(cli.home.as_deref())?;
     match cli.command {
         Command::Init => home.initialise(),
-        Command::Run => {
-            let prepared = daemon::PreparedRun::acquire(home)?;
-            init_logging(logging_filter(prepared.logging_level()));
-            daemon::run(prepared).await
-        }
+        Command::Run => daemon::run(home).await,
         Command::Status { json } => show_status(&home, json).await,
-        Command::Api {
-            command: ApiCommand::Token { command },
-        } => issue_token(&home, command).await,
-        Command::Provider {
-            command: cli::ProviderCommand::Credential { command },
-        } => change_provider_credential(&home, command).await,
-        Command::Model {
-            command: cli::ModelCommand::Inspect { model },
-        } => {
+        Command::Api(ApiCommand::Token(command)) => issue_token(&home, command).await,
+        Command::Provider(cli::ProviderCommand::Credential(command)) => {
+            change_provider_credential(&home, command).await
+        }
+        Command::Model(cli::ModelCommand::Inspect { model }) => {
             let report = model_inspection::inspect(&home, &model).await?;
             if report
                 .get("catalogue_fetched_at")
@@ -107,26 +99,17 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
             Ok(())
         }
-        command @ (Command::Maintenance { .. } | Command::Reload | Command::Stop) => {
+        command @ (Command::Maintenance(_) | Command::Reload | Command::Stop) => {
             let operation = match command {
-                Command::Maintenance {
-                    command: MaintenanceCommand::Enter,
-                } => Operation::MaintenanceEnter,
-                Command::Maintenance {
-                    command: MaintenanceCommand::Leave,
-                } => Operation::MaintenanceLeave,
+                Command::Maintenance(MaintenanceCommand::Enter) => Operation::MaintenanceEnter,
+                Command::Maintenance(MaintenanceCommand::Leave) => Operation::MaintenanceLeave,
                 Command::Reload => Operation::Reload,
                 Command::Stop => Operation::Stop,
                 _ => unreachable!(),
             };
             let status = control::request(&home.control_path(), operation.clone())
                 .await?
-                .ok_or_else(|| {
-                    ethos_core::Error::new(
-                        ErrorCode::Unavailable,
-                        "instance control socket is unreachable",
-                    )
-                })?;
+                .ok_or_else(|| Error::unavailable("instance control socket is unreachable"))?;
             match operation {
                 Operation::Reload => {
                     println!("config generation: {}", status["config_generation"]);
@@ -142,63 +125,47 @@ async fn execute(cli: cli::Cli) -> Result<(), ethos_core::Error> {
             }
             Ok(())
         }
-        Command::Config {
-            command: ConfigCommand::Check,
-        } => {
+        Command::Config(ConfigCommand::Check) => {
             home.validate()?;
             ethos_core::config::load(&home.config_path())?;
             println!("configuration is valid");
             Ok(())
         }
-        Command::Config {
-            command: ConfigCommand::Show,
-        } => show_config(&home).await,
+        Command::Config(ConfigCommand::Show) => show_config(&home).await,
     }
 }
 
-async fn issue_token(
-    home: &ethos_core::home::Home,
-    command: cli::TokenCommand,
-) -> Result<(), ethos_core::Error> {
+async fn issue_token(home: &Home, command: cli::TokenCommand) -> Result<(), Error> {
     use cli::TokenCommand;
     let operation = match command {
         TokenCommand::Create => control::Operation::ApiTokenCreate,
         TokenCommand::Rotate => control::Operation::ApiTokenRotate,
     };
-    let token = match control::request(&home.control_path(), operation).await? {
-        Some(data) => data["token"].as_str().map(str::to_owned).ok_or_else(|| {
-            ethos_core::Error::new(ErrorCode::Unavailable, "control response is missing token")
-        })?,
+    let token = match control::request(&home.control_path(), operation.clone()).await? {
+        Some(data) => data["token"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Error::unavailable("control response is missing token"))?,
         None => {
-            home.validate()?;
-            let _lock = home.lock().map_err(unreachable_owner)?;
-            let token = ApiToken::generate()?;
-            match command {
-                TokenCommand::Create => {
-                    ethos_core::state::create_api_credential(&home.state_path(), token.hash())?
-                }
-                TokenCommand::Rotate => {
-                    ethos_core::state::rotate_api_credential(&home.state_path(), token.hash())?
-                }
-            }
-            token.reveal().to_owned()
+            let _lock = lock_stopped(home)?;
+            control::issue_token(&home.state_path(), operation)?
+                .reveal()
+                .to_owned()
         }
     };
     writeln!(std::io::stdout().lock(), "{token}").map_err(|_| {
-        ethos_core::Error::new(
-            ErrorCode::Unavailable,
+        Error::unavailable(
             "API credential was committed but could not be printed; rotate to recover",
         )
     })
 }
 
-async fn show_config(home: &ethos_core::home::Home) -> Result<(), ethos_core::Error> {
+async fn show_config(home: &Home) -> Result<(), Error> {
     let data = match control::request(&home.control_path(), control::Operation::ConfigShow).await? {
         Some(data) => data,
         None => {
             // A stopped read holds the lock so a daemon cannot start mid-read.
-            home.validate()?;
-            let _lock = home.lock().map_err(unreachable_owner)?;
+            let _lock = lock_stopped(home)?;
             let resolved = ethos_core::config::load_with_sources(&home.config_path())?;
             control::config_data(&resolved)
         }
@@ -230,13 +197,12 @@ async fn show_config(home: &ethos_core::home::Home) -> Result<(), ethos_core::Er
     Ok(())
 }
 
-async fn show_status(home: &ethos_core::home::Home, json: bool) -> Result<(), ethos_core::Error> {
+async fn show_status(home: &Home, json: bool) -> Result<(), Error> {
     let status = match control::request(&home.control_path(), control::Operation::Status).await? {
         Some(status) => status,
         None => {
             // A held lock with no reachable socket is an unavailable owner.
-            home.validate()?;
-            let _lock = home.lock().map_err(unreachable_owner)?;
+            let _lock = lock_stopped(home)?;
             let prior = ethos_core::state::inspect(&home.state_path())?;
             serde_json::json!({
                 "instance_id": prior.instance_id,
@@ -280,29 +246,28 @@ async fn show_status(home: &ethos_core::home::Home, json: bool) -> Result<(), et
     Ok(())
 }
 
-fn unreachable_owner(error: ethos_core::Error) -> ethos_core::Error {
-    if error.code == ErrorCode::InstanceBusy {
-        ethos_core::Error::new(
-            ErrorCode::Unavailable,
-            "instance owns the home but control is unreachable",
-        )
-    } else {
-        error
-    }
+fn lock_stopped(home: &Home) -> Result<std::fs::File, Error> {
+    home.validate()?;
+    home.lock().map_err(|error| {
+        if error.code == ErrorCode::InstanceBusy {
+            Error::unavailable("instance owns the home but control is unreachable")
+        } else {
+            error
+        }
+    })
 }
 
 async fn change_provider_credential(
-    home: &ethos_core::home::Home,
+    home: &Home,
     command: cli::ProviderCredentialCommand,
-) -> Result<(), ethos_core::Error> {
+) -> Result<(), Error> {
     use base64::prelude::*;
-    use ethos_core::{Error, provider_credentials::MAX_BYTES};
+    use ethos_core::provider_credentials::MAX_BYTES;
     let operation = match command {
         cli::ProviderCredentialCommand::Set { id, token } => {
             let bytes = token.as_bytes();
             if bytes.is_empty() || bytes.len() > MAX_BYTES {
-                return Err(Error::new(
-                    ErrorCode::InvalidRequest,
+                return Err(Error::invalid_request(
                     "provider credential must contain 1 through 16384 bytes",
                 ));
             }
@@ -319,8 +284,7 @@ async fn change_provider_credential(
         .await?
         .is_none()
     {
-        home.validate()?;
-        let _lock = home.lock().map_err(unreachable_owner)?;
+        let _lock = lock_stopped(home)?;
         ethos_core::config::load(&home.config_path())?;
         control::change_provider_credential(home, &operation)?;
     }

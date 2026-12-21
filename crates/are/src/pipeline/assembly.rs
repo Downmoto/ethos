@@ -184,10 +184,7 @@ impl PreparingTurn {
                 ));
             }
             Err(_) => {
-                return Err(Error::new(
-                    ErrorCode::InvalidConfig,
-                    "invalid conversation snapshot",
-                ));
+                return Err(Error::invalid_config("invalid conversation snapshot"));
             }
         };
         let generation = Generation::from_plan(&plan, budget, options.temperature)?;
@@ -206,7 +203,7 @@ impl Generation {
             .trace()
             .map(serde_json::to_value)
             .collect::<Result<_, _>>()
-            .map_err(|_| Error::new(ErrorCode::InvalidConfig, "cannot encode context trace"))?;
+            .map_err(|_| Error::invalid_config("cannot encode context trace"))?;
         Ok(Self {
             request: ModelRequest {
                 model: plan.model().to_owned(),
@@ -223,10 +220,7 @@ impl Generation {
 }
 
 fn unsupported() -> Error {
-    Error::new(
-        ErrorCode::InvalidRequest,
-        "unsupported context source for text generation",
-    )
+    Error::invalid_request("unsupported context source for text generation")
 }
 
 pub(super) fn message(source: &context::ContextSource<'_>) -> Result<Message, Error> {

@@ -36,15 +36,12 @@ impl FromStr for FileRevision {
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         {
-            return Err(Error::new(
-                ErrorCode::InvalidRequest,
-                "invalid file revision",
-            ));
+            return Err(Error::invalid_request("invalid file revision"));
         }
         let mut bytes = [0; 32];
         for (index, byte) in bytes.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)
-                .map_err(|_| Error::new(ErrorCode::InvalidRequest, "invalid file revision"))?;
+                .map_err(|_| Error::invalid_request("invalid file revision"))?;
         }
         Ok(Self(bytes))
     }
@@ -71,7 +68,7 @@ pub(super) fn replace_definition_file(
     }
     let parent_directory = definition_path
         .parent()
-        .ok_or_else(|| Error::new(ErrorCode::InvalidRequest, "file has no parent"))?;
+        .ok_or_else(|| Error::invalid_request("file has no parent"))?;
     let temporary_path = parent_directory.join(format!(".replacing-{}", Uuid::new_v4()));
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -87,8 +84,5 @@ pub(super) fn replace_definition_file(
 }
 
 fn io_error(error: std::io::Error) -> Error {
-    Error::new(
-        ErrorCode::InvalidConfig,
-        format!("definition file: {error}"),
-    )
+    Error::invalid_config(format!("definition file: {error}"))
 }

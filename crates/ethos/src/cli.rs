@@ -22,27 +22,17 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    Config {
-        #[command(subcommand)]
-        command: ConfigCommand,
-    },
-    Api {
-        #[command(subcommand)]
-        command: ApiCommand,
-    },
-    Provider {
-        #[command(subcommand)]
-        command: ProviderCommand,
-    },
-    Model {
-        #[command(subcommand)]
-        command: ModelCommand,
-    },
+    #[command(subcommand)]
+    Config(ConfigCommand),
+    #[command(subcommand)]
+    Api(ApiCommand),
+    #[command(subcommand)]
+    Provider(ProviderCommand),
+    #[command(subcommand)]
+    Model(ModelCommand),
     Reload,
-    Maintenance {
-        #[command(subcommand)]
-        command: MaintenanceCommand,
-    },
+    #[command(subcommand)]
+    Maintenance(MaintenanceCommand),
     Stop,
 }
 
@@ -64,10 +54,8 @@ pub enum ConfigCommand {
 /// Host-only API administration commands.
 #[derive(Subcommand)]
 pub enum ApiCommand {
-    Token {
-        #[command(subcommand)]
-        command: TokenCommand,
-    },
+    #[command(subcommand)]
+    Token(TokenCommand),
 }
 
 /// Changes to the one active instance API credential.
@@ -87,10 +75,8 @@ pub enum MaintenanceCommand {
 /// Host-only provider credential administration.
 #[derive(Subcommand)]
 pub enum ProviderCommand {
-    Credential {
-        #[command(subcommand)]
-        command: ProviderCredentialCommand,
-    },
+    #[command(subcommand)]
+    Credential(ProviderCredentialCommand),
 }
 
 #[derive(Subcommand)]
