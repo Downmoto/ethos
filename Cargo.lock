@@ -10,7 +10,7 @@ checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
 
 [[package]]
 name = "are"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "context",
  "ethos-core",
@@ -238,7 +238,7 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "context"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ethos-domain",
  "serde",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "ethos"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "are",
  "axum",
@@ -347,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "ethos-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "getrandom 0.4.3",
  "libc",
@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "ethos-domain"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ethos-core",
  "libc",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "model_provider"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "reqwest",
  "serde",
