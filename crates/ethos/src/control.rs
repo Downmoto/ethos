@@ -102,19 +102,18 @@ impl Control {
 
     async fn change_credential(
         &self,
-        path: PathBuf,
+        home: Home,
         operation: Operation,
     ) -> Result<serde_json::Value, Error> {
         let credential = self.credential.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let work = tokio::task::spawn_blocking(move || {
-            let home = Home {
-                path,
-                source: ethos_core::home::Source::Argument,
-            };
             let result = match operation {
                 Operation::ApiTokenCreate | Operation::ApiTokenRotate => {
-                    issue_token(&home.state_path(), &credential, operation)
+                    issue_token(&home.state_path(), operation).map(|token| {
+                        credential.replace(*token.hash());
+                        serde_json::json!({"token": token.reveal()})
+                    })
                 }
                 _ => change_provider_credential(&home, &operation)
                     .map(|()| serde_json::json!({"updated":true})),
@@ -275,9 +274,7 @@ async fn handle(
                     | Operation::ApiTokenRotate
                     | Operation::ProviderCredentialSet { .. }
                     | Operation::ProviderCredentialRemove { .. }) => {
-                        control
-                            .change_credential(home.path.clone(), operation)
-                            .await
+                        control.change_credential(home.clone(), operation).await
                     }
                     Operation::MaintenanceEnter => health
                         .enter_maintenance()
@@ -292,10 +289,7 @@ async fn handle(
             _ => failure(ErrorCode::InvalidRequest, "expected protocol v1 request"),
         }
     };
-    let mut output = serde_json::to_vec(&response).map_err(|e| Error::critical(e.to_string()))?;
-    output.push(b'\n');
-    stream.write_all(&output).await.map_err(control_io)?;
-    stream.shutdown().await.map_err(control_io)?;
+    write_response(stream, response).await?;
     Ok(None)
 }
 
@@ -326,11 +320,7 @@ pub fn change_provider_credential(home: &Home, operation: &Operation) -> Result<
     }
 }
 
-fn issue_token(
-    path: &std::path::Path,
-    credential: &ActiveCredential,
-    operation: Operation,
-) -> Result<serde_json::Value, Error> {
+pub fn issue_token(path: &std::path::Path, operation: Operation) -> Result<ApiToken, Error> {
     // Shutdown tracks this worker through both commit and snapshot publication.
     let token = ApiToken::generate()?;
     match operation {
@@ -338,13 +328,12 @@ fn issue_token(
         Operation::ApiTokenRotate => state::rotate_api_credential(path, token.hash())?,
         _ => unreachable!(),
     }
-    credential.replace(*token.hash());
-    Ok(serde_json::json!({"token": token.reveal()}))
+    Ok(token)
 }
 
 /// Replies to a host stop only after the daemon has released ownership.
 pub async fn finish_stop(
-    mut stream: UnixStream,
+    stream: UnixStream,
     result: &Result<(), Error>,
     health: &Health,
 ) -> Result<(), Error> {
@@ -352,6 +341,10 @@ pub async fn finish_stop(
         Ok(()) => Response::new(Ok(serde_json::json!(health.status()))),
         Err(error) => failure(error.code, &error.message),
     };
+    write_response(stream, response).await
+}
+
+async fn write_response(mut stream: UnixStream, response: Response) -> Result<(), Error> {
     let mut output =
         serde_json::to_vec(&response).map_err(|error| Error::critical(error.to_string()))?;
     output.push(b'\n');

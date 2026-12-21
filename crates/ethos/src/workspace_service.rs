@@ -8,8 +8,9 @@ use ethos_core::{
 use ethos_domain::workspace::owner::WorkspaceOwner;
 use ethos_domain::workspace::registry::WorkspaceRegistry;
 use ethos_domain::workspace::{WorkspaceId, WorkspaceManifest, worker::WorkspaceCell};
+use std::convert::Infallible;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 pub const NAME: &str = "workspace_registry";
@@ -25,29 +26,8 @@ pub struct WorkspaceEntry {
 pub struct WorkspaceHandle {
     registry: Arc<Mutex<Option<WorkspaceRegistry>>>,
     root: PathBuf,
-    creations: Arc<Creations>,
-}
-
-#[derive(Default)]
-struct CreationState {
-    closing: bool,
-    pending: usize,
-}
-
-#[derive(Default)]
-struct Creations {
-    state: Mutex<CreationState>,
-    drained: Condvar,
-}
-
-struct CreationGuard(Arc<Creations>);
-
-impl Drop for CreationGuard {
-    fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap();
-        state.pending -= 1;
-        self.0.drained.notify_all();
-    }
+    // Each admitted creation holds a sender until its blocking task exits.
+    creations: Arc<Mutex<Option<mpsc::Sender<Infallible>>>>,
 }
 
 impl WorkspaceHandle {
@@ -57,14 +37,12 @@ impl WorkspaceHandle {
         name: String,
         admission: Admission,
     ) -> Result<WorkspaceManifest, Error> {
-        let guard = {
-            let mut state = self.creations.state.lock().unwrap();
-            if state.closing {
-                return Err(Error::unavailable("workspace registry is closing"));
-            }
-            state.pending += 1;
-            CreationGuard(Arc::clone(&self.creations))
-        };
+        let guard = self
+            .creations
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| Error::unavailable("workspace registry is closing"))?;
         let root = self.root.clone();
         let registry = Arc::clone(&self.registry);
         tokio::task::spawn_blocking(move || {
@@ -148,41 +126,26 @@ impl WorkspaceHandle {
             })
             .unwrap_or_default()
     }
-
-    fn drain_creations(&self, deadline: Instant) -> Result<(), Error> {
-        let mut state = self.creations.state.lock().unwrap();
-        state.closing = true;
-        let (_state, timeout) = self
-            .creations
-            .drained
-            .wait_timeout_while(
-                state,
-                deadline.saturating_duration_since(Instant::now()),
-                |state| state.pending != 0,
-            )
-            .unwrap();
-        if timeout.timed_out() {
-            return Err(Error::deadline_expired("workspace creations did not drain"));
-        }
-        Ok(())
-    }
 }
 
 /// Critical service that opens children before future API dependents start.
 pub struct WorkspaceService {
     handle: WorkspaceHandle,
+    drained: mpsc::Receiver<Infallible>,
 }
 
 impl WorkspaceService {
     pub fn new(root: PathBuf) -> (Self, WorkspaceHandle) {
+        let (creations, drained) = mpsc::channel();
         let handle = WorkspaceHandle {
             registry: Arc::new(Mutex::new(None)),
             root,
-            creations: Arc::default(),
+            creations: Arc::new(Mutex::new(Some(creations))),
         };
         (
             Self {
                 handle: handle.clone(),
+                drained,
             },
             handle,
         )
@@ -213,8 +176,13 @@ impl Service for WorkspaceService {
     }
 
     fn stop(&mut self, deadline: Instant) -> Result<StopOutcome, Error> {
-        if let Err(error) = self.handle.drain_creations(deadline) {
-            eprintln!("{error}");
+        self.handle.creations.lock().unwrap().take();
+        // Disconnection proves every accepted creation released its guard.
+        if let Err(mpsc::RecvTimeoutError::Timeout) = self
+            .drained
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            eprintln!("deadline_expired: workspace creations did not drain");
             std::process::exit(4);
         }
         let mut guard = self.handle.registry.lock().unwrap();

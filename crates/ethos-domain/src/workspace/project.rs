@@ -3,6 +3,7 @@
 use super::{
     WorkspaceId,
     file_ops::{create_directory, rename_no_replace, sync_directory, write_private},
+    owner::WorkspaceOwner,
     revision::{self, FileRevision},
 };
 use ethos_core::{Error, ErrorCode, home::validate_private_path};
@@ -121,12 +122,21 @@ impl ProjectManifest {
             .map_err(|_| Error::invalid_config("project.toml is not UTF-8"))?;
         Self::parse(&manifest_toml, workspace_id, id)
     }
+}
 
-    pub(super) fn create(
-        projects_directory: &Path,
-        workspace_id: WorkspaceId,
-        name: &str,
-    ) -> Result<Self, Error> {
+impl WorkspaceOwner {
+    /// Reads a project by its validated ID, including the hidden default.
+    pub fn project(&self, id: ProjectId) -> Result<ProjectManifest, Error> {
+        ProjectManifest::read(
+            &self.projects_path().join(id.to_string()),
+            id,
+            self.manifest().id,
+        )
+    }
+
+    /// Creates a visible project inside this workspace.
+    pub fn create_project(&mut self, name: &str) -> Result<ProjectManifest, Error> {
+        let projects_directory = &self.projects_path();
         validate_private_path(projects_directory, false)?;
         if name.trim().is_empty() {
             return Err(Error::invalid_request("project name must not be empty"));
@@ -134,14 +144,9 @@ impl ProjectManifest {
         let id = ProjectId::Visible(Uuid::new_v4());
         let temporary_directory = projects_directory.join(format!(".creating-{id}"));
         create_directory(&temporary_directory)?;
-        let manifest_toml = toml::to_string(&RawProjectManifest {
-            schema_version: 1,
-            id: id.to_string(),
-            name: name.to_owned(),
-        })
-        .map_err(|error| Error::critical(error.to_string()))?;
-        let project = Self {
-            workspace_id,
+        let manifest_toml = encode(id, name)?;
+        let project = ProjectManifest {
+            workspace_id: self.manifest().id,
             id,
             name: name.to_owned(),
             revision: FileRevision::of(manifest_toml.as_bytes()),
@@ -161,13 +166,14 @@ impl ProjectManifest {
         Ok(project)
     }
 
-    pub(super) fn rename(
-        projects_directory: &Path,
-        workspace_id: WorkspaceId,
+    /// Renames a visible project only when its file still has the expected revision.
+    pub fn rename_project(
+        &mut self,
         id: ProjectId,
         expected_revision: FileRevision,
         new_name: &str,
-    ) -> Result<Self, Error> {
+    ) -> Result<ProjectManifest, Error> {
+        let projects_directory = &self.projects_path();
         if id == ProjectId::Default {
             return Err(Error::invalid_request("default project cannot be renamed"));
         }
@@ -175,30 +181,24 @@ impl ProjectManifest {
             return Err(Error::invalid_request("project name must not be empty"));
         }
         let project_directory = projects_directory.join(id.to_string());
-        Self::read(&project_directory, id, workspace_id)?;
-        let manifest_toml = toml::to_string(&RawProjectManifest {
-            schema_version: 1,
-            id: id.to_string(),
-            name: new_name.to_owned(),
-        })
-        .map_err(|error| Error::critical(error.to_string()))?;
+        ProjectManifest::read(&project_directory, id, self.manifest().id)?;
+        let manifest_toml = encode(id, new_name)?;
         let revision = revision::replace_definition_file(
             &project_directory.join(MANIFEST),
             expected_revision,
             manifest_toml.as_bytes(),
         )?;
-        Ok(Self {
-            workspace_id,
+        Ok(ProjectManifest {
+            workspace_id: self.manifest().id,
             id,
             name: new_name.to_owned(),
             revision,
         })
     }
 
-    pub(super) fn list(
-        projects_directory: &Path,
-        workspace_id: WorkspaceId,
-    ) -> Result<ProjectListing, Error> {
+    /// Lists valid visible projects in stable ID order and reports damaged entries.
+    pub fn projects(&self) -> Result<ProjectListing, Error> {
+        let projects_directory = &self.projects_path();
         validate_private_path(projects_directory, false)?;
         let mut listing = ProjectListing {
             items: Vec::new(),
@@ -227,7 +227,7 @@ impl ProjectManifest {
                 continue;
             }
             match name.parse::<ProjectId>() {
-                Ok(id) => match Self::read(&entry.path(), id, workspace_id) {
+                Ok(id) => match ProjectManifest::read(&entry.path(), id, self.manifest().id) {
                     Ok(project) => listing.items.push(project),
                     Err(error) => listing.issues.push(ProjectIssue::Invalid {
                         id: Some(id),
@@ -246,6 +246,15 @@ impl ProjectManifest {
         });
         Ok(listing)
     }
+}
+
+fn encode(id: ProjectId, name: &str) -> Result<String, Error> {
+    toml::to_string(&RawProjectManifest {
+        schema_version: 1,
+        id: id.to_string(),
+        name: name.to_owned(),
+    })
+    .map_err(|error| Error::critical(error.to_string()))
 }
 
 fn io_error(error: std::io::Error) -> Error {

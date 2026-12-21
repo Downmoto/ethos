@@ -63,13 +63,10 @@ impl UsageQuery {
             .map_err(workspace_error)?
             .into_iter()
             .map(|entry| {
-                entry
-                    .cell
-                    .map(|cell| (entry.id, cell))
-                    .ok_or(ApiFailure::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "workspace_isolated",
-                    ))
+                entry.cell.map(|cell| (entry.id, cell)).ok_or(ApiFailure(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "workspace_isolated",
+                ))
             })
             .collect()
     }

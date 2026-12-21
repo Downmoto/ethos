@@ -46,10 +46,7 @@ pub async fn prepare_agent(
     let (id, model_name) = definition.selected_model()?;
     let model_name = model_name.to_owned();
     let provider = config.config.provider(id);
-    let credential_home = Home {
-        path: home.path.clone(),
-        source: home.source,
-    };
+    let credential_home = home.clone();
     let credential_provider = provider.clone();
     let credential = tokio::task::spawn_blocking(move || {
         provider_credentials::for_provider(&credential_home, &credential_provider)

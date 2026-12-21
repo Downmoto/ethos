@@ -25,6 +25,7 @@ impl Source {
 }
 
 /// Resolved home path and its selection source.
+#[derive(Clone)]
 pub struct Home {
     /// Canonical absolute home path, or a new path under a canonical parent.
     pub path: PathBuf,

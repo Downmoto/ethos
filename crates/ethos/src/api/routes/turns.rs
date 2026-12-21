@@ -25,7 +25,7 @@ fn turn_key((workspace, session, turn): (String, String, String)) -> Result<Turn
 fn turn_error(error: Error) -> ApiFailure {
     match error.code {
         ErrorCode::ProviderCredentialInvalid | ErrorCode::ProviderCredentialMissing => {
-            ApiFailure::new(StatusCode::SERVICE_UNAVAILABLE, error.code.as_str())
+            ApiFailure(StatusCode::SERVICE_UNAVAILABLE, error.code.as_str())
         }
         _ => domain_error(error, "turn_unavailable"),
     }
@@ -44,7 +44,7 @@ pub(super) async fn turn_submit_route(
         .next()
         .and_then(|value| value.to_str().ok())
         .filter(|key| !key.trim().is_empty() && keys.next().is_none())
-        .ok_or(ApiFailure::new(
+        .ok_or(ApiFailure(
             StatusCode::BAD_REQUEST,
             "invalid_idempotency_key",
         ))?;
@@ -84,7 +84,7 @@ fn last_event_id(headers: &HeaderMap) -> Result<Option<u64>, ApiFailure> {
     let Some(value) = values.next() else {
         return Ok(None);
     };
-    let invalid = ApiFailure::new(StatusCode::BAD_REQUEST, "invalid_last_event_id");
+    let invalid = ApiFailure(StatusCode::BAD_REQUEST, "invalid_last_event_id");
     if values.next().is_some() || !value.as_bytes().iter().all(u8::is_ascii_digit) {
         return Err(invalid);
     }

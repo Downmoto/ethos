@@ -18,7 +18,7 @@ use std::{
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc::Receiver, watch};
 
 mod providers;
 
@@ -81,7 +81,7 @@ impl MetadataHandle {
     pub fn cancel(&self) {
         self.cancel.send_replace(true);
     }
-    pub fn causes(&self) -> Vec<ServiceCause> {
+    fn failure(&self) -> Option<ErrorCode> {
         let state = self.state.lock().unwrap();
         state
             .failure
@@ -90,6 +90,10 @@ impl MetadataHandle {
                 .startup_refresh_pending
                 .then_some(ErrorCode::DeadlineExpired))
             .or_else(|| state.providers.values().find_map(|record| record.failure))
+    }
+
+    pub fn causes(&self) -> Vec<ServiceCause> {
+        self.failure()
             .map(|code| ServiceCause {
                 service: NAME,
                 code,
@@ -101,14 +105,12 @@ impl MetadataHandle {
 }
 
 pub struct MetadataService {
-    home: PathBuf,
     runtime: tokio::runtime::Handle,
     deadline: Instant,
     snapshot: MetadataHandle,
-    requests: Option<tokio::sync::mpsc::Receiver<MetadataRequest>>,
     finished: Option<mpsc::Receiver<()>>,
     started: bool,
-    discovery: providers::Discovery,
+    worker: Option<(providers::Discovery, Receiver<MetadataRequest>)>,
 }
 
 impl MetadataService {
@@ -127,21 +129,23 @@ impl MetadataService {
             client,
             health,
         };
+        let discovery = providers::Discovery {
+            home: Home {
+                path: home,
+                source: Source::Argument,
+            },
+            providers: providers
+                .filter(|p| p.discovery().is_some())
+                .map(|p| (p.id(), p))
+                .collect(),
+            workspaces,
+        };
         (
             Self {
-                discovery: providers::Discovery {
-                    home: home.clone(),
-                    providers: providers
-                        .filter(|p| p.discovery().is_some())
-                        .map(|p| (p.id(), p))
-                        .collect(),
-                    workspaces,
-                },
-                home,
+                worker: Some((discovery, receiver)),
                 runtime: tokio::runtime::Handle::current(),
                 deadline,
                 snapshot: snapshot.clone(),
-                requests: Some(receiver),
                 finished: None,
                 started: false,
             },
@@ -178,11 +182,9 @@ impl Service for MetadataService {
         let (ready, readiness) = mpsc::channel();
         let (finished, completion) = mpsc::channel();
         self.finished = Some(completion);
-        let path = self.home.clone();
+        let (discovery, mut requests) = self.worker.take().ok_or_else(worker_error)?;
         let snapshot = self.snapshot.clone();
         let mut cancel = self.snapshot.cancel.subscribe();
-        let mut requests = self.requests.take().ok_or_else(worker_error)?;
-        let discovery = self.discovery.clone();
         let now = Instant::now();
         let budget = self.deadline.saturating_duration_since(now);
         let refresh_deadline = now + (budget / 2).min(Duration::from_secs(15));
@@ -193,7 +195,7 @@ impl Service for MetadataService {
             let initial_cancel = cancel.clone();
             let initial_refresh = async {
                 let (_, result) = tokio::join!(
-                    initialise(path.clone(), &snapshot, initial_cancel.clone(), refresh_deadline, download),
+                    initialise(discovery.home.path.clone(), &snapshot, initial_cancel.clone(), refresh_deadline, download),
                     discovery.refresh_saved(&snapshot, initial_cancel, refresh_deadline),
                 );
                 let mut state = snapshot.state.lock().unwrap();
@@ -226,7 +228,7 @@ impl Service for MetadataService {
                             },
                         }
                     }
-                    snapshot.health.set_service_cause(NAME, snapshot.causes().first().map(|cause| cause.code));
+                    snapshot.health.set_service_cause(NAME, snapshot.failure());
                 }
             }
             while !*cancel.borrow() {
@@ -244,12 +246,12 @@ impl Service for MetadataService {
                         match request {
                         MetadataRequest::Resolve { provider, model, credential, reply } => {
                             let result = discovery.resolve(&snapshot, provider, model, credential, cancel.clone(), deadline).await;
-                            snapshot.health.set_service_cause(NAME, snapshot.causes().first().map(|cause| cause.code));
+                            snapshot.health.set_service_cause(NAME, snapshot.failure());
                             let _ = reply.send(result);
                         },
                         MetadataRequest::Refresh(reply) => {
                         let (catalogue, providers) = tokio::join!(
-                            refresh(&path, &snapshot, cancel.clone(), deadline, download(None)),
+                            refresh(&discovery.home.path, &snapshot, cancel.clone(), deadline, download(None)),
                             discovery.refresh_saved(&snapshot, cancel.clone(), deadline),
                         );
                         snapshot.state.lock().unwrap().provider_failure = providers.as_ref().err().map(|error| error.code);
@@ -259,7 +261,7 @@ impl Service for MetadataService {
                             (Ok(()), Err(error)) => Err(Error::new(ErrorCode::Unavailable, format!("catalogue refreshed; provider refresh failed: {}", error.message))),
                             (Err(catalogue), Err(providers)) => Err(Error::new(ErrorCode::Unavailable, format!("catalogue refresh failed: {}; provider refresh failed: {}", catalogue.message, providers.message))),
                         };
-                        snapshot.health.set_service_cause(NAME, snapshot.causes().first().map(|cause| cause.code));
+                        snapshot.health.set_service_cause(NAME, snapshot.failure());
                         let _ = reply.send(result);
                         },
                         }

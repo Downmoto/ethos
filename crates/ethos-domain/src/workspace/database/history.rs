@@ -1,6 +1,6 @@
 //! Ordered conversation snapshot for a single preparing turn.
 
-use super::{WorkspaceDatabase, db_error};
+use super::{WorkspaceOwner, db_error};
 use crate::workspace::{
     session::SessionId,
     turn::{HistoryContent, HistoryEvent, HistoryKind, HistoryState, TurnId},
@@ -8,15 +8,16 @@ use crate::workspace::{
 use ethos_core::Error;
 use rusqlite::params;
 
-impl WorkspaceDatabase {
-    pub(in crate::workspace) fn turn_history(
+impl WorkspaceOwner {
+    /// Read the conversation while the workspace worker holds exclusive access.
+    pub fn turn_history(
         &self,
         session: SessionId,
         turn: TurnId,
     ) -> Result<Vec<HistoryEvent>, Error> {
         // Active summary ranges are disjoint. Only the last range starting at
         // or before this event can cover it. The context planner verifies coverage.
-        let mut statement = self.connection.prepare(
+        let mut statement = self.database.connection.prepare(
             "SELECT e.sequence, t.id, t.state, e.kind,
                 CASE WHEN e.kind IN ('user_input_effective','assistant_final')
                       AND t.state!='cancelled'

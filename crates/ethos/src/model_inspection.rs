@@ -25,8 +25,7 @@ pub async fn inspect(home: &Home, reference: &str) -> Result<Value, Error> {
     {
         Some(report) => Ok(report),
         None => {
-            home.validate()?;
-            let _lock = home.lock().map_err(crate::unreachable_owner)?;
+            let _lock = crate::lock_stopped(home)?;
             let config = config::load_with_sources(&home.config_path())?;
             let (provider, model) = select(&config, reference)?;
             let catalogue = metadata_cache::load(home);
@@ -57,10 +56,7 @@ pub async fn running(
     let (provider, model) = select(config, reference)?;
     let credential = if provider.discovery().is_some() {
         let selected = provider.clone();
-        let home = Home {
-            path: home.path.clone(),
-            source: home.source,
-        };
+        let home = home.clone();
         tokio::task::spawn_blocking(move || provider_credentials::for_discovery(&home, &selected))
             .await
             .map_err(|_| Error::new(ErrorCode::Unavailable, "credential read failed"))??

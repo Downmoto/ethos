@@ -24,7 +24,7 @@ pub(super) async fn sessions_route(
     let cursor = optional_id(query.cursor.as_deref(), INVALID_CURSOR)?;
     let project_id = optional_id(
         query.project_id.as_deref(),
-        ApiFailure::new(StatusCode::BAD_REQUEST, "invalid_project_id"),
+        ApiFailure(StatusCode::BAD_REQUEST, "invalid_project_id"),
     )?;
     let page = state
         .workspace(workspace_id)?

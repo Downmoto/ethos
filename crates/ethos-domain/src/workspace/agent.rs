@@ -3,11 +3,12 @@
 use super::{
     WorkspaceId,
     file_ops::{rename_no_replace, sync_directory, write_private},
+    owner::WorkspaceOwner,
     revision::{self, FileRevision},
 };
 use ethos_core::{Error, ErrorCode, home::validate_private_path};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path, str::FromStr};
+use std::{fs, str::FromStr};
 use uuid::Uuid;
 
 /// Canonical UUID used for a saved agent definition.
@@ -165,12 +166,12 @@ impl AgentDefinition {
             legacy_provider,
         })
     }
+}
 
-    pub(super) fn read(
-        agents_directory: &Path,
-        workspace_id: WorkspaceId,
-        id: AgentId,
-    ) -> Result<Self, Error> {
+impl WorkspaceOwner {
+    /// Reads one saved agent from this workspace.
+    pub fn agent(&self, id: AgentId) -> Result<AgentDefinition, Error> {
+        let agents_directory = &self.agents_path();
         validate_private_path(agents_directory, false)?;
         let agent_path = agents_directory.join(format!("{id}.toml"));
         if fs::symlink_metadata(&agent_path)
@@ -179,14 +180,12 @@ impl AgentDefinition {
             return Err(Error::not_found("agent was not found"));
         }
         let bytes = revision::read_definition_file(&agent_path)?;
-        Self::parse(&bytes, workspace_id, id)
+        AgentDefinition::parse(&bytes, self.manifest().id, id)
     }
 
-    pub(super) fn create(
-        agents_directory: &Path,
-        workspace_id: WorkspaceId,
-        spec: AgentSpec,
-    ) -> Result<Self, Error> {
+    /// Creates an agent definition owned by this workspace.
+    pub fn create_agent(&mut self, spec: AgentSpec) -> Result<AgentDefinition, Error> {
+        let agents_directory = &self.agents_path();
         validate_private_path(agents_directory, false)?;
         spec.validate()?;
         let id = AgentId(Uuid::new_v4());
@@ -198,8 +197,8 @@ impl AgentDefinition {
             &agents_directory.join(format!("{id}.toml")),
         )?;
         sync_directory(agents_directory)?;
-        Ok(Self {
-            workspace_id,
+        Ok(AgentDefinition {
+            workspace_id: self.manifest().id,
             id,
             spec,
             revision: FileRevision::of(&bytes),
@@ -207,20 +206,21 @@ impl AgentDefinition {
         })
     }
 
-    pub(super) fn replace(
-        agents_directory: &Path,
-        workspace_id: WorkspaceId,
+    /// Replaces an agent definition when its file revision still matches.
+    pub fn replace_agent(
+        &mut self,
         id: AgentId,
         expected_revision: FileRevision,
         spec: AgentSpec,
-    ) -> Result<Self, Error> {
+    ) -> Result<AgentDefinition, Error> {
+        let agents_directory = &self.agents_path();
         spec.validate()?;
-        Self::read(agents_directory, workspace_id, id)?;
+        self.agent(id)?;
         let bytes = encode(id, &spec);
         let agent_path = agents_directory.join(format!("{id}.toml"));
         let revision = revision::replace_definition_file(&agent_path, expected_revision, &bytes)?;
-        Ok(Self {
-            workspace_id,
+        Ok(AgentDefinition {
+            workspace_id: self.manifest().id,
             id,
             spec,
             revision,
@@ -228,10 +228,9 @@ impl AgentDefinition {
         })
     }
 
-    pub(super) fn list(
-        agents_directory: &Path,
-        workspace_id: WorkspaceId,
-    ) -> Result<AgentListing, Error> {
+    /// Lists valid agents and identifies invalid files without hiding valid ones.
+    pub fn agents(&self) -> Result<AgentListing, Error> {
+        let agents_directory = &self.agents_path();
         validate_private_path(agents_directory, false)?;
         let mut listing = AgentListing {
             items: Vec::new(),
@@ -254,7 +253,7 @@ impl AgentDefinition {
                 .strip_suffix(".toml")
                 .and_then(|name| name.parse::<AgentId>().ok());
             match id {
-                Some(id) => match Self::read(agents_directory, workspace_id, id) {
+                Some(id) => match self.agent(id) {
                     Ok(agent) => listing.items.push(agent),
                     Err(error) => listing.issues.push(AgentIssue {
                         id: Some(id),

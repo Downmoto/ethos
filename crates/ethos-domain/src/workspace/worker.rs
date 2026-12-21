@@ -10,16 +10,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 const MAX_ACCEPTED_OPERATIONS: usize = 16;
 
-struct WorkState {
-    accepting: bool,
-    pending: usize,
-}
-
 /// One workspace's owner, bounded work, and shutdown tracking.
 pub struct WorkspaceCell {
     id: super::WorkspaceId,
     owner: Mutex<Option<WorkspaceOwner>>,
-    state: Mutex<WorkState>,
+    pending: Mutex<usize>,
     drained: Condvar,
     capacity: Arc<Semaphore>,
 }
@@ -29,10 +24,7 @@ impl WorkspaceCell {
         Self {
             id: owner.manifest().id,
             owner: Mutex::new(Some(owner)),
-            state: Mutex::new(WorkState {
-                accepting: true,
-                pending: 0,
-            }),
+            pending: Mutex::new(0),
             drained: Condvar::new(),
             capacity: Arc::new(Semaphore::new(MAX_ACCEPTED_OPERATIONS)),
         }
@@ -88,18 +80,22 @@ impl WorkspaceCell {
         F: FnOnce(&mut WorkspaceOwner) -> Result<T, Error> + Send + 'static,
     {
         let accepted = {
-            let mut state = self.state.lock().map_err(|_| poisoned())?;
-            if !state.accepting {
+            let mut pending = self.pending.lock().map_err(|_| poisoned())?;
+            if self.capacity.is_closed() {
                 return Err(closing());
             }
-            state.pending += 1;
+            *pending += 1;
             Accepted(Arc::clone(self))
         };
         tokio::task::spawn_blocking(move || {
             // Move the full guard into the task so dropping queued work also releases capacity.
             let _permit = permit;
             let accepted = accepted;
-            accepted.0.with_owner(operation)
+            let mut guard = accepted.0.owner.lock().map_err(|_| poisoned())?;
+            let owner = guard
+                .as_mut()
+                .ok_or_else(|| Error::unavailable("workspace is closed"))?;
+            operation(owner)
         })
         .await
         .map_err(|error| Error::critical(format!("workspace operation task: {error}")))?
@@ -107,48 +103,36 @@ impl WorkspaceCell {
 
     /// Number of accepted operations, including those waiting for this owner.
     pub fn pending_count(&self) -> Result<usize, Error> {
-        Ok(self.state.lock().map_err(|_| poisoned())?.pending)
-    }
-
-    /// Runs a synchronous operation while holding only this workspace's owner.
-    /// Call from blocking work, never from an async runtime thread.
-    fn with_owner<T>(
-        &self,
-        operation: impl FnOnce(&mut WorkspaceOwner) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        let mut guard = self.owner.lock().map_err(|_| poisoned())?;
-        let owner = guard
-            .as_mut()
-            .ok_or_else(|| Error::unavailable("workspace is closed"))?;
-        operation(owner)
+        Ok(*self.pending.lock().map_err(|_| poisoned())?)
     }
 
     pub(super) fn close_admission(&self) {
-        self.state.lock().unwrap().accepting = false;
+        // Drain and close lock pending after this, so they observe every task
+        // that passed the final is_closed check inside that lock.
         self.capacity.close();
     }
 
     pub(super) fn drain(&self, deadline: Instant) -> Result<(), Error> {
-        let mut state = self.state.lock().map_err(|_| poisoned())?;
-        while state.pending != 0 {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(Error::deadline_expired(
-                    "workspace operations did not drain",
-                ));
-            }
-            state = self
-                .drained
-                .wait_timeout(state, remaining)
-                .map_err(|_| poisoned())?
-                .0;
+        let pending = self.pending.lock().map_err(|_| poisoned())?;
+        let (pending, _) = self
+            .drained
+            .wait_timeout_while(
+                pending,
+                deadline.saturating_duration_since(Instant::now()),
+                |count| *count != 0,
+            )
+            .map_err(|_| poisoned())?;
+        if *pending != 0 {
+            return Err(Error::deadline_expired(
+                "workspace operations did not drain",
+            ));
         }
         Ok(())
     }
 
     pub(super) fn close(&self) -> Result<(), Error> {
         self.close_admission();
-        if self.state.lock().map_err(|_| poisoned())?.pending != 0 {
+        if self.pending_count()? != 0 {
             return Err(Error::critical("workspace still has accepted operations"));
         }
         let mut guard = self.owner.lock().map_err(|_| poisoned())?;
@@ -163,9 +147,9 @@ struct Accepted(Arc<WorkspaceCell>);
 
 impl Drop for Accepted {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap();
-        state.pending -= 1;
-        if state.pending == 0 {
+        let mut pending = self.0.pending.lock().unwrap();
+        *pending -= 1;
+        if *pending == 0 {
             self.0.drained.notify_all();
         }
     }

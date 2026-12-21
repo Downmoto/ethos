@@ -26,10 +26,7 @@ impl std::str::FromStr for UsageCursor {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let (workspace, id) = value.split_once(':').ok_or(())?;
-        let request = Uuid::parse_str(id).map_err(|_| ())?;
-        if request.to_string() != id {
-            return Err(());
-        }
+        let request = super::canonical_uuid(id).ok_or(())?;
         Ok(Self {
             workspace: workspace.parse().map_err(|_| ())?,
             request,

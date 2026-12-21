@@ -1,6 +1,6 @@
 //! Scoped status and bounded replay for a single turn.
 
-use super::{WorkspaceDatabase, db_error};
+use super::{WorkspaceOwner, db_error};
 use crate::workspace::{
     session::SessionId,
     turn::{self, EventPage, TurnEvent, TurnId, TurnStatus},
@@ -12,13 +12,9 @@ fn missing() -> Error {
     Error::not_found("turn not found in this session")
 }
 
-impl WorkspaceDatabase {
-    pub(in crate::workspace) fn turn(
-        &self,
-        session: SessionId,
-        turn: TurnId,
-    ) -> Result<TurnStatus, Error> {
-        self.connection.query_row(
+impl WorkspaceOwner {
+    pub fn turn(&self, session: SessionId, turn: TurnId) -> Result<TurnStatus, Error> {
+        self.database.connection.query_row(
             "SELECT t.state,t.created_at,t.updated_at,t.terminal_cause,
               (SELECT coalesce(group_concat(json_extract(e.payload_json,'$.text'),'' ORDER BY e.sequence),'')
                FROM session_events e WHERE e.session_id=t.session_id AND e.turn_id=t.id AND e.kind='assistant_delta'),
@@ -32,12 +28,10 @@ impl WorkspaceDatabase {
             })).optional().map_err(db_error)?.ok_or_else(missing)
     }
 
-    pub(in crate::workspace) fn turn_terminal(
-        &self,
-        session: SessionId,
-        turn: TurnId,
-    ) -> Result<bool, Error> {
+    /// Inspect terminal state without assembling the entire output.
+    pub fn turn_terminal(&self, session: SessionId, turn: TurnId) -> Result<bool, Error> {
         let state: String = self
+            .database
             .connection
             .query_row(
                 "SELECT state FROM turns WHERE session_id=?1 AND id=?2",
@@ -50,7 +44,7 @@ impl WorkspaceDatabase {
         Ok(turn::terminal(&state))
     }
 
-    pub(in crate::workspace) fn turn_events(
+    pub fn turn_events(
         &self,
         session: SessionId,
         turn: TurnId,
@@ -63,6 +57,7 @@ impl WorkspaceDatabase {
         if let Some(cursor) = after {
             let valid = cursor <= i64::MAX as u64
                 && self
+                    .database
                     .connection
                     .query_row(
                         "SELECT EXISTS(SELECT 1 FROM session_events
@@ -78,6 +73,7 @@ impl WorkspaceDatabase {
             }
         }
         let mut query = self
+            .database
             .connection
             .prepare(
                 "SELECT sequence, kind, payload_json FROM session_events

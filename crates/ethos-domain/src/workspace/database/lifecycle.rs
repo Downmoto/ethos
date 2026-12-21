@@ -1,6 +1,6 @@
 //! Short, atomic workspace operations for execution and restart recovery.
 
-use super::{WorkspaceDatabase, db_error, encode_json, insert_event};
+use super::{WorkspaceOwner, db_error, encode_json, insert_event};
 use crate::workspace::{
     session::SessionId,
     turn::{
@@ -14,16 +14,17 @@ fn invalid_transition() -> Error {
     Error::invalid_request("invalid turn or request transition")
 }
 
-impl WorkspaceDatabase {
-    pub(in crate::workspace) fn update_turn(
+impl WorkspaceOwner {
+    /// Commit a turn update before notifying any followers.
+    pub fn update_turn(
         &mut self,
         session: SessionId,
-        turn: TurnId,
+        turn_id: TurnId,
         update: TurnUpdate<'_>,
     ) -> Result<(), Error> {
-        let tx = self.write_transaction()?;
+        let tx = self.database.write_transaction()?;
         let session = session.to_string();
-        let turn = turn.to_string();
+        let turn = turn_id.to_string();
         let state: String = tx
             .query_row(
                 "SELECT t.state FROM turns t JOIN sessions s ON s.id = t.session_id
@@ -47,12 +48,17 @@ impl WorkspaceDatabase {
         } else {
             update
         };
-        apply(&tx, &session, &turn, &state, update)?;
-        tx.commit().map_err(db_error)
+        let published = apply(&tx, &session, &turn, &state, update)?;
+        tx.commit().map_err(db_error)?;
+        if let Some(state) = published {
+            self.notify_turn(turn_id, crate::workspace::turn::terminal(state));
+        }
+        Ok(())
     }
 
-    pub(in crate::workspace) fn recover_turns(&mut self) -> Result<(), Error> {
-        let tx = self.write_transaction()?;
+    /// Reconcile unfinished work before accepting submissions after a restart.
+    pub fn recover_turns(&mut self) -> Result<(), Error> {
+        let tx = self.database.write_transaction()?;
         // Include requests without a turn. A prepared request may already have left the process.
         tx.execute(
             "UPDATE model_requests SET state = 'unknown', failure_code = 'interrupted',
@@ -79,17 +85,22 @@ impl WorkspaceDatabase {
         for (session, turn) in active {
             transition(&tx, &session, &turn, "interrupted", Some("restart"))?;
         }
-        tx.commit().map_err(db_error)
+        tx.commit().map_err(db_error)?;
+        for (_, changes) in self.turn_changes.drain() {
+            changes.send_replace(());
+        }
+        Ok(())
     }
 }
 
-fn apply(
+/// Return the resulting state only when a durable event was appended.
+fn apply<'a>(
     tx: &Transaction<'_>,
     session: &str,
     turn: &str,
-    state: &str,
+    state: &'a str,
     update: TurnUpdate<'_>,
-) -> Result<(), Error> {
+) -> Result<Option<&'a str>, Error> {
     use TurnUpdate::*;
     let event = |kind, payload: &str| insert_event(tx, session, Some(turn), kind, payload);
     let (next, cause) = match (state, update) {
@@ -137,7 +148,7 @@ fn apply(
                 .ok_or_else(invalid_transition)?;
             // Middleware can suppress all visible text while the provider still did work.
             if text.is_empty() {
-                return Ok(());
+                return Ok(None);
             }
             let kind = if reasoning {
                 "provider_reasoning"
@@ -149,7 +160,8 @@ fn apply(
             } else {
                 encode_json(&TextEvent { text })?
             };
-            return event(kind, &payload);
+            event(kind, &payload)?;
+            return Ok(Some(state));
         }
         ("preparing" | "streaming", RejectResponse { code, result }) if !code.trim().is_empty() => {
             super::ledger::account(
@@ -215,7 +227,8 @@ fn apply(
         )
         .map_err(db_error)?;
     }
-    transition(tx, session, turn, next, cause)
+    transition(tx, session, turn, next, cause)?;
+    Ok(Some(next))
 }
 
 fn transition(
@@ -231,7 +244,7 @@ fn transition(
         params![turn, state, cause],
     )
     .map_err(db_error)?;
-    if matches!(state, "completed" | "cancelled" | "failed" | "interrupted") {
+    if crate::workspace::turn::terminal(state) {
         let released = tx
             .execute(
                 "UPDATE sessions SET active_turn_id = NULL WHERE id = ?1 AND active_turn_id = ?2",

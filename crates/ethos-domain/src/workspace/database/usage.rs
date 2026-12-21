@@ -1,10 +1,7 @@
 //! Both reports apply identical filters to the original ledger rows.
 
-use super::{WorkspaceDatabase, db_error};
-use crate::workspace::{
-    WorkspaceId,
-    usage::{UsageFilter, UsageRequest, UsageTotals},
-};
+use super::{WorkspaceOwner, db_error};
+use crate::workspace::usage::{UsageFilter, UsageRequest, UsageTotals};
 use ethos_core::Error;
 use rusqlite::params;
 use uuid::Uuid;
@@ -16,11 +13,8 @@ const FILTER: &str = "FROM model_requests
       AND (?4 IS NULL OR started_at >= ?4)
       AND (?5 IS NULL OR started_at < ?5)";
 
-impl WorkspaceDatabase {
-    pub(in crate::workspace) fn usage_totals(
-        &self,
-        filter: &UsageFilter,
-    ) -> Result<UsageTotals, Error> {
+impl WorkspaceOwner {
+    pub fn usage_totals(&self, filter: &UsageFilter) -> Result<UsageTotals, Error> {
         let sql = format!("SELECT count(*), count(*) FILTER (WHERE purpose='summary'),
             count(*) FILTER (WHERE input_tokens IS NULL OR output_tokens IS NULL),
             count(*) FILTER (WHERE estimated_cost_usd IS NULL),
@@ -29,7 +23,8 @@ impl WorkspaceDatabase {
             sum(input_tokens), sum(output_tokens), sum(cached_input_tokens), sum(reasoning_output_tokens),
             sum(input_tokens_estimate), sum(output_tokens_estimate), sum(estimated_cost_usd)
             {FILTER}");
-        self.connection
+        self.database
+            .connection
             .query_row(
                 &sql,
                 params![
@@ -60,9 +55,8 @@ impl WorkspaceDatabase {
             .map_err(db_error)
     }
 
-    pub(in crate::workspace) fn usage_requests(
+    pub fn usage_requests(
         &self,
-        workspace: WorkspaceId,
         filter: &UsageFilter,
         after: Option<Uuid>,
         limit: usize,
@@ -75,7 +69,7 @@ impl WorkspaceDatabase {
             output_tokens_estimate, estimated_cost_usd, cost_basis
             {FILTER} AND id > ?6 ORDER BY id LIMIT ?7"
         );
-        let mut stmt = self.connection.prepare(&sql).map_err(db_error)?;
+        let mut stmt = self.database.connection.prepare(&sql).map_err(db_error)?;
         stmt.query_map(
             params![
                 filter.project.map(|id| id.to_string()),
@@ -92,7 +86,7 @@ impl WorkspaceDatabase {
                 let estimated_cost_usd: Option<f64> = r.get(21)?;
                 let cost_basis: String = r.get(22)?;
                 Ok(UsageRequest {
-                    workspace_id: workspace.to_string(),
+                    workspace_id: self.manifest().id.to_string(),
                     project_id: r.get(0)?,
                     session_id: r.get(1)?,
                     turn_id: r.get(2)?,

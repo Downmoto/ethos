@@ -11,61 +11,49 @@ use ethos_core::{
     token::ActiveCredential,
 };
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::mpsc;
 use std::time::Instant;
-use tokio::{net::TcpListener, sync::Notify};
+use tokio::{
+    net::TcpListener,
+    sync::{oneshot, watch},
+};
 
 pub const NAME: &str = "api";
 
 /// Lifecycle ownership of the bound local listener.
 pub struct ApiService {
     address: SocketAddr,
-    listener: Arc<Mutex<Option<StdTcpListener>>>,
-    started: Arc<Notify>,
-    shutdown: Arc<Notify>,
+    bind: Option<oneshot::Sender<(StdTcpListener, watch::Receiver<()>)>>,
+    shutdown: Option<watch::Sender<()>>,
     finished: mpsc::Receiver<bool>,
-}
-
-/// Runs the HTTP server on the async runtime after lifecycle binding.
-pub struct ApiHandle {
-    listener: Arc<Mutex<Option<StdTcpListener>>>,
-    started: Arc<Notify>,
-    shutdown: Arc<Notify>,
-    finished: mpsc::Sender<bool>,
-    credential: ActiveCredential,
-    workspaces: WorkspaceHandle,
-    are: are::AreHandle,
 }
 
 impl ApiService {
     pub fn new(
         address: SocketAddr,
+        health: Health,
         credential: ActiveCredential,
         workspaces: WorkspaceHandle,
         are: are::AreHandle,
-    ) -> (Self, ApiHandle) {
-        let listener = Arc::new(Mutex::new(None));
-        let started = Arc::new(Notify::new());
-        let shutdown = Arc::new(Notify::new());
-        let (sender, receiver) = mpsc::channel();
-        (
-            Self {
-                address,
-                listener: Arc::clone(&listener),
-                started: Arc::clone(&started),
-                shutdown: Arc::clone(&shutdown),
-                finished: receiver,
-            },
-            ApiHandle {
-                listener,
-                started,
-                shutdown,
-                finished: sender,
-                credential,
-                workspaces,
-                are,
-            },
-        )
+    ) -> (Self, impl Future<Output = Result<(), Error>>) {
+        let (bind, bound) = oneshot::channel();
+        let (done, finished) = mpsc::channel();
+        let service = Self {
+            address,
+            bind: Some(bind),
+            shutdown: None,
+            finished,
+        };
+        let server = async move {
+            let (listener, shutdown) = bound
+                .await
+                .map_err(|_| Error::critical("API listener did not start"))?;
+            let router = routes::router(health, workspaces, credential).layer(axum::Extension(are));
+            let result = Self::serve(listener, router, shutdown).await;
+            let _ = done.send(result.is_ok());
+            result
+        };
+        (service, server)
     }
 }
 
@@ -82,13 +70,22 @@ impl Service for ApiService {
         let listener = StdTcpListener::bind(self.address)
             .map_err(|error| Error::new(ErrorCode::Unavailable, format!("API bind: {error}")))?;
         listener.set_nonblocking(true).map_err(api_io)?;
-        *self.listener.lock().unwrap() = Some(listener);
-        self.started.notify_one();
+        let (shutdown, signal) = watch::channel(());
+        self.bind
+            .take()
+            .ok_or_else(|| Error::critical("API already started"))?
+            .send((listener, signal))
+            .map_err(|_| Error::critical("API task exited before binding"))?;
+        self.shutdown = Some(shutdown);
         Ok(())
     }
 
     fn health(&self) -> Result<(), Error> {
-        if self.listener.lock().unwrap().is_some() {
+        if self
+            .shutdown
+            .as_ref()
+            .is_some_and(|signal| !signal.is_closed())
+        {
             Ok(())
         } else {
             Err(Error::new(ErrorCode::Unavailable, "API listener is closed"))
@@ -96,16 +93,16 @@ impl Service for ApiService {
     }
 
     fn stop(&mut self, deadline: Instant) -> Result<StopOutcome, Error> {
-        if self.listener.lock().unwrap().is_none() {
+        let Some(shutdown) = &self.shutdown else {
             return Ok(StopOutcome::Completed);
-        }
-        self.shutdown.notify_one();
+        };
+        shutdown.send_replace(());
         match self
             .finished
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         {
             Ok(true) => {
-                self.listener.lock().unwrap().take();
+                self.shutdown.take();
                 Ok(StopOutcome::Completed)
             }
             Ok(false) => Err(Error::new(ErrorCode::CriticalFailure, "API server failed")),
@@ -118,37 +115,22 @@ impl Service for ApiService {
     }
 }
 
-impl ApiHandle {
-    pub async fn serve(self, health: Health) -> Result<(), Error> {
-        let result = self.serve_inner(health).await;
-        let _ = self.finished.send(result.is_ok());
-        result
-    }
-
-    async fn serve_inner(&self, health: Health) -> Result<(), Error> {
-        self.started.notified().await;
-        let listener = self
-            .listener
-            .lock()
-            .unwrap()
-            .as_ref()
-            .ok_or_else(|| Error::new(ErrorCode::CriticalFailure, "API listener did not start"))?
-            .try_clone()
-            .map_err(api_io)?;
+impl ApiService {
+    async fn serve(
+        listener: StdTcpListener,
+        router: axum::Router,
+        mut shutdown: watch::Receiver<()>,
+    ) -> Result<(), Error> {
         let listener = TcpListener::from_std(listener).map_err(api_io)?;
-        let shutdown = Arc::clone(&self.shutdown);
-        // API shutdown precedes ARE drain. Release followers before waiting for HTTP.
-        let (stop_streams, streams) = tokio::sync::watch::channel(());
+        // One shutdown signal stops new requests and releases SSE followers.
         let server = axum::serve(
             stream_io::ApiListener(listener),
-            routes::router(health, self.workspaces.clone(), self.credential.clone())
-                .layer(axum::Extension(self.are.clone()))
-                .layer(axum::Extension(streams))
+            router
+                .layer(axum::Extension(shutdown.clone()))
                 .into_make_service_with_connect_info::<stream_io::StreamDeadline>(),
         )
         .with_graceful_shutdown(async move {
-            shutdown.notified().await;
-            drop(stop_streams);
+            let _ = shutdown.changed().await;
         });
         #[cfg(feature = "test-fixtures")]
         if crate::fixtures::api_exit_armed() {

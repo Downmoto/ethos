@@ -4,7 +4,7 @@ use super::{MetadataHandle, worker_error};
 use crate::workspace_service::WorkspaceHandle;
 use ethos_core::{
     Error, ErrorCode,
-    home::{Home, Source},
+    home::Home,
     metadata::ModelMetadataSnapshot,
     metadata_cache::provider::{self as cache, CachedProviderMetadata},
     provider_credentials,
@@ -12,7 +12,6 @@ use ethos_core::{
 use model_provider::provider::{Provider, ProviderId};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
     sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -29,9 +28,8 @@ enum CredentialSource {
     Captured(Option<provider_credentials::Credential>),
 }
 
-#[derive(Clone)]
 pub(super) struct Discovery {
-    pub home: PathBuf,
+    pub home: Home,
     pub providers: BTreeMap<ProviderId, Provider>,
     pub workspaces: WorkspaceHandle,
 }
@@ -171,17 +169,8 @@ impl Discovery {
         let selected = provider.clone();
         let source = provider.url().map_err(|_| worker_error())?.to_string();
         let name = model.to_owned();
-        let loaded = tokio::task::spawn_blocking(move || {
-            cache::load(
-                &Home {
-                    path: home,
-                    source: Source::Argument,
-                },
-                &selected,
-                &name,
-            )
-        })
-        .await;
+        let loaded =
+            tokio::task::spawn_blocking(move || cache::load(&home, &selected, &name)).await;
         let (cached, result) = match loaded {
             Ok(loaded) => {
                 let cached = loaded.unwrap_or_else(|error| {
@@ -240,13 +229,7 @@ impl Discovery {
                 let home = self.home.clone();
                 let selected = provider.clone();
                 tokio::task::spawn_blocking(move || {
-                    provider_credentials::for_discovery(
-                        &Home {
-                            path: home,
-                            source: Source::Argument,
-                        },
-                        &selected,
-                    )
+                    provider_credentials::for_discovery(&home, &selected)
                 })
                 .await
                 .map_err(|_| worker_error())??
@@ -273,13 +256,7 @@ impl Discovery {
                 .map_err(|_| worker_error())?
                 .as_secs();
             let candidate = CachedProviderMetadata::new(&provider, metadata, now)?;
-            cache::save(
-                &Home {
-                    path: home,
-                    source: Source::Argument,
-                },
-                &candidate,
-            )?;
+            cache::save(&home, &candidate)?;
             Ok::<_, Error>(candidate)
         })
         .await

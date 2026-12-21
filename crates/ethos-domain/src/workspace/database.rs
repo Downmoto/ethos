@@ -3,6 +3,7 @@
 use super::{
     WorkspaceId,
     agent::{AgentDefinition, AgentId},
+    owner::WorkspaceOwner,
     project::ProjectId,
     session::{Session, SessionId, SessionPage},
     turn::{TextEvent, TurnAdmission, TurnId},
@@ -52,7 +53,7 @@ impl WorkspaceDatabase {
             .create_new(true)
             .mode(0o600)
             .open(path)
-            .map_err(io_error)?;
+            .map_err(db_error)?;
         drop(file);
         let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(db_error)?;
@@ -73,7 +74,7 @@ impl WorkspaceDatabase {
         tx.commit().map_err(db_error)?;
         fs::File::open(path.parent().unwrap())
             .and_then(|dir| dir.sync_all())
-            .map_err(io_error)?;
+            .map_err(db_error)?;
         Ok(Self { connection })
     }
 
@@ -84,7 +85,7 @@ impl WorkspaceDatabase {
         let mut header = [0; 64];
         fs::File::open(path)
             .and_then(|mut file| file.read_exact(&mut header))
-            .map_err(io_error)?;
+            .map_err(db_error)?;
         if &header[..16] != b"SQLite format 3\0" {
             return Err(Error::invalid_config(
                 "workspace.sqlite has an invalid header",
@@ -203,31 +204,38 @@ impl WorkspaceDatabase {
         let row = self.connection.query_row(
             "SELECT id, project_id, agent_id, created_at, updated_at, revision FROM sessions WHERE id = ?1",
             params![id.to_string()],
-            session_row,
+            |row| row.try_into(),
         ).optional().map_err(db_error)?;
         let row = row.ok_or_else(|| Error::not_found("session not found"))?;
         decode_session(workspace_id, row)
     }
 
-    /// Lists session metadata, optionally restricted to one project.
+    fn read_sessions(
+        &self,
+        workspace_id: WorkspaceId,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<Session>, Error> {
+        self.connection
+            .prepare(sql)
+            .map_err(db_error)?
+            .query_map(params, |row| row.try_into())
+            .map_err(db_error)?
+            .map(|row| decode_session(workspace_id, row.map_err(db_error)?))
+            .collect()
+    }
+
     pub(super) fn list_sessions(
         &self,
         workspace_id: WorkspaceId,
         project_id: Option<ProjectId>,
     ) -> Result<Vec<Session>, Error> {
-        let project_id = project_id.map(|id| id.to_string());
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT id, project_id, agent_id, created_at, updated_at, revision FROM sessions
+        self.read_sessions(
+            workspace_id,
+            "SELECT id, project_id, agent_id, created_at, updated_at, revision FROM sessions
              WHERE (?1 IS NULL OR project_id = ?1) ORDER BY id",
-            )
-            .map_err(db_error)?;
-        let rows = statement
-            .query_map(params![project_id], session_row)
-            .map_err(db_error)?;
-        rows.map(|row| decode_session(workspace_id, row.map_err(db_error)?))
-            .collect()
+            [project_id.map(|id| id.to_string())],
+        )
     }
 
     /// Reads at most one page plus a lookahead row in SQLite.
@@ -238,29 +246,21 @@ impl WorkspaceDatabase {
         cursor: Option<SessionId>,
     ) -> Result<SessionPage, Error> {
         let cursor = cursor.map_or_else(String::new, |id| id.to_string());
-        let limit = (SESSION_PAGE_SIZE + 1) as i64;
-        let sql = if project_id.is_some() {
-            "SELECT id, project_id, agent_id, created_at, updated_at, revision FROM sessions
-             WHERE project_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3"
-        } else {
-            "SELECT id, project_id, agent_id, created_at, updated_at, revision FROM sessions
-             WHERE id > ?1 ORDER BY id LIMIT ?2"
-        };
-        let mut statement = self.connection.prepare(sql).map_err(db_error)?;
-        let mut rows = if let Some(project_id) = project_id {
-            statement
-                .query(params![project_id.to_string(), cursor, limit])
-                .map_err(db_error)?
-        } else {
-            statement.query(params![cursor, limit]).map_err(db_error)?
-        };
-        let mut items = Vec::new();
-        while let Some(row) = rows.next().map_err(db_error)? {
-            items.push(decode_session(
+        let limit = SESSION_PAGE_SIZE + 1;
+        let mut items = match project_id {
+            Some(project) => self.read_sessions(
                 workspace_id,
-                session_row(row).map_err(db_error)?,
-            )?);
-        }
+                "SELECT id, project_id, agent_id, created_at, updated_at, revision FROM sessions
+                 WHERE project_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
+                params![project.to_string(), cursor, limit],
+            )?,
+            None => self.read_sessions(
+                workspace_id,
+                "SELECT id, project_id, agent_id, created_at, updated_at, revision FROM sessions
+                 WHERE id > ?1 ORDER BY id LIMIT ?2",
+                params![cursor, limit],
+            )?,
+        };
         let next_cursor = if items.len() > SESSION_PAGE_SIZE {
             items.pop();
             items.last().map(|session| session.id)
@@ -270,14 +270,25 @@ impl WorkspaceDatabase {
         Ok(SessionPage { items, next_cursor })
     }
 
-    pub(super) fn check_turn_admission(
+    /// Closes the database before its workspace lock is released.
+    pub fn close(self) -> Result<(), Error> {
+        self.connection
+            .close()
+            .map_err(|(_, error)| db_error(error))
+    }
+}
+
+impl WorkspaceOwner {
+    /// Check replay and session availability before resolving a possibly changed agent or credential.
+    /// Admission repeats the check in its write transaction.
+    pub fn check_turn_admission(
         &self,
         session: SessionId,
         key: &str,
         text: &str,
     ) -> Result<Option<TurnId>, Error> {
         Self::check_admission(
-            &self.connection,
+            &self.database.connection,
             &session.to_string(),
             key,
             &encode_json(&TextEvent { text })?,
@@ -333,20 +344,22 @@ impl WorkspaceDatabase {
         Ok(None)
     }
 
-    pub(super) fn admit_turn(
+    /// Claims the session and records the original input and prepared definition together.
+    pub fn admit_turn(
         &mut self,
-        session: &Session,
+        session_id: SessionId,
         idempotency_key: &str,
         input: &str,
         agent: &AgentDefinition,
         provider: &Provider,
     ) -> Result<TurnAdmission, Error> {
+        let session = self.session(session_id)?;
         if idempotency_key.trim().is_empty() {
             return Err(Error::invalid_request("idempotency key must not be empty"));
         }
         let input = encode_json(&TextEvent { text: input })?;
         let session_id = session.id.to_string();
-        let tx = self.write_transaction()?;
+        let tx = self.database.write_transaction()?;
         if let Some(id) = Self::check_admission(&tx, &session_id, idempotency_key, &input)? {
             return Ok(TurnAdmission::Replay(id));
         }
@@ -403,9 +416,8 @@ impl WorkspaceDatabase {
     }
 
     /// Appends one internal event and advances the session revision atomically.
-    pub(super) fn append_event(
+    pub fn append_session_event(
         &mut self,
-        workspace_id: WorkspaceId,
         id: SessionId,
         expected_revision: i64,
         kind: &str,
@@ -413,7 +425,7 @@ impl WorkspaceDatabase {
     ) -> Result<Session, Error> {
         serde_json::from_str::<serde_json::Value>(payload_json)
             .map_err(|_| Error::invalid_request("session event payload must be valid JSON"))?;
-        let transaction = self.connection.transaction().map_err(db_error)?;
+        let transaction = self.database.connection.transaction().map_err(db_error)?;
         let current: Option<i64> = transaction
             .query_row(
                 "SELECT revision FROM sessions WHERE id = ?1",
@@ -431,14 +443,7 @@ impl WorkspaceDatabase {
         }
         insert_event(&transaction, &id.to_string(), None, kind, payload_json)?;
         transaction.commit().map_err(db_error)?;
-        self.get_session(workspace_id, id)
-    }
-
-    /// Closes the database before its workspace lock is released.
-    pub fn close(self) -> Result<(), Error> {
-        self.connection
-            .close()
-            .map_err(|(_, error)| db_error(error))
+        self.session(id)
     }
 }
 
@@ -480,17 +485,6 @@ fn insert_event(
 
 type StoredSession = (String, String, String, String, String, i64);
 
-fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredSession> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-    ))
-}
-
 fn decode_session(workspace_id: WorkspaceId, row: StoredSession) -> Result<Session, Error> {
     let (id, project_id, agent_id, created_at, updated_at, revision) = row;
     let invalid = || Error::invalid_config("workspace.sqlite has invalid session metadata");
@@ -508,11 +502,7 @@ fn decode_session(workspace_id: WorkspaceId, row: StoredSession) -> Result<Sessi
     })
 }
 
-fn db_error(error: rusqlite::Error) -> Error {
-    Error::invalid_config(format!("workspace.sqlite: {error}"))
-}
-
-fn io_error(error: std::io::Error) -> Error {
+fn db_error(error: impl std::fmt::Display) -> Error {
     Error::invalid_config(format!("workspace.sqlite: {error}"))
 }
 

@@ -127,10 +127,7 @@ impl AreHandle {
         policy: impl Policy + 'static,
     ) -> Self {
         Self(Arc::new(Runtime {
-            home: Home {
-                path: home.path.clone(),
-                source: home.source,
-            },
+            home: home.clone(),
             config,
             metadata,
             health,

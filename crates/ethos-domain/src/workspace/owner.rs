@@ -2,17 +2,15 @@
 
 use super::{
     WorkspaceId, WorkspaceManifest,
-    agent::{AgentDefinition, AgentId, AgentListing, AgentSpec},
+    agent::AgentId,
     database::WorkspaceDatabase,
     file_ops::{create_directory, io_error, rename_no_replace, sync_directory, write_private},
-    project::{ProjectId, ProjectListing, ProjectManifest},
-    request::{RequestCompletion, RequestSnapshot, StoredSummary, SummaryDraft},
+    project::{ProjectId, ProjectManifest},
     revision::{self, FileRevision},
     session::{Session, SessionId, SessionPage},
-    turn::{TurnAdmission, TurnId, TurnUpdate},
-    usage::{UsageFilter, UsageRequest, UsageTotals},
+    turn::TurnId,
 };
-use ethos_core::{Error, ErrorCode, config::Provider, home::validate_private_path};
+use ethos_core::{Error, ErrorCode, home::validate_private_path};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -33,10 +31,10 @@ pub(super) const TEMP_MAGIC: &[u8] = b"ethos-workspace-create-v1\n";
 /// One validated workspace, held until its database and lock are released.
 pub struct WorkspaceOwner {
     manifest: WorkspaceManifest,
-    database: WorkspaceDatabase,
+    pub(super) database: WorkspaceDatabase,
     path: PathBuf,
     _lock: File,
-    turn_changes: HashMap<TurnId, watch::Sender<()>>,
+    pub(super) turn_changes: HashMap<TurnId, watch::Sender<()>>,
 }
 
 impl WorkspaceOwner {
@@ -184,70 +182,12 @@ impl WorkspaceOwner {
         Ok(renamed)
     }
 
-    /// Creates a visible project inside this workspace.
-    pub fn create_project(&mut self, name: &str) -> Result<ProjectManifest, Error> {
-        ProjectManifest::create(&self.path.join(PROJECTS), self.manifest.id, name)
+    pub(super) fn agents_path(&self) -> PathBuf {
+        self.path.join(AGENTS)
     }
 
-    /// Reads a project by its validated ID, including the hidden default.
-    pub fn project(&self, id: ProjectId) -> Result<ProjectManifest, Error> {
-        ProjectManifest::read(
-            &self.path.join(PROJECTS).join(id.to_string()),
-            id,
-            self.manifest.id,
-        )
-    }
-
-    /// Lists valid visible projects in stable ID order and reports damaged entries.
-    pub fn projects(&self) -> Result<ProjectListing, Error> {
-        ProjectManifest::list(&self.path.join(PROJECTS), self.manifest.id)
-    }
-
-    /// Renames a visible project only when its file still has the expected revision.
-    pub fn rename_project(
-        &mut self,
-        id: ProjectId,
-        expected_revision: FileRevision,
-        new_name: &str,
-    ) -> Result<ProjectManifest, Error> {
-        ProjectManifest::rename(
-            &self.path.join(PROJECTS),
-            self.manifest.id,
-            id,
-            expected_revision,
-            new_name,
-        )
-    }
-
-    /// Creates an agent definition owned by this workspace.
-    pub fn create_agent(&mut self, input: AgentSpec) -> Result<AgentDefinition, Error> {
-        AgentDefinition::create(&self.path.join(AGENTS), self.manifest.id, input)
-    }
-
-    /// Reads one saved agent from this workspace.
-    pub fn agent(&self, id: AgentId) -> Result<AgentDefinition, Error> {
-        AgentDefinition::read(&self.path.join(AGENTS), self.manifest.id, id)
-    }
-
-    /// Lists valid agents and identifies invalid files without hiding valid ones.
-    pub fn agents(&self) -> Result<AgentListing, Error> {
-        AgentDefinition::list(&self.path.join(AGENTS), self.manifest.id)
-    }
-
-    /// Replaces an agent definition when its file revision still matches.
-    pub fn replace_agent(
-        &mut self,
-        id: AgentId,
-        expected_revision: FileRevision,
-        input: AgentSpec,
-    ) -> Result<AgentDefinition, Error> {
-        AgentDefinition::replace(
-            &self.path.join(AGENTS),
-            self.manifest.id,
-            id,
-            expected_revision,
-            input,
-        )
+    pub(super) fn projects_path(&self) -> PathBuf {
+        self.path.join(PROJECTS)
     }
 
     /// Creates a session only after validating both file-backed references here.
@@ -289,26 +229,6 @@ impl WorkspaceOwner {
         self.database.get_session(self.manifest.id, id)
     }
 
-    /// Check replay and session availability before resolving a possibly changed agent or credential.
-    /// Admission repeats the check in its write transaction.
-    pub fn check_turn_admission(
-        &self,
-        session: SessionId,
-        key: &str,
-        text: &str,
-    ) -> Result<Option<TurnId>, Error> {
-        self.database.check_turn_admission(session, key, text)
-    }
-
-    pub fn turn(&self, session: SessionId, turn: TurnId) -> Result<super::turn::TurnStatus, Error> {
-        self.database.turn(session, turn)
-    }
-
-    /// Inspect terminal state without assembling the entire output.
-    pub fn turn_terminal(&self, session: SessionId, turn: TurnId) -> Result<bool, Error> {
-        self.database.turn_terminal(session, turn)
-    }
-
     /// The page read and registration share the workspace lock. Finished turns
     /// only need replay, even when their history spans multiple pages.
     pub fn subscribe_turn(
@@ -327,172 +247,12 @@ impl WorkspaceOwner {
         Ok((page, changes))
     }
 
-    fn notify_turn(&mut self, turn: TurnId, terminal: bool) {
+    pub(super) fn notify_turn(&mut self, turn: TurnId, terminal: bool) {
         if let Some(changes) = self.turn_changes.get(&turn)
             && (changes.send(()).is_err() || terminal)
         {
             self.turn_changes.remove(&turn);
         }
-    }
-
-    pub fn turn_events(
-        &self,
-        session: SessionId,
-        turn: TurnId,
-        after: Option<u64>,
-    ) -> Result<super::turn::EventPage, Error> {
-        self.database.turn_events(session, turn, after)
-    }
-
-    /// Claims the session and records the original input and prepared definition together.
-    pub fn admit_turn(
-        &mut self,
-        id: SessionId,
-        idempotency_key: &str,
-        input: &str,
-        definition: &AgentDefinition,
-        provider: &Provider,
-    ) -> Result<TurnAdmission, Error> {
-        let session = self.session(id)?;
-        self.database
-            .admit_turn(&session, idempotency_key, input, definition, provider)
-    }
-
-    /// Persist one attempt and its exact snapshot before sending the prepared body.
-    pub fn prepare_request(
-        &mut self,
-        session: SessionId,
-        turn: TurnId,
-        snapshot: RequestSnapshot<'_>,
-    ) -> Result<String, Error> {
-        self.database.prepare_request(session, turn, snapshot)
-    }
-
-    /// Finish an intermediate summary without completing the parent turn.
-    pub fn complete_summary(
-        &mut self,
-        session: SessionId,
-        turn: TurnId,
-        result: RequestCompletion<'_>,
-        summary: &SummaryDraft,
-    ) -> Result<(), Error> {
-        self.database
-            .complete_summary(session, turn, result, summary)?;
-        self.notify_turn(turn, false);
-        Ok(())
-    }
-
-    pub fn usage_totals(&self, filter: &UsageFilter) -> Result<UsageTotals, Error> {
-        self.database.usage_totals(filter)
-    }
-
-    pub fn usage_requests(
-        &self,
-        filter: &UsageFilter,
-        after: Option<uuid::Uuid>,
-        limit: usize,
-    ) -> Result<Vec<UsageRequest>, Error> {
-        self.database
-            .usage_requests(self.manifest.id, filter, after, limit)
-    }
-
-    /// Return raw session events in ascending durable sequence order.
-    pub fn session_events(
-        &self,
-        session: SessionId,
-        after: Option<u64>,
-    ) -> Result<super::session::SessionEventPage, Error> {
-        self.session(session)?;
-        self.database.session_events(session, after)
-    }
-
-    /// Preserve inspection when the original agent definition has since disappeared.
-    pub fn turn_context(
-        &self,
-        session: SessionId,
-        turn: TurnId,
-    ) -> Result<super::turn::TurnContext, Error> {
-        let mut context = self.database.turn_context(session, turn)?;
-        context.current_revision = match self.agent(context.agent_id.parse()?) {
-            Ok(agent) => Some(agent.revision.to_string()),
-            Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::InvalidConfig) => {
-                None
-            }
-            Err(error) => return Err(error),
-        };
-        Ok(context)
-    }
-
-    /// Read the conversation while the workspace worker holds exclusive access.
-    pub fn turn_history(
-        &self,
-        session: SessionId,
-        turn: TurnId,
-    ) -> Result<Vec<super::turn::HistoryEvent>, Error> {
-        self.database.turn_history(session, turn)
-    }
-
-    /// Inspect complete summary lineage, including superseded records.
-    pub fn summaries(&self, session: SessionId) -> Result<Vec<StoredSummary>, Error> {
-        self.session(session)?;
-        self.database.summaries(session)
-    }
-
-    /// Close a failed attempt before a retry proven safe by the transport.
-    pub fn fail_attempt(
-        &mut self,
-        session: SessionId,
-        turn: TurnId,
-        request: &str,
-        code: &str,
-    ) -> Result<(), Error> {
-        self.database.fail_attempt(session, turn, request, code)
-    }
-
-    /// Commit a turn update before notifying any followers.
-    pub fn update_turn(
-        &mut self,
-        session: SessionId,
-        turn: TurnId,
-        update: TurnUpdate<'_>,
-    ) -> Result<(), Error> {
-        use TurnUpdate::*;
-        let terminal = match update {
-            Prepare(_) | StartStreaming { .. } | Output { .. } => false,
-            Complete(_)
-            | FailPreparation { .. }
-            | RejectResponse { .. }
-            | Fail { .. }
-            | Cancel
-            | Interrupt => true,
-        };
-        let publishes = !matches!(update, Output { text: "", .. });
-        self.database.update_turn(session, turn, update)?;
-        if publishes {
-            self.notify_turn(turn, terminal);
-        }
-        Ok(())
-    }
-
-    /// Reconcile unfinished work before accepting submissions after a restart.
-    pub fn recover_turns(&mut self) -> Result<(), Error> {
-        self.database.recover_turns()?;
-        for (_, changes) in self.turn_changes.drain() {
-            changes.send_replace(());
-        }
-        Ok(())
-    }
-
-    /// Adds an internal history row and advances the session revision together.
-    pub fn append_session_event(
-        &mut self,
-        id: SessionId,
-        expected_revision: i64,
-        kind: &str,
-        payload_json: &str,
-    ) -> Result<Session, Error> {
-        self.database
-            .append_event(self.manifest.id, id, expected_revision, kind, payload_json)
     }
 
     /// Closes the database before releasing physical ownership.
